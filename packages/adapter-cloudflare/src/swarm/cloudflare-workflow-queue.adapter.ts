@@ -16,6 +16,9 @@ export type SwarmQueueBindings = Pick<GitViseBindings, 'SWARM_FLOWS' | 'WORKFLOW
 
 const MAX_TASKS_PER_FLOW = 256;
 const MAX_RESULT_BYTES = 64 * 1024;
+/** Newest progress events kept per flow. Matches FLOW_PROGRESS_LIMIT in libs/flow, so both runtimes show the same window. */
+const PROGRESS_KEEP = 400;
+const MAX_PROGRESS_EVENT_BYTES = 2 * 1024;
 const FLOW_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 const TASK_ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 
@@ -67,6 +70,26 @@ export class CloudflareWorkflowQueueAdapter implements SwarmQueuePort {
   async readStepResult(flowId: string, taskId: string): Promise<JsonValue | null | undefined> {
     const encoded = await this.env.SWARM_FLOWS.getByName(flowId).readResult(taskId);
     return encoded === null || encoded === undefined ? encoded : (JSON.parse(encoded) as JsonValue);
+  }
+
+  /**
+   * Appends one progress event for a flow. Writers are the apps/api container's build steps. The event is kept as
+   * sent: apps/api validates it on read, so the gateway only bounds its size and the flow's list length.
+   */
+  async appendProgress(flowId: string, event: Record<string, unknown>): Promise<void> {
+    if (!FLOW_ID_PATTERN.test(flowId)) throw new GitViseError('INVALID_REQUEST', 'flowId is not a valid identifier');
+    const encoded = JSON.stringify(event);
+    if (new TextEncoder().encode(encoded).byteLength > MAX_PROGRESS_EVENT_BYTES) {
+      throw new GitViseError('INVALID_REQUEST', `progress event exceeds ${MAX_PROGRESS_EVENT_BYTES} bytes`);
+    }
+    await this.env.SWARM_FLOWS.getByName(flowId).appendProgress(encoded, PROGRESS_KEEP);
+  }
+
+  /** The newest progress events for a flow, oldest first. Empty for a flow that has not reported yet. */
+  async readProgress(flowId: string): Promise<Record<string, unknown>[]> {
+    if (!FLOW_ID_PATTERN.test(flowId)) throw new GitViseError('INVALID_REQUEST', 'flowId is not a valid identifier');
+    const rows = await this.env.SWARM_FLOWS.getByName(flowId).readProgress(PROGRESS_KEEP);
+    return rows.map((row) => JSON.parse(row) as Record<string, unknown>);
   }
 
   async acquireWorktreeMutex(

@@ -7,6 +7,7 @@ import { app } from './app';
 import { createEdgeServices } from './composition';
 import type { GatewayEnv } from './env';
 import { createBaselineHandlers } from './swarm/handlers';
+import { createApiBuildHandlers } from './swarm/api-build-handler';
 import { reconcileBilling } from './billing/reconcile';
 import { pruneExpiredSessions } from './auth/sessions';
 import { deliverApiJobs, API_JOBS_QUEUE } from './queues/api-jobs';
@@ -23,6 +24,7 @@ export {
 export { BillingGuardDurableObject } from './billing/billing-guard';
 export { GatewayKvEntry } from './kv/gateway-kv-entry';
 export { GitViseApiContainer } from './api-container';
+export { PreviewContainer } from './previews/preview-container';
 
 export default {
   fetch: app.fetch,
@@ -34,7 +36,10 @@ export default {
     }
     // Every other queue on this Worker is the swarm queue, which carries only SwarmFlowWorkflow messages.
     const services = createEdgeServices(env);
-    const handlers: Readonly<Record<string, SwarmTaskHandler>> = createBaselineHandlers(services);
+    const handlers: Readonly<Record<string, SwarmTaskHandler>> = {
+      ...createBaselineHandlers(services),
+      ...createApiBuildHandlers(env),
+    };
     await createSwarmTaskConsumer({
       handlers,
       swarm: services.swarmQueue,

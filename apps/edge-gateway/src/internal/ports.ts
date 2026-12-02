@@ -234,6 +234,22 @@ portRoutes.post('/ports/queue/mutex/acquire', async (c) => {
   return c.json({ lease: lease ?? null });
 });
 
+// Flow progress. The build's step events, which the chat reads back while the build runs. The Redis list the local
+// runtime uses is not available here, so the progress lives in the flow's own Durable Object.
+portRoutes.post('/ports/queue/progress/append', async (c) => {
+  const body = objectBody(await readJson<unknown>(c.req.raw));
+  const { swarmQueue } = createEdgeServices(c.env);
+  await swarmQueue.appendProgress(stringField(body['flowId'], 'flowId', 256), objectBody(body['event'], 'event'));
+  return c.json({ ok: true });
+});
+
+portRoutes.post('/ports/queue/progress/read', async (c) => {
+  const body = objectBody(await readJson<unknown>(c.req.raw));
+  const { swarmQueue } = createEdgeServices(c.env);
+  const events = await swarmQueue.readProgress(stringField(body['flowId'], 'flowId', 256));
+  return c.json({ events });
+});
+
 portRoutes.post('/ports/queue/mutex/release', async (c) => {
   const body = objectBody(await readJson<unknown>(c.req.raw));
   const { swarmQueue } = createEdgeServices(c.env);

@@ -64,11 +64,12 @@ export function readChunk(payload: string): ChunkContribution {
   if (typeof parsed !== 'object' || parsed === null) return { text: [], done: false };
   const record = parsed as Record<string, unknown>;
 
+  // Workers AI sends the same token twice in one chunk: as `response` and as `choices[].delta.content`. Read one of
+  // them. `response` wins when present, so a token is never emitted twice.
   const text: string[] = [];
-  if (typeof record['response'] === 'string' && record['response'].length > 0) {
-    text.push(record['response']);
-  }
-  if (Array.isArray(record['choices'])) {
+  if (typeof record['response'] === 'string') {
+    if (record['response'].length > 0) text.push(record['response']);
+  } else if (Array.isArray(record['choices'])) {
     for (const choice of record['choices'] as Array<Record<string, unknown>>) {
       const delta = choice['delta'] as { content?: unknown } | undefined;
       const message = choice['message'] as { content?: unknown } | undefined;

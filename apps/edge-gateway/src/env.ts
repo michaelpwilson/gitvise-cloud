@@ -1,6 +1,7 @@
 import type { GitViseBindings } from '@gitvise/adapter-cloudflare';
 import type { BillingGuardDurableObject } from './billing/billing-guard';
 import type { GitViseApiContainer } from './api-container';
+import type { PreviewContainer } from './previews/preview-container';
 import type { GatewayKvEntry } from './kv/gateway-kv-entry';
 import type { ApiJobMessage } from './queues/api-job-message';
 
@@ -30,6 +31,8 @@ export interface GatewayEnv extends GitViseBindings {
    * instance (`API_CONTAINER_INSTANCE`). See ./api-container.ts.
    */
   readonly GitViseApiContainer: DurableObjectNamespace<GitViseApiContainer>;
+  /** One preview container per repository's default-branch preview, named by preview id (src/previews). */
+  readonly PREVIEW_CONTAINER: DurableObjectNamespace<PreviewContainer>;
   /** Edge rate limit for requests forwarded to apps/api. Optional so tests and local runs without the binding still work. */
   readonly API_RATE_LIMIT?: RateLimit | undefined;
   /**

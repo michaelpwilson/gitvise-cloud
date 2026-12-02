@@ -48,7 +48,33 @@ export class SwarmFlowState extends DurableObject<unknown> {
           result TEXT
         )
       `);
+      this.sql.exec(`
+        CREATE TABLE IF NOT EXISTS progress (
+          seq INTEGER PRIMARY KEY AUTOINCREMENT,
+          event TEXT NOT NULL
+        )
+      `);
     });
+  }
+
+  /**
+   * Appends one progress event (JSON) and keeps only the newest `keep` events. The chat reads these to show a build
+   * as it runs, so the list is bounded by design: a long build cannot grow the object without limit.
+   */
+  appendProgress(eventJson: string, keep: number): void {
+    this.sql.exec('INSERT INTO progress (event) VALUES (?)', eventJson);
+    this.sql.exec('DELETE FROM progress WHERE seq <= (SELECT MAX(seq) FROM progress) - ?', keep);
+  }
+
+  /** The newest `limit` events as stored JSON, oldest first. */
+  readProgress(limit: number): string[] {
+    return this.sql
+      .exec<{ event: string }>(
+        'SELECT event FROM (SELECT seq, event FROM progress ORDER BY seq DESC LIMIT ?) ORDER BY seq ASC',
+        limit,
+      )
+      .toArray()
+      .map((row) => row.event);
   }
 
   /** Records the flow on first submit. A later submit with a different `specHash` is a conflict. */

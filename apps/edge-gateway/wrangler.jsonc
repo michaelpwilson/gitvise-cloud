@@ -144,6 +144,13 @@
 		},
 		// apps/api, the container behind GitViseApiContainer (src/api-container.ts). Its Dockerfile copies the whole
 		// workspace, so the build context is the gitvise repo root. Paths are relative to this file: the repos sit side by side.
+		// One preview container per repository's default-branch preview. Its image is ./preview (supervisor.mjs).
+		{
+			"class_name": "PreviewContainer",
+			"image": "./preview/Dockerfile",
+			"max_instances": 5,
+			"instance_type": "standard-2"
+		},
 		{
 			"class_name": "GitViseApiContainer",
 			"image": "../../../gitvise/apps/api/Dockerfile",
@@ -181,6 +188,11 @@
 				"class_name": "GatewayKvEntry"
 			},
 			// The apps/api container. Every request the gateway does not own, and every queue delivery, goes to its one instance.
+			// One preview container per repository's default-branch preview (src/previews). Sleeps after ten idle minutes.
+			{
+				"name": "PREVIEW_CONTAINER",
+				"class_name": "PreviewContainer"
+			},
 			{
 				"name": "GitViseApiContainer",
 				"class_name": "GitViseApiContainer"
@@ -213,6 +225,12 @@
 			"tag": "v4",
 			"new_sqlite_classes": [
 				"GitViseApiContainer"
+			]
+		},
+		{
+			"tag": "v5",
+			"new_sqlite_classes": [
+				"PreviewContainer"
 			]
 		}
 	],

@@ -3,6 +3,7 @@ import { API_CONTAINER_INSTANCE } from '../api-container';
 import { invalid, objectBody, stringField } from '../internal/validate';
 import { signedInternalHeaders } from '../internal/outbound';
 import { API_JOBS_QUEUE, type ApiJobMessage, type DeliveryStatus } from './api-job-message';
+import { PREVIEW_JOB_NAME, PREVIEW_JOB_QUEUE, previewJobOf, runRepositoryPreview } from '../previews/repository-preview';
 
 export { API_JOBS_QUEUE };
 
@@ -169,6 +170,10 @@ async function deliverOne(message: Message<ApiJobMessage>, env: GatewayEnv): Pro
  * which does not count as an attempt.
  */
 async function deliver(env: GatewayEnv, job: ApiJobMessage, attemptsMade: number): Promise<DeliveryStatus> {
+  // The gateway runs the default-branch preview itself. No container processes that job name in the cloud.
+  if (job.queue === PREVIEW_JOB_QUEUE && job.jobName === PREVIEW_JOB_NAME) {
+    return runPreviewJob(env, job);
+  }
   const secret = env.INTERNAL_GATEWAY_SECRET ?? '';
   if (secret === '') throw new TransportFailed('delivery is not configured');
 
@@ -238,6 +243,19 @@ function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
     timer = setTimeout(() => reject(new Error('delivery timed out')), ms);
   });
   return Promise.race([work, expired]).finally(() => clearTimeout(timer));
+}
+
+/** A preview job the gateway runs. A job whose data cannot run is unrecoverable, so it is settled without retry. */
+async function runPreviewJob(env: GatewayEnv, job: ApiJobMessage): Promise<DeliveryStatus> {
+  const preview = previewJobOf(job.data);
+  if (preview === undefined) return 'unrecoverable';
+  try {
+    await runRepositoryPreview(env, preview);
+    return 'completed';
+  } catch (error: unknown) {
+    console.error(`repository preview ${job.jobId} failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+    throw new ProcessorFailed(500);
+  }
 }
 
 export class ProcessorFailed extends Error {
