@@ -79,7 +79,7 @@ export class MeteredInferenceDecorator {
 
     const guard = this.options.guards.getByName(principal.orgId);
     const hold = await guard.reserve({ requestId, estimatePence });
-    if (!hold.ok) throw new CreditExhaustedError(hold.availablePence);
+    if (!hold.ok) throw new CreditExhaustedError(hold.availablePence, request.tier, external ? 'external' : 'Workers AI');
 
     let upstream: ReadableStream<InferenceEvent>;
     try {
@@ -114,7 +114,7 @@ export class MeteredInferenceDecorator {
     const ratePence = EMBEDDING_RATE_PENCE_PER_MILLION_TOKENS;
     const guard = this.options.guards.getByName(principal.orgId);
     const hold = await guard.reserve({ requestId, estimatePence: costPence(promptTokens, ratePence) });
-    if (!hold.ok) throw new CreditExhaustedError(hold.availablePence);
+    if (!hold.ok) throw new CreditExhaustedError(hold.availablePence, EMBEDDING_BILLING_TIER, 'Workers AI');
 
     let vectors: readonly (readonly number[])[];
     try {

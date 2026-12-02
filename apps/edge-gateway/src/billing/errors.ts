@@ -6,7 +6,11 @@ export class CreditExhaustedError extends Error {
   override readonly name = 'CreditExhaustedError';
   readonly status = 402;
 
-  constructor(readonly availablePence: number) {
+  constructor(
+    readonly availablePence: number,
+    readonly tier?: string,
+    readonly provider = 'Workers AI',
+  ) {
     super('organisation has no remaining credit');
   }
 }

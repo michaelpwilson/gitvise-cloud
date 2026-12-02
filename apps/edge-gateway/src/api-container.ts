@@ -11,7 +11,7 @@ export const API_CONTAINER_PORT = 3000;
  * The single apps/api instance. Every request and queue delivery addresses this name, so one container serves
  * them all. The container sleeps after five minutes without traffic, and wakes on the next request or delivery.
  */
-export const API_CONTAINER_INSTANCE = 'api';
+export const API_CONTAINER_INSTANCE = 'api-2';
 
 /** Where the health daemon in the apps/api container serves its metrics. Keep it in step with start-container.sh. */
 export const API_CONTAINER_HEALTH_METRICS_URL = 'http://127.0.0.1:9464/metrics';
@@ -30,6 +30,25 @@ export class GitViseApiContainer extends Container<GatewayEnv> {
   constructor(ctx: ConstructorParameters<typeof Container>[0], env: GatewayEnv) {
     super(ctx, env);
     this.envVars = apiContainerEnv(env);
+  }
+
+  /**
+   * An image rollout can leave the durable object believing the container is still running.
+   * The proxy then fails with "not running" and never calls start. Destroy the stale instance
+   * and start the current image.
+   */
+  override async fetch(request: Request): Promise<Response> {
+    const response = await super.fetch(request);
+    if (response.status !== 500) {
+      return response;
+    }
+    const detail = await response.clone().text();
+    if (!detail.includes('not running')) {
+      return response;
+    }
+    await this.destroy().catch(() => undefined);
+    await this.start();
+    return super.fetch(request);
   }
 }
 

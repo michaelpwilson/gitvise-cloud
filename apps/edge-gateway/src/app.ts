@@ -73,6 +73,8 @@ app.onError((error, c) => {
           code: 'CREDITS_EXHAUSTED',
           message: 'organisation has no remaining credit',
           availablePence: error.availablePence,
+          provider: error.provider,
+          ...(error.tier === undefined ? {} : { tier: error.tier }),
         },
         topUp: { method: 'POST', path: '/api/billing/checkout', body: { kind: 'topup' }, pricePence: TOPUP_PACK.pricePence },
       },
