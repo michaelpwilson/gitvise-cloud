@@ -88,6 +88,44 @@ describe('MeteredInferenceDecorator', () => {
     expect((refusal as CreditExhaustedError).status).toBe(402);
   });
 
+  it('runs Workers AI and records the cost when the wallet is empty and the caller meters instead of capping', async () => {
+    const orgId = uniqueId('org');
+    const records: UsageRecord[] = [];
+
+    const stream = await decorator((record) => void records.push(record)).open(
+      request('call-meter'),
+      { orgId, userId: 'user-1' },
+      { wallet: 'meter' },
+    );
+    const events = await drain(stream);
+
+    expect(events.map((event) => event.type)).toEqual(['token', 'token', 'usage']);
+    expect(records).toEqual([expect.objectContaining({ requestId: 'call-meter', costPence: 1, duplicate: false })]);
+  });
+
+  it('still refuses an external fallback when the wallet is empty', async () => {
+    const orgId = uniqueId('org');
+    const metered = new MeteredInferenceDecorator({
+      inner: fakeInner(),
+      guards: testEnv.BILLING_GUARD,
+      externalFallbackConfigured: true,
+      fallbackAboveTokens: 1,
+      describeModel: () => 'external-model',
+    });
+    const call = metered.open(
+      {
+        requestId: 'call-external',
+        tier: 'architect-30b',
+        messages: [{ role: 'user', content: 'a prompt long enough to leave Workers AI' }],
+      },
+      { orgId, userId: 'user-1' },
+      { wallet: 'meter' },
+    );
+
+    await expect(call).rejects.toBeInstanceOf(CreditExhaustedError);
+    expect((await call.catch((error: unknown) => error)) as CreditExhaustedError).toMatchObject({ provider: 'external' });
+  });
+
   it('settles with a character-based estimate when the consumer cancels before the usage event', async () => {
     const orgId = uniqueId('org');
     await testEnv.BILLING_GUARD.getByName(orgId).grant({ ref: 'seed', bucket: 'monthly', amountPence: 100 });

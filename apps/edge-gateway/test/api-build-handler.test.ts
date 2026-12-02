@@ -56,6 +56,25 @@ describe('build-step forwarder', () => {
     expect(request?.headers.get(INTERNAL_HEADERS.signature)).toBeTruthy();
   });
 
+  it('forwards the build manifest unchanged, so the container checks each import against the whole plan', async () => {
+    const task = {
+      ...TASK,
+      input: {
+        title: 'Tests',
+        payload: { write: true, path: 'src/lib/health.test.ts', manifest: ['src/lib/health.ts', 'src/lib/health.test.ts'] },
+      },
+    } as unknown as SwarmTaskMessage;
+    const { env, fetch } = envWith(() => new Response(JSON.stringify({ result: {} }), { status: 200 }));
+
+    await forwardBuildStep(env, task);
+
+    const request = fetch.mock.calls[0]?.[0];
+    const sent = JSON.parse(new TextDecoder().decode(new Uint8Array(await request!.arrayBuffer()))) as {
+      input: { payload: { manifest: string[] } };
+    };
+    expect(sent.input.payload.manifest).toEqual(['src/lib/health.ts', 'src/lib/health.test.ts']);
+  });
+
   it('fails a step the container refuses with 4xx without retry', async () => {
     const { env } = envWith(() => new Response('the default branch has no commits', { status: 422 }));
 

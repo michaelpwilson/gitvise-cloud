@@ -174,11 +174,11 @@ describe('plan-dag', () => {
     expect(queue.flows).toHaveLength(0);
   });
 
-  it('fails once, without a model call, when the org has no credit', async () => {
+  it('plans on Workers AI when the prepaid wallet is empty', async () => {
     const orgId = uniqueId('org');
     const queue = new RecordingQueue();
 
-    await expect(harness(JSON.stringify(VALID_PLAN), queue)(planTask(orgId))).rejects.toThrow(/no remaining credit/);
-    expect(queue.flows).toHaveLength(0);
+    await harness(JSON.stringify(VALID_PLAN), queue)(planTask(orgId));
+    expect(queue.flows).toHaveLength(1);
   });
 });

@@ -97,20 +97,28 @@ portRoutes.post('/ports/realtime/subscribe', async (c) => {
 portRoutes.post('/ports/inference/stream', async (c) => {
   const request = inferenceRequestOf(await readJson<unknown>(c.req.raw));
   const { metered } = createEdgeServices(c.env);
-  const events = await metered.open(request, {
-    orgId: request.billing.organizationId,
-    userId: request.billing.userId,
-  });
+  const events = await metered.open(
+    request,
+    {
+      orgId: request.billing.organizationId,
+      userId: request.billing.userId,
+    },
+    { wallet: 'meter' },
+  );
   return ndjsonResponse(events);
 });
 
 portRoutes.post('/ports/inference/embed', async (c) => {
   const request = embeddingRequestOf(await readJson<unknown>(c.req.raw));
   const { metered } = createEdgeServices(c.env);
-  const vectors = await metered.embed(request, {
-    orgId: request.billing.organizationId,
-    userId: request.billing.userId,
-  });
+  const vectors = await metered.embed(
+    request,
+    {
+      orgId: request.billing.organizationId,
+      userId: request.billing.userId,
+    },
+    { wallet: 'meter' },
+  );
   return c.json({ vectors });
 });
 

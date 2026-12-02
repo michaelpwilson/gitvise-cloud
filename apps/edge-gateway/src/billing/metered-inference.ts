@@ -25,6 +25,16 @@ export interface InferencePrincipal {
   readonly userId: string;
 }
 
+export interface MeterOptions {
+  /**
+   * `cap` refuses when the prepaid wallet is empty. That is the public `/v1/inference` route, which sells credits.
+   * `meter` records the cost and still runs Workers AI. The API container and swarm use it: Cloudflare bills the
+   * platform account (neurons, then postpaid), and the workspace plan quota is the customer limit. An external
+   * fallback stays capped, because that spend is not Workers AI.
+   */
+  readonly wallet?: 'cap' | 'meter';
+}
+
 export interface MeteredInferenceOptions {
   /** The raw Workers AI (or other) adapter. Only the decorator may call its `stream`. */
   readonly inner: InferencePort;
@@ -61,7 +71,11 @@ export class MeteredInferenceDecorator {
    * Starts a metered stream. Throws before any tokens are produced if the call is refused.
    * `request.requestId` must be unique per logical call. Retries should reuse it so they settle once.
    */
-  async open(request: InferenceRequest, principal: InferencePrincipal): Promise<ReadableStream<InferenceEvent>> {
+  async open(
+    request: InferenceRequest,
+    principal: InferencePrincipal,
+    options: MeterOptions = {},
+  ): Promise<ReadableStream<InferenceEvent>> {
     // The caller's `requestId` is the idempotency key for the hold and the settlement.
     const requestId = request.requestId;
     if (!this.options.inner.availableTiers().includes(request.tier)) {
@@ -79,7 +93,11 @@ export class MeteredInferenceDecorator {
 
     const guard = this.options.guards.getByName(principal.orgId);
     const hold = await guard.reserve({ requestId, estimatePence });
-    if (!hold.ok) throw new CreditExhaustedError(hold.availablePence, request.tier, external ? 'external' : 'Workers AI');
+    // An empty wallet blocks the public credit route and any external provider. Workers AI on a platform
+    // call is billed to the Cloudflare account, so the wallet is recorded and the call proceeds.
+    if (!hold.ok && (options.wallet !== 'meter' || external)) {
+      throw new CreditExhaustedError(hold.availablePence, request.tier, external ? 'external' : 'Workers AI');
+    }
 
     let upstream: ReadableStream<InferenceEvent>;
     try {
@@ -107,6 +125,7 @@ export class MeteredInferenceDecorator {
   async embed(
     request: InferenceEmbeddingRequest,
     principal: InferencePrincipal,
+    options: MeterOptions = {},
   ): Promise<readonly (readonly number[])[]> {
     const requestId = request.requestId;
     if (request.inputs.length === 0) return [];
@@ -114,7 +133,9 @@ export class MeteredInferenceDecorator {
     const ratePence = EMBEDDING_RATE_PENCE_PER_MILLION_TOKENS;
     const guard = this.options.guards.getByName(principal.orgId);
     const hold = await guard.reserve({ requestId, estimatePence: costPence(promptTokens, ratePence) });
-    if (!hold.ok) throw new CreditExhaustedError(hold.availablePence, EMBEDDING_BILLING_TIER, 'Workers AI');
+    if (!hold.ok && options.wallet !== 'meter') {
+      throw new CreditExhaustedError(hold.availablePence, EMBEDDING_BILLING_TIER, 'Workers AI');
+    }
 
     let vectors: readonly (readonly number[])[];
     try {

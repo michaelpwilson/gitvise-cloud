@@ -174,7 +174,7 @@ async function complete(
   };
   let stream: ReadableStream<InferenceEvent>;
   try {
-    stream = await metered.open(request, { orgId, userId: `swarm:${task.flowId}` });
+    stream = await metered.open(request, { orgId, userId: `swarm:${task.flowId}` }, { wallet: 'meter' });
   } catch (error) {
     // Out of credit does not clear by retrying, so it fails the step at once rather than burning attempts.
     if (error instanceof CreditExhaustedError) throw new NonRetryableTaskError('organisation has no remaining credit');
