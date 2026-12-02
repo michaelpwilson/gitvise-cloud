@@ -66,6 +66,7 @@ export function createEdgeServices(env: GatewayEnv): EdgeServices {
     models,
     embeddingModel,
     fallback,
+    aiGatewayId: env.CF_AI_GATEWAY_ID,
   });
 
   const metered = new MeteredInferenceDecorator({
@@ -91,13 +92,29 @@ export function createEdgeServices(env: GatewayEnv): EdgeServices {
 }
 
 function externalFallback(env: GatewayEnv): ExternalFallback | undefined {
+  const model = (env.ARCHITECT_FALLBACK_MODEL ?? '').trim();
+  const provider = (env.ARCHITECT_BYOK_PROVIDER ?? '').trim();
+  const accountId = (env.CF_ACCOUNT_ID ?? '').trim();
+  if (provider !== '' && accountId !== '') {
+    if (model === '') {
+      throw new Error('ARCHITECT_FALLBACK_MODEL must be set when ARCHITECT_BYOK_PROVIDER is set');
+    }
+    return {
+      baseUrl: 'https://gateway.ai.cloudflare.com',
+      model,
+      apiKey: env.ARCHITECT_FALLBACK_API_KEY,
+      provider,
+      byokAlias: env.ARCHITECT_BYOK_ALIAS,
+      accountId,
+      gatewayId: env.CF_AI_GATEWAY_ID,
+    };
+  }
   const baseUrl = (env.ARCHITECT_FALLBACK_URL ?? '').trim();
   if (baseUrl === '') return undefined;
-  const model = (env.ARCHITECT_FALLBACK_MODEL ?? '').trim();
   if (model === '') {
     throw new Error('ARCHITECT_FALLBACK_MODEL must be set when ARCHITECT_FALLBACK_URL is set');
   }
-  return { baseUrl, model, apiKey: env.ARCHITECT_FALLBACK_API_KEY };
+  return { baseUrl, model, apiKey: env.ARCHITECT_FALLBACK_API_KEY, byokAlias: env.ARCHITECT_BYOK_ALIAS, gatewayId: env.CF_AI_GATEWAY_ID };
 }
 
 /**

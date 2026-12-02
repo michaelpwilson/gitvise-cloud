@@ -112,6 +112,10 @@ describe('sign-up, sign-in, and sessions', () => {
       .first<{ org_id: string; role: string; password_hash: string }>();
     expect(row?.org_id).toBe(account.orgId);
     expect(row?.role).toBe('owner');
+    const org = await testEnv.D1.prepare('SELECT is_personal, plan, max_members FROM organizations WHERE id = ?1')
+      .bind(account.orgId)
+      .first<{ is_personal: number; plan: string; max_members: number }>();
+    expect(org).toEqual({ is_personal: 1, plan: 'free', max_members: 1 });
     // The password is stored as a PBKDF2 hash, never in plain text.
     expect(row?.password_hash.startsWith('pbkdf2-sha256$100000$')).toBe(true);
     expect(row?.password_hash).not.toContain(TEST_PASSWORD);

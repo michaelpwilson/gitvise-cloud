@@ -1,5 +1,10 @@
 import {
   GitViseError,
+  UNIFIED_BILLING_HEADER,
+  byokHeaders,
+  completeByokProvider,
+  isAiGatewayUrl,
+  workersAiRunOptions,
   type InferenceEmbeddingRequest,
   type InferenceEvent,
   type InferenceMessage,
@@ -25,8 +30,17 @@ export interface ExternalFallback {
   /** Base URL of an OpenAI-compatible API, such as `https://api.example.com/v1`. */
   readonly baseUrl: string;
   readonly model: string;
-  /** Sent as a bearer token. Keep it in a Wrangler secret, never in config. */
+  /** Provider key. Keep it in a Wrangler secret, never in config. */
   readonly apiKey?: string | undefined;
+  /**
+   * AI Gateway provider slug (`grok`, `google-ai-studio`, `anthropic`, …). When set with `accountId`,
+   * the call uses that provider's BYOK passthrough instead of `baseUrl`.
+   */
+  readonly provider?: string | undefined;
+  /** Stored key alias sent as `cf-aig-byok-alias`. */
+  readonly byokAlias?: string | undefined;
+  readonly accountId?: string | undefined;
+  readonly gatewayId?: string | undefined;
 }
 
 export interface CloudflareInferenceOptions {
@@ -38,16 +52,30 @@ export interface CloudflareInferenceOptions {
   readonly fallback?: ExternalFallback | undefined;
   readonly fallbackAboveTokens?: number | undefined;
   readonly fetch?: typeof fetch | undefined;
+  /**
+   * AI Gateway that logs and caches the binding call. Empty uses `default`. The binding itself
+   * bills Workers AI (neurons, then postpaid). It does not use Unified Billing.
+   */
+  readonly aiGatewayId?: string | undefined;
 }
 
 /** The subset of the Workers AI binding used here. `Ai.run` is typed per model, so model ids are passed as strings. */
 interface AiRunner {
-  run(model: string, inputs: Record<string, unknown>): Promise<unknown>;
+  run(model: string, inputs: Record<string, unknown>, options?: { gateway?: { id: string } }): Promise<unknown>;
 }
 
 type Route =
   | { readonly kind: 'workers-ai'; readonly model: string }
-  | { readonly kind: 'external'; readonly baseUrl: string; readonly model: string; readonly apiKey: string | undefined };
+  | {
+      readonly kind: 'external';
+      readonly baseUrl: string;
+      readonly model: string;
+      readonly apiKey: string | undefined;
+      readonly provider: string | undefined;
+      readonly byokAlias: string | undefined;
+      readonly accountId: string | undefined;
+      readonly gatewayId: string | undefined;
+    };
 
 /**
  * `InferencePort` over Workers AI. The model for each tier comes from configuration, so retiring a model
@@ -104,7 +132,7 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
     const runner = this.options.ai as unknown as AiRunner;
     let result: unknown;
     try {
-      result = await runner.run(model, { text: [...request.inputs] });
+      result = await runner.run(model, { text: [...request.inputs] }, this.bindingOptions());
     } catch (error) {
       throw upstreamError(`Workers AI embedding model ${model} failed`, error);
     }
@@ -124,7 +152,16 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
           `prompt is about ${promptTokens} tokens, above the ${this.fallbackAbove} limit, and no external fallback is configured`,
         );
       }
-      return { kind: 'external', baseUrl: fallback.baseUrl, model: fallback.model, apiKey: fallback.apiKey };
+      return {
+        kind: 'external',
+        baseUrl: fallback.baseUrl,
+        model: fallback.model,
+        apiKey: fallback.apiKey,
+        provider: fallback.provider,
+        byokAlias: fallback.byokAlias,
+        accountId: fallback.accountId,
+        gatewayId: fallback.gatewayId ?? this.options.aiGatewayId,
+      };
     }
     return { kind: 'workers-ai', model: this.options.models[request.tier] ?? '' };
   }
@@ -174,15 +211,19 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
     const runner = this.options.ai as unknown as AiRunner;
     let result: unknown;
     try {
-      result = await runner.run(route.model, {
-        messages: request.messages.map(toWireMessage),
-        tools: tools.map((tool) => ({
-          type: 'function',
-          function: { name: tool.name, description: tool.description, parameters: tool.parameters },
-        })),
-        ...(request.maxOutputTokens === undefined ? {} : { max_tokens: request.maxOutputTokens }),
-        ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
-      });
+      result = await runner.run(
+        route.model,
+        {
+          messages: request.messages.map(toWireMessage),
+          tools: tools.map((tool) => ({
+            type: 'function',
+            function: { name: tool.name, description: tool.description, parameters: tool.parameters },
+          })),
+          ...(request.maxOutputTokens === undefined ? {} : { max_tokens: request.maxOutputTokens }),
+          ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
+        },
+        this.bindingOptions(),
+      );
     } catch (error) {
       throw upstreamError(`Workers AI model ${route.model} failed`, error);
     }
@@ -254,12 +295,16 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
     if (route.kind === 'workers-ai') {
       const runner = this.options.ai as unknown as AiRunner;
       try {
-        const result = await runner.run(route.model, {
-          messages: request.messages.map(toWireMessage),
-          stream: true,
-          ...(request.maxOutputTokens === undefined ? {} : { max_tokens: request.maxOutputTokens }),
-          ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
-        });
+        const result = await runner.run(
+          route.model,
+          {
+            messages: request.messages.map(toWireMessage),
+            stream: true,
+            ...(request.maxOutputTokens === undefined ? {} : { max_tokens: request.maxOutputTokens }),
+            ...(request.temperature === undefined ? {} : { temperature: request.temperature }),
+          },
+          this.bindingOptions(),
+        );
         const body = result instanceof ReadableStream ? (result as ReadableStream<Uint8Array>) : singleEventBody(result);
         return body.getReader();
       } catch (error) {
@@ -267,13 +312,46 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
       }
     }
 
+    if (route.provider !== undefined && route.accountId !== undefined) {
+      try {
+        const completion = await completeByokProvider({
+          accountId: route.accountId,
+          gatewayId: route.gatewayId,
+          provider: route.provider,
+          model: route.model,
+          messages,
+          byokAlias: route.byokAlias,
+          providerApiKey: route.apiKey,
+          maxTokens: request.maxOutputTokens,
+          temperature: request.temperature,
+          signal,
+          fetchImpl: (url, init) => this.fetchImpl(url, init),
+        });
+        return singleEventBody({
+          response: completion.text,
+          usage: {
+            prompt_tokens: completion.promptTokens,
+            completion_tokens: completion.completionTokens,
+            total_tokens: completion.promptTokens + completion.completionTokens,
+          },
+        }).getReader();
+      } catch (error) {
+        throw error instanceof GitViseError ? error : upstreamError('external fallback request failed', error);
+      }
+    }
+
+    const headers = new Headers({ 'content-type': 'application/json' });
+    if (route.apiKey !== undefined && route.apiKey !== '') headers.set('authorization', `Bearer ${route.apiKey}`);
+    if (isAiGatewayUrl(route.baseUrl)) {
+      for (const [key, value] of Object.entries(byokHeaders({ byokAlias: route.byokAlias, providerApiKey: route.apiKey }))) {
+        headers.set(key, value);
+      }
+    }
+    headers.delete(UNIFIED_BILLING_HEADER);
     const response = await this.fetchImpl(`${route.baseUrl.replace(/\/$/, '')}/chat/completions`, {
       method: 'POST',
       signal,
-      headers: {
-        'content-type': 'application/json',
-        ...(route.apiKey === undefined || route.apiKey === '' ? {} : { authorization: `Bearer ${route.apiKey}` }),
-      },
+      headers,
       body: JSON.stringify({
         model: route.model,
         messages,
@@ -289,6 +367,11 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
       throw upstreamError(`external fallback returned ${response.status}: ${await response.text().catch(() => '')}`);
     }
     return response.body.getReader();
+  }
+
+  /** Logs the binding call through AI Gateway without switching the charge to Unified Billing. */
+  private bindingOptions(): { gateway: { id: string } } {
+    return workersAiRunOptions(this.options.aiGatewayId);
   }
 }
 

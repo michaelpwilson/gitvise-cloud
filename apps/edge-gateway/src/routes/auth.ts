@@ -43,7 +43,10 @@ authRoutes.post('/register', async (c) => {
   const passwordHash = await hashPassword(password);
   try {
     await c.env.D1.batch([
-      c.env.D1.prepare('INSERT INTO organizations (id, name) VALUES (?1, ?2)').bind(orgId, email),
+      c.env.D1.prepare(
+        `INSERT INTO organizations (id, name, slug, tier, is_personal, plan, max_members, subscription_status, has_used_pro_trial)
+         VALUES (?1, ?2, ?3, 'pro', 1, 'free', 1, 'none', 0)`,
+      ).bind(orgId, email, personalOrganizationSlug(email, userId)),
       c.env.D1.prepare("INSERT INTO users (id, org_id, email, role, password_hash) VALUES (?1, ?2, ?3, 'owner', ?4)").bind(
         userId,
         orgId,
@@ -64,6 +67,14 @@ authRoutes.post('/register', async (c) => {
   await startSession(c, secret, { userId, orgId, role: 'owner' });
   return c.json({ orgId, userId, role: 'owner' }, 201);
 });
+
+/** A personal workspace slug derived from the email, kept unique by the account id. */
+function personalOrganizationSlug(email: string, userId: string): string {
+  const local = email.split('@')[0]?.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '') ?? '';
+  const base = (local.length > 0 ? local : 'user').slice(0, 24);
+  const suffix = userId.replace(/[^a-z0-9]/g, '').slice(-8);
+  return `${base}-${suffix}`;
+}
 
 authRoutes.post('/login', async (c) => {
   const secret = sessionSecret(c);

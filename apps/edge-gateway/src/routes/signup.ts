@@ -177,7 +177,10 @@ signupRoutes.get('/confirm', async (c) => {
   const now = Date.now();
   try {
     await c.env.D1.batch([
-      c.env.D1.prepare('INSERT INTO organizations (id, name) VALUES (?1, ?2)').bind(orgId, pending.username),
+      c.env.D1.prepare(
+        `INSERT INTO organizations (id, name, slug, tier, is_personal, plan, max_members, subscription_status, has_used_pro_trial)
+         VALUES (?1, ?2, ?2, 'pro', 1, 'free', 1, 'none', 0)`,
+      ).bind(orgId, pending.username),
       c.env.D1.prepare(
         `INSERT INTO users (id, org_id, email, username, role, password_hash, first_name, last_name,
                             email_verified_at, terms_accepted_at, plan_choice, seat_choice, passkey_required,

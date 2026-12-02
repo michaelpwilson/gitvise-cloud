@@ -15,6 +15,7 @@ import { stringField, type StripeEvent, type StripeObject } from './stripe';
 export const HANDLED_STRIPE_EVENTS: readonly string[] = [
   'checkout.session.completed',
   'invoice.paid',
+  'customer.subscription.updated',
   'customer.subscription.deleted',
 ];
 
@@ -36,6 +37,8 @@ export async function applyStripeEvent(event: StripeEvent, deps: BillingEventDep
       return onCheckoutCompleted(event, deps);
     case 'invoice.paid':
       return onInvoicePaid(event, deps);
+    case 'customer.subscription.updated':
+      return onSubscriptionUpdated(event, deps);
     case 'customer.subscription.deleted':
       return onSubscriptionDeleted(event, deps);
     default:
@@ -46,6 +49,10 @@ export async function applyStripeEvent(event: StripeEvent, deps: BillingEventDep
 async function onCheckoutCompleted(event: StripeEvent, deps: BillingEventDeps): Promise<BillingEventOutcome> {
   const session = event.data.object;
   const metadata = metadataOf(session);
+  if (metadata.intent === 'pro_trial' && metadata.workspaceId !== undefined) {
+    await grantProTrial(deps.db, metadata.workspaceId, session);
+    return 'applied';
+  }
   const orgId = metadata.orgId;
   if (orgId === undefined || orgId === '') return 'ignored';
 
@@ -113,12 +120,34 @@ async function onInvoicePaid(event: StripeEvent, deps: BillingEventDeps): Promis
   return 'applied';
 }
 
+async function onSubscriptionUpdated(event: StripeEvent, deps: BillingEventDeps): Promise<BillingEventOutcome> {
+  const metadata = metadataOf(event.data.object);
+  if (metadata.intent !== 'pro_trial' || metadata.workspaceId === undefined) return 'ignored';
+  const status = stringField(event.data.object, 'status');
+  if (status === 'trialing' || status === 'active' || status === 'past_due') {
+    await grantProTrial(deps.db, metadata.workspaceId, event.data.object);
+    return 'applied';
+  }
+  if (status === 'canceled' || status === 'unpaid' || status === 'incomplete_expired') {
+    await downgradePersonalTrial(deps.db, metadata.workspaceId);
+    return 'applied';
+  }
+  return 'ignored';
+}
+
 async function onSubscriptionDeleted(event: StripeEvent, deps: BillingEventDeps): Promise<BillingEventOutcome> {
+  const metadata = metadataOf(event.data.object);
+  if (metadata.intent === 'pro_trial' && metadata.workspaceId !== undefined) {
+    await downgradePersonalTrial(deps.db, metadata.workspaceId);
+  }
   const subscriptionId = stringField(event.data.object, 'id');
-  if (subscriptionId === undefined) return 'ignored';
+  if (subscriptionId !== undefined) {
+    await downgradePersonalTrialBySubscription(deps.db, subscriptionId);
+  }
+  if (subscriptionId === undefined) return metadata.intent === 'pro_trial' ? 'applied' : 'ignored';
 
   const subscription = await findSubscription(deps.db, subscriptionId);
-  if (subscription === null) return 'ignored';
+  if (subscription === null) return metadata.intent === 'pro_trial' ? 'applied' : 'ignored';
 
   await upsertSubscription(deps.db, {
     id: subscriptionId,
@@ -129,6 +158,7 @@ async function onSubscriptionDeleted(event: StripeEvent, deps: BillingEventDeps)
     currentPeriodEnd: null,
   });
   await clearPlan(deps.db, subscription.org_id);
+  await downgradePersonalTrial(deps.db, subscription.org_id);
 
   // Remove the monthly allowance, but keep any top-up credit the customer has bought.
   const guard = deps.guards.getByName(subscription.org_id);
@@ -144,6 +174,8 @@ interface CheckoutMetadata {
   tier?: string | undefined;
   seats?: string | undefined;
   creditPence?: string | undefined;
+  intent?: string | undefined;
+  workspaceId?: string | undefined;
 }
 
 function metadataOf(object: StripeObject): CheckoutMetadata {
@@ -157,7 +189,72 @@ function metadataOf(object: StripeObject): CheckoutMetadata {
     tier: pick('tier'),
     seats: pick('seats'),
     creditPence: pick('creditPence'),
+    intent: pick('intent'),
+    workspaceId: pick('workspaceId'),
   };
+}
+
+const PRO_TRIAL_MS = 14 * 24 * 60 * 60 * 1000;
+
+/** Personal workspaces only. A shared organization is not moved onto the individual Pro trial. */
+async function grantProTrial(db: D1Database, workspaceId: string, object: StripeObject): Promise<void> {
+  const reported = stringField(object, 'status');
+  // A Checkout Session's status is `complete`. The subscription itself is trialing until Stripe says otherwise.
+  const status = reported === 'trialing' || reported === 'active' || reported === 'past_due' ? reported : 'trialing';
+  const trialEnd = unixMs(object, 'trial_end') ?? Date.now() + PRO_TRIAL_MS;
+  const periodEnd = unixMs(object, 'current_period_end');
+  await db
+    .prepare(
+      `UPDATE organizations
+          SET plan = 'pro',
+              subscription_status = ?1,
+              has_used_pro_trial = 1,
+              stripe_customer_id = COALESCE(?2, stripe_customer_id),
+              stripe_subscription_id = COALESCE(?3, stripe_subscription_id),
+              trial_ends_at = ?4,
+              current_period_end = ?5,
+              tier = 'pro',
+              updated_at = ?6
+        WHERE id = ?7 AND is_personal = 1`,
+    )
+    .bind(status, stringField(object, 'customer') ?? null, stringField(object, 'subscription') ?? stringField(object, 'id'), trialEnd, periodEnd, Date.now(), workspaceId)
+    .run();
+}
+
+/** Returns a personal workspace to the Free allowance. The trial flag stays set, so it cannot be redeemed again. */
+async function downgradePersonalTrial(db: D1Database, workspaceId: string): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE organizations
+          SET plan = 'free',
+              subscription_status = 'canceled',
+              trial_ends_at = NULL,
+              tier = 'pro',
+              updated_at = ?1
+        WHERE id = ?2 AND is_personal = 1`,
+    )
+    .bind(Date.now(), workspaceId)
+    .run();
+}
+
+async function downgradePersonalTrialBySubscription(db: D1Database, subscriptionId: string): Promise<void> {
+  await db
+    .prepare(
+      `UPDATE organizations
+          SET plan = 'free',
+              subscription_status = 'canceled',
+              trial_ends_at = NULL,
+              tier = 'pro',
+              updated_at = ?1
+        WHERE stripe_subscription_id = ?2 AND is_personal = 1`,
+    )
+    .bind(Date.now(), subscriptionId)
+    .run();
+}
+
+function unixMs(object: StripeObject, key: string): number | null {
+  const value = object[key];
+  return typeof value === 'number' && Number.isFinite(value) ? Math.round(value * 1000) : null;
 }
 
 function parseSeats(value: string | undefined): number | undefined {

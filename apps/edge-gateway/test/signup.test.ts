@@ -210,7 +210,7 @@ describe('signup wizard: confirm and status', () => {
 
     const row = await testEnv.D1.prepare(
       `SELECT u.role, u.first_name, u.last_name, u.email_verified_at, u.terms_accepted_at, u.plan_choice,
-              u.seat_choice, u.passkey_required, o.tier
+              u.seat_choice, u.passkey_required, o.tier, o.is_personal, o.plan, o.max_members, o.slug
          FROM users u JOIN organizations o ON o.id = u.org_id
         WHERE lower(u.email) = lower(?1)`,
     )
@@ -223,7 +223,11 @@ describe('signup wizard: confirm and status', () => {
       plan_choice: 'business',
       seat_choice: 4,
       passkey_required: 1,
-      tier: 'none',
+      tier: 'pro',
+      is_personal: 1,
+      plan: 'free',
+      max_members: 1,
+      slug: details.username,
     });
     expect(row?.['email_verified_at']).not.toBeNull();
     expect(row?.['terms_accepted_at']).not.toBeNull();
@@ -333,35 +337,27 @@ describe('signup wizard: confirm and status', () => {
 });
 
 describe('onboarding after sign-in', () => {
-  it('walks a new account through plan, checkout, and passkey, in that order', async () => {
+  it('lands a new account in a personal Pro workspace and finishes after a passkey', async () => {
     const mailer = new RecordingMailer();
     const env = wizardEnv(mailer);
     const details = validDetails({ plan: 'pro' });
     await start(env, details);
     const session = sessionPair(await confirm(env, mailer.lastToken()));
 
-    // Plan was chosen before confirmation, so the next step is Checkout.
-    expect(await onboarding(env, session)).toMatchObject({ step: 'checkout', plan: 'pro' });
+    // The personal workspace is already Pro, so a new account is not asked to create an organization.
+    expect(await onboarding(env, session)).toMatchObject({ step: 'passkey', plan: 'pro', tier: 'pro' });
 
-    // Starting Checkout and then leaving without paying sends the owner back to the plan picker.
+    // An abandoned Checkout marker does not send a Pro workspace back to the plan picker.
     await testEnv.D1.prepare('UPDATE users SET checkout_started_at = ?1 WHERE lower(email) = lower(?2)')
       .bind(Date.now(), details.email)
       .run();
-    expect((await onboarding(env, session)).step).toBe('plan');
+    expect((await onboarding(env, session)).step).toBe('passkey');
 
-    // Choosing again moves on to Checkout for the new choice.
     const chosen = await app.fetch(
       jsonRequest('/api/auth/onboarding/plan', { plan: 'enterprise', seats: 2 }, { cookie: session }),
       env,
     );
-    expect(chosen.status).toBe(200);
-    expect(await chosen.json()).toMatchObject({ step: 'checkout', plan: 'enterprise', seats: 2 });
-
-    // Paid, but no passkey yet.
-    await testEnv.D1.prepare("UPDATE organizations SET tier = 'enterprise' WHERE id = (SELECT org_id FROM users WHERE lower(email) = lower(?1))")
-      .bind(details.email)
-      .run();
-    expect((await onboarding(env, session)).step).toBe('passkey');
+    expect(chosen.status).toBe(409);
 
     // A registered passkey finishes onboarding.
     await testEnv.D1.prepare(

@@ -71,6 +71,28 @@ describe('inference tier mapping for the linear agent graph', () => {
     }
   });
 
+  it('logs worker-7b through the AI Gateway id on the binding', async () => {
+    const orgId = uniqueId('org-w7b-gw');
+    await grantCredit(orgId);
+    const seen: Array<{ model: string; options: unknown }> = [];
+    const response = await callInternalWith('POST', '/internal/ports/inference/stream', {
+      env: httpEnv({
+        AI: {
+          run: async (model: string, _input: unknown, options?: unknown) => {
+            seen.push({ model, options });
+            return { response: 'ok' };
+          },
+        } as unknown as Ai,
+        AI_MODEL_WORKER_7B: WORKER_7B_MODEL,
+        CF_AI_GATEWAY_ID: 'gitvise',
+      }),
+      payload: streamPayload(orgId, 'worker-7b', uniqueId('req-gw')),
+    });
+
+    expect(response.status).toBe(200);
+    expect(seen).toEqual([{ model: WORKER_7B_MODEL, options: { gateway: { id: 'gitvise' } } }]);
+  });
+
   it('sends worker-7b to its configured Workers AI model and bills it under worker-7b', async () => {
     const orgId = uniqueId('org-w7b');
     await grantCredit(orgId);

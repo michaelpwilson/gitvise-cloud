@@ -86,6 +86,46 @@ describe('Stripe event handlers', () => {
     );
   });
 
+  it('a Pro trial upgrades the personal workspace and cancellation returns it to Free', async () => {
+    const account = await registerAccount(httpEnv());
+    await applyStripeEvent(
+      checkoutCompleted(
+        'evt_pro_trial',
+        { intent: 'pro_trial', workspaceId: account.orgId, userId: account.userId },
+        { customer: 'cus_trial', subscription: 'sub_trial', status: 'complete' },
+      ),
+      deps(),
+    );
+    const upgraded = await testEnv.D1.prepare(
+      'SELECT plan, subscription_status, has_used_pro_trial FROM organizations WHERE id = ?',
+    )
+      .bind(account.orgId)
+      .first<{ plan: string; subscription_status: string; has_used_pro_trial: number }>();
+    expect(upgraded).toEqual({ plan: 'pro', subscription_status: 'trialing', has_used_pro_trial: 1 });
+
+    await applyStripeEvent(
+      {
+        id: 'evt_pro_trial_end',
+        type: 'customer.subscription.deleted',
+        data: {
+          object: {
+            id: 'sub_trial',
+            customer: 'cus_trial',
+            status: 'canceled',
+            metadata: { intent: 'pro_trial', workspaceId: account.orgId },
+          },
+        },
+      },
+      deps(),
+    );
+    const downgraded = await testEnv.D1.prepare(
+      'SELECT plan, subscription_status, has_used_pro_trial, tier FROM organizations WHERE id = ?',
+    )
+      .bind(account.orgId)
+      .first<{ plan: string; subscription_status: string; has_used_pro_trial: number; tier: string }>();
+    expect(downgraded).toEqual({ plan: 'free', subscription_status: 'canceled', has_used_pro_trial: 1, tier: 'pro' });
+  });
+
   it('a cancelled subscription clears the plan and monthly credit, but keeps top-up credit', async () => {
     const orgId = uniqueId('org');
     const subId = uniqueId('sub');

@@ -41,4 +41,18 @@ export interface GitViseBindings {
   readonly ARCHITECT_FALLBACK_MODEL?: string;
   /** Secret. Set with `wrangler secret put ARCHITECT_FALLBACK_API_KEY`. */
   readonly ARCHITECT_FALLBACK_API_KEY?: string;
+  /**
+   * AI Gateway that logs Workers AI binding calls. Empty uses `default`. The binding bills the
+   * account's Workers AI quota. Unified Billing is not used.
+   */
+  readonly CF_AI_GATEWAY_ID?: string;
+  /** Account id for AI Gateway BYOK passthrough. */
+  readonly CF_ACCOUNT_ID?: string;
+  /**
+   * Provider slug for the architect fallback (`grok`, `google-ai-studio`, `anthropic`, …).
+   * With `CF_ACCOUNT_ID`, the call uses that provider's BYOK passthrough.
+   */
+  readonly ARCHITECT_BYOK_PROVIDER?: string;
+  /** Stored key alias sent as `cf-aig-byok-alias`. */
+  readonly ARCHITECT_BYOK_ALIAS?: string;
 }
