@@ -296,3 +296,54 @@ describe('signed delivery to apps/api', () => {
     expect(sent.some((entry) => entry.body.jobId === root)).toBe(false);
   });
 });
+
+/** A repository preview job, as apps/api queues it. Its data is valid, so only the API's answer decides the outcome. */
+function previewMessage(jobId: string, attempts = 1) {
+  return message(
+    {
+      queue: 'ci-jobs',
+      jobName: 'repository-preview-start',
+      jobId,
+      data: {
+        repoId: '7c9e4dd8-174a-473e-b6d8-56ed2e6ddef6',
+        previewId: '2c1f6a3e-9b7d-4e8a-8f10-5d6c7b8a9e0f',
+        commitSha: 'a'.repeat(40),
+        workflowFilePath: '.gitvise/workflows.yml',
+      },
+      maxAttempts: 5,
+    },
+    attempts,
+  );
+}
+
+describe('repository preview job settlement', () => {
+  it('settles a preview whose repository is gone as unrecoverable, and never retries it', async () => {
+    const { env } = fakeJobQueue();
+    const calls = stubContainer(() => new Response(JSON.stringify({ message: 'Repository not found' }), { status: 404 }));
+    const jobId = uniqueId('preview-404');
+
+    const first = previewMessage(jobId);
+    await deliver(env, [first]);
+    expect(first.ack).toHaveBeenCalledTimes(1);
+    expect(first.retry).not.toHaveBeenCalled();
+    // The state report was the only call: no archive fetch, and no container start.
+    expect(calls).toHaveLength(1);
+    expect(calls[0]?.url).toContain('/internal/previews/state');
+
+    // A redelivery finds the terminal marker and is acked without touching apps/api again.
+    const redelivered = previewMessage(jobId, 2);
+    await deliver(env, [redelivered]);
+    expect(redelivered.ack).toHaveBeenCalledTimes(1);
+    expect(redelivered.retry).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(1);
+  });
+
+  it('still retries a preview when apps/api fails with a server error', async () => {
+    const { env } = fakeJobQueue();
+    stubContainer(() => new Response('database unavailable', { status: 503 }));
+    const msg = previewMessage(uniqueId('preview-503'));
+    await deliver(env, [msg]);
+    expect(msg.retry).toHaveBeenCalledTimes(1);
+    expect(msg.ack).not.toHaveBeenCalled();
+  });
+});

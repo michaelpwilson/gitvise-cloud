@@ -3,7 +3,13 @@ import { API_CONTAINER_INSTANCE } from '../api-container';
 import { invalid, objectBody, stringField } from '../internal/validate';
 import { signedInternalHeaders } from '../internal/outbound';
 import { API_JOBS_QUEUE, type ApiJobMessage, type DeliveryStatus } from './api-job-message';
-import { PREVIEW_JOB_NAME, PREVIEW_JOB_QUEUE, previewJobOf, runRepositoryPreview } from '../previews/repository-preview';
+import {
+  PREVIEW_JOB_NAME,
+  PREVIEW_JOB_QUEUE,
+  PreviewUnrecoverable,
+  previewJobOf,
+  runRepositoryPreview,
+} from '../previews/repository-preview';
 
 export { API_JOBS_QUEUE };
 
@@ -253,7 +259,13 @@ async function runPreviewJob(env: GatewayEnv, job: ApiJobMessage): Promise<Deliv
     await runRepositoryPreview(env, preview);
     return 'completed';
   } catch (error: unknown) {
-    console.error(`repository preview ${job.jobId} failed: ${error instanceof Error ? error.message : 'unknown error'}`);
+    const reason = error instanceof Error ? error.message : 'unknown error';
+    if (error instanceof PreviewUnrecoverable) {
+      // apps/api says the repository or commit is gone. Retrying cannot bring it back, so settle the job now.
+      console.error(`repository preview ${job.jobId} is unrecoverable: ${reason}`);
+      return 'unrecoverable';
+    }
+    console.error(`repository preview ${job.jobId} failed: ${reason}`);
     throw new ProcessorFailed(500);
   }
 }

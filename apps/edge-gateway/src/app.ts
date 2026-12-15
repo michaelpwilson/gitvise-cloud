@@ -14,12 +14,14 @@ import {
   type RealtimeRoomRef,
   type SandboxExecRequest,
   type SandboxLeaseRequest,
+  TRACE_ID_HEADER,
   type VectorQuery,
   type VectorRecord,
   type VectorRecordKind,
 } from '@gitvise/core';
 import { toBase64 } from '@gitvise/adapter-cloudflare';
 import type { AppEnv } from './app-env';
+import { gatewayTimerFor, withGatewayTiming } from './telemetry';
 import { createEdgeServices, CommitSnapshotConflict } from './composition';
 import { CreditExhaustedError, RetryableWebhookError } from './billing/errors';
 import { findOrganization, markStripeEvent, hasSeenStripeEvent } from './billing/ledger';
@@ -37,7 +39,7 @@ import { internalRoutes } from './internal/routes';
 import { readJson } from './http';
 import { assertLeaseOwner, forgetLease, recordLeaseOwner, scopeFlowSpec, scopeId, unscopeId } from './tenancy';
 import type { GatewayEnv } from './env';
-import { API_CONTAINER_INSTANCE } from './api-container';
+import { API_CONTAINER_INSTANCE, auditSigningConfigured } from './api-container';
 
 export type { AppEnv } from './app-env';
 
@@ -60,6 +62,19 @@ const MAX_SEATS = 10_000;
 const MAX_RECONCILE_ORGS = 500;
 
 export const app = new Hono<AppEnv>();
+
+// Every response carries the trace ID and the gateway's timing, whoever built it. The timer is set before any route
+// runs, so a refusal the gateway writes itself (an auth failure, a rate limit, a 404) is as traceable as one from apps/api.
+app.use('*', async (c, next) => {
+  const timer = gatewayTimerFor(c.req.raw);
+  c.set('timer', timer);
+  await next();
+  const timed = withGatewayTiming(c.res, timer);
+  // Hono's `c.res =` copies the previous response's headers onto the new one, which would put the upstream
+  // Server-Timing back over the merged value. Clearing the slot first makes the assignment a plain replacement.
+  c.res = undefined as unknown as Response;
+  c.res = timed;
+});
 
 app.onError((error, c) => {
   if (error instanceof GitViseError) {
@@ -90,8 +105,11 @@ app.onError((error, c) => {
 
 app.notFound((c) => c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404));
 
-/** Liveness. Unauthenticated, so load balancers can call it. */
-app.get('/api/health', (c) => c.json({ ok: true }));
+/**
+ * Liveness. Unauthenticated, so load balancers can call it. `auditSigningConfigured` is presence only, so an operator
+ * can see whether apps/api will record signed audit events, without the key ever being returned.
+ */
+app.get('/api/health', (c) => c.json({ ok: true, auditSigningConfigured: auditSigningConfigured(c.env) }));
 
 // Authentication. Sign-up and sign-in are public. Everything under /v1 and /api/billing needs a principal.
 // The operator token is checked only under /api/admin, so it cannot act as a tenant anywhere.
@@ -516,6 +534,10 @@ app.all('*', async (c) => {
   headers.delete('host');
   headers.set('x-forwarded-host', incoming.host);
   headers.set('x-forwarded-proto', incoming.protocol.replace(':', ''));
+  // The timer has validated the caller's trace ID (or made a new one). apps/api gets that exact value, so its logs and
+  // its Server-Timing line up with the web Worker's trace.
+  const timer = c.get('timer');
+  headers.set(TRACE_ID_HEADER, timer.traceId);
 
   // The container trusts only identity this gateway signs. A signed-in browser session, or a tenant API key, gets
   // its identity attached here. Any other caller is forwarded with no identity, and the container checks its own
@@ -545,7 +567,7 @@ app.all('*', async (c) => {
     headers,
     body: hasBody ? c.req.raw.body : null,
   });
-  return c.env.GitViseApiContainer.getByName(API_CONTAINER_INSTANCE).fetch(forwarded);
+  return timer.time('upstream', () => c.env.GitViseApiContainer.getByName(API_CONTAINER_INSTANCE).fetch(forwarded));
 });
 
 interface WireRecord {

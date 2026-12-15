@@ -43,13 +43,39 @@ export function previewJobOf(data: unknown): PreviewJob | undefined {
 
 type PreviewStub = DurableObjectStub<PreviewContainer>;
 
+/** apps/api answered a preview request with a non-2xx status. The status decides whether a retry can help. */
+export class PreviewApiError extends Error {
+  constructor(readonly status: number, message: string) {
+    super(message);
+  }
+}
+
+/**
+ * The preview cannot succeed on any retry. apps/api answered 404 for it: the repository or its commit is gone. The
+ * queue settles the job as unrecoverable and does not retry it.
+ */
+export class PreviewUnrecoverable extends Error {}
+
+/** A 404 from apps/api is permanent. Every other failure stays an ordinary error, which the queue retries. */
+function permanentIfNotFound(error: unknown): unknown {
+  if (error instanceof PreviewApiError && error.status === 404) {
+    return new PreviewUnrecoverable(error.message);
+  }
+  return error;
+}
+
 /**
  * Starts a repository's default-branch preview at a commit. It reads the commit from apps/api, unpacks it into a
  * PreviewContainer, starts the preview command, and reports `starting`, then `running` on the app's port, or `failed`.
- * Throws when the preview cannot start, so the queue can retry it.
+ * Throws `PreviewUnrecoverable` when apps/api says the repository or commit does not exist, and any other error when
+ * the preview cannot start, so the queue retries it.
  */
 export async function runRepositoryPreview(env: GatewayEnv, job: PreviewJob): Promise<void> {
-  await reportState(env, job.repoId, { port: null, phase: 'starting', commitSha: job.commitSha });
+  try {
+    await reportState(env, job.repoId, { port: null, phase: 'starting', commitSha: job.commitSha });
+  } catch (error: unknown) {
+    throw permanentIfNotFound(error);
+  }
   try {
     const archive = await fetchArchive(env, job);
     const container = env.PREVIEW_CONTAINER.getByName(job.previewId);
@@ -65,7 +91,7 @@ export async function runRepositoryPreview(env: GatewayEnv, job: PreviewJob): Pr
     await reportState(env, job.repoId, { port: PREVIEW_APP_PORT });
   } catch (error: unknown) {
     await reportState(env, job.repoId, { port: null, phase: 'failed' }).catch(() => undefined);
-    throw error;
+    throw permanentIfNotFound(error);
   }
 }
 
@@ -74,7 +100,8 @@ async function fetchArchive(env: GatewayEnv, job: PreviewJob): Promise<Uint8Arra
   const headers = await signedInternalHeaders(requireSecret(env), 'GET', path, new Uint8Array());
   const response = await apiContainer(env).fetch(new Request(`${CONTAINER_ORIGIN}${path}`, { method: 'GET', headers }));
   if (!response.ok) {
-    throw new Error(`archive answered ${response.status}: ${(await response.text().catch(() => '')).slice(0, 300)}`);
+    const detail = (await response.text().catch(() => '')).slice(0, 300);
+    throw new PreviewApiError(response.status, `archive answered ${response.status}: ${detail}`);
   }
   return new Uint8Array(await response.arrayBuffer());
 }
@@ -95,7 +122,8 @@ async function reportState(
     }),
   );
   if (!response.ok) {
-    throw new Error(`preview state answered ${response.status}`);
+    await response.body?.cancel();
+    throw new PreviewApiError(response.status, `preview state answered ${response.status}`);
   }
 }
 

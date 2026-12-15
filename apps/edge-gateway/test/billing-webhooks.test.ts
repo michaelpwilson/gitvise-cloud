@@ -176,7 +176,8 @@ describe('HTTP routes', () => {
   it('GET /api/health answers without a token', async () => {
     const response = await app.request('/api/health', {}, env);
     expect(response.status).toBe(200);
-    expect(await response.json()).toEqual({ ok: true });
+    // The flag is presence only. The env here has no audit key, so it reports false.
+    expect(await response.json()).toEqual({ ok: true, auditSigningConfigured: false });
   });
 
   it('GET /api/billing/status needs a tenant credential and reports the caller’s own org only', async () => {

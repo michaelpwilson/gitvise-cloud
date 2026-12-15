@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { apiContainerEnv } from '../src/api-container';
+import { apiContainerEnv, auditSigningConfigured } from '../src/api-container';
 import type { GatewayEnv } from '../src/env';
+
+const AUDIT_KEY = 'MC4CAQAwBQYDK2VwBCIEIExampleOnlyNotARealKey';
 
 const base = {
   CLOUDFLARE_GATEWAY_URL: 'https://api.gitvise.com',
@@ -36,5 +38,25 @@ describe('apiContainerEnv', () => {
     const env = apiContainerEnv({} as GatewayEnv);
     expect(env.WEBAUTHN_RP_ID).toBe('');
     expect(env.WEBAUTHN_ORIGINS).toBe('');
+  });
+
+  it('forwards the audit signing key from the gateway secret to the apps/api container', () => {
+    const env = apiContainerEnv({ ...base, AUDIT_SIGNING_KEY: AUDIT_KEY } as GatewayEnv);
+    expect(env.AUDIT_SIGNING_KEY).toBe(AUDIT_KEY);
+  });
+
+  it('sends a blank audit key when the secret is unset, so apps/api reports it as missing', () => {
+    expect(apiContainerEnv(base).AUDIT_SIGNING_KEY).toBe('');
+  });
+});
+
+describe('auditSigningConfigured', () => {
+  it('is true when the key is set', () => {
+    expect(auditSigningConfigured({ AUDIT_SIGNING_KEY: AUDIT_KEY })).toBe(true);
+  });
+
+  it('is false when the key is unset or blank', () => {
+    expect(auditSigningConfigured({})).toBe(false);
+    expect(auditSigningConfigured({ AUDIT_SIGNING_KEY: '   ' })).toBe(false);
   });
 });

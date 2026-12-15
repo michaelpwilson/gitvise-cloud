@@ -59,6 +59,13 @@ export interface GatewayEnv extends GitViseBindings {
    */
   readonly INTERNAL_GATEWAY_SECRET?: string | undefined;
 
+  /**
+   * Secret. Base64 DER PKCS#8 Ed25519 private key that signs enterprise audit records. It is forwarded to the apps/api
+   * container, the only service that writes audit records. Without it apps/api skips every audit record and logs a
+   * warning. `/api/health` reports whether it is set, never its value. Set with `wrangler secret put AUDIT_SIGNING_KEY`.
+   */
+  readonly AUDIT_SIGNING_KEY?: string | undefined;
+
   /** Secret. Stripe API key used for Checkout sessions. */
   readonly STRIPE_SECRET_KEY?: string | undefined;
   /** Secret. Signing secret for webhook endpoints (`whsec_...`). Without it, the webhook route refuses everything. */

@@ -65,6 +65,7 @@ export type ApiContainerEnv = {
   readonly GITVISE_RUNTIME: string;
   readonly CLOUDFLARE_GATEWAY_URL: string;
   readonly INTERNAL_GATEWAY_SECRET: string;
+  readonly AUDIT_SIGNING_KEY: string;
   readonly NATIVE_CORE_HEALTH_METRICS_URL: string;
   readonly WEBAUTHN_RP_ID: string;
   readonly WEBAUTHN_RP_NAME: string;
@@ -77,10 +78,20 @@ export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
     GITVISE_RUNTIME: 'cloudflare',
     CLOUDFLARE_GATEWAY_URL: env.CLOUDFLARE_GATEWAY_URL ?? '',
     INTERNAL_GATEWAY_SECRET: env.INTERNAL_GATEWAY_SECRET ?? '',
+    // Without this, apps/api refuses every audit record. The same secret is the only source for the container.
+    AUDIT_SIGNING_KEY: env.AUDIT_SIGNING_KEY ?? '',
     // gitvise-healthd runs beside apps/api in this container (start-container.sh), on this port.
     NATIVE_CORE_HEALTH_METRICS_URL: API_CONTAINER_HEALTH_METRICS_URL,
     WEBAUTHN_RP_ID: env.WEBAUTHN_RP_ID ?? '',
     WEBAUTHN_RP_NAME: env.WEBAUTHN_RP_NAME ?? '',
     WEBAUTHN_ORIGINS: env.WEBAUTHN_ORIGINS ?? '',
   };
+}
+
+/**
+ * Whether the audit signing key is set on the gateway, which is the same binding the apps/api container receives.
+ * Reports presence only. The value never leaves the Worker.
+ */
+export function auditSigningConfigured(env: Pick<GatewayEnv, 'AUDIT_SIGNING_KEY'>): boolean {
+  return (env.AUDIT_SIGNING_KEY ?? '').trim() !== '';
 }
