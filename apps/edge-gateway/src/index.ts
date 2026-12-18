@@ -12,6 +12,7 @@ import { reconcileBilling } from './billing/reconcile';
 import { pruneExpiredSessions } from './auth/sessions';
 import { deliverApiJobs, API_JOBS_QUEUE } from './queues/api-jobs';
 import type { ApiJobMessage } from './queues/api-job-message';
+import { wakeSelfHostLoop } from './self-host/loop';
 
 // Classes wrangler binds by name. They must be exported from the entry module.
 export {
@@ -53,6 +54,18 @@ export default {
    * failed to write. The run is idempotent, so an overlapping or retried invocation is harmless.
    */
   scheduled(_controller: ScheduledController, env: GatewayEnv, ctx: ExecutionContext): void {
+    ctx.waitUntil(
+      wakeSelfHostLoop(env).then(
+        (outcome) => {
+          if (outcome !== 'off') {
+            console.log(JSON.stringify({ event: 'self_host.tick', outcome }));
+          }
+        },
+        (error: unknown) => {
+          console.error(`self-hosting loop wake-up failed: ${error instanceof Error ? error.message : String(error)}`);
+        },
+      ),
+    );
     ctx.waitUntil(
       pruneExpiredSessions(env.D1).catch((error: unknown) => {
         console.error(`session pruning failed: ${error instanceof Error ? error.message : String(error)}`);

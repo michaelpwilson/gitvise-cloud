@@ -79,6 +79,15 @@ export interface GatewayEnv extends GitViseBindings {
   readonly BILLING_RETURN_URL?: string | undefined;
 
   /**
+   * The loop in which this instance builds itself. Plain vars in wrangler.jsonc. The loop runs only when both the
+   * workspace and the repository are set, and spends only when the ceiling (tokens per UTC day) is set too. All
+   * three are forwarded to the apps/api container. See ./self-host/loop.ts.
+   */
+  readonly SELF_HOST_WORKSPACE_ID?: string | undefined;
+  readonly SELF_HOST_REPOSITORY_ID?: string | undefined;
+  readonly SELF_HOST_DAILY_TOKEN_CEILING?: string | undefined;
+
+  /**
    * Cloudflare Email Service binding, used for the signup confirmation email. Without it, signup refuses to start,
    * so no account is created that cannot be confirmed. Set in wrangler.jsonc under `send_email`.
    */
