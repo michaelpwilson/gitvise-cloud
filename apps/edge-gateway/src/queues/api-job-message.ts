@@ -2,6 +2,14 @@
 export const API_JOBS_QUEUE = 'gitvise-api-jobs';
 
 /**
+ * Whether a delivered batch came from the apps/api job queue. Staging has its own queue under the same name with a
+ * `-staging` suffix (see scripts/staging-config.mjs), and one Worker build serves both.
+ */
+export function isApiJobsQueue(name: string): boolean {
+  return name === API_JOBS_QUEUE || name === `${API_JOBS_QUEUE}-staging`;
+}
+
+/**
  * One job on the apps/api queue. `queue` is the BullMQ queue name the apps/api processor is registered under, so one
  * Cloudflare Queue carries every queue. `parentJobId` is set for a flow child. When this job completes, the gateway
  * counts it toward its parent, and the parent is enqueued once every child has completed.

@@ -10,8 +10,8 @@ import { createBaselineHandlers } from './swarm/handlers';
 import { createApiBuildHandlers } from './swarm/api-build-handler';
 import { reconcileBilling } from './billing/reconcile';
 import { pruneExpiredSessions } from './auth/sessions';
-import { deliverApiJobs, API_JOBS_QUEUE } from './queues/api-jobs';
-import type { ApiJobMessage } from './queues/api-job-message';
+import { deliverApiJobs } from './queues/api-jobs';
+import { isApiJobsQueue, type ApiJobMessage } from './queues/api-job-message';
 import { wakeSelfHostLoop } from './self-host/loop';
 
 // Classes wrangler binds by name. They must be exported from the entry module.
@@ -31,7 +31,7 @@ export default {
   fetch: app.fetch,
 
   async queue(batch: MessageBatch<unknown>, env: GatewayEnv): Promise<void> {
-    if (batch.queue === API_JOBS_QUEUE) {
+    if (isApiJobsQueue(batch.queue)) {
       await deliverApiJobs(batch as MessageBatch<ApiJobMessage>, env);
       return;
     }

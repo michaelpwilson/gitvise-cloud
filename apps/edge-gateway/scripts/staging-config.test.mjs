@@ -1,0 +1,105 @@
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { test } from 'node:test';
+import { parseJsonc, stagingConfigOf } from './staging-config.mjs';
+
+const production = parseJsonc(readFileSync(new URL('../wrangler.jsonc', import.meta.url), 'utf8'));
+const resources = {
+  workersSubdomain: 'example-sub',
+  d1DatabaseId: '00000000-0000-4000-8000-000000000001',
+  kvNamespaceId: '0123456789abcdef0123456789abcdef',
+};
+
+test('parseJsonc reads comments, trailing commas, and // inside strings', () => {
+  assert.deepEqual(parseJsonc('{ // note\n "a": "http://x//y", /* b */ "c": [1, 2,], }'), { a: 'http://x//y', c: [1, 2] });
+});
+
+test('staging gets its own Worker and no production routes', () => {
+  const staging = stagingConfigOf(production, resources);
+  assert.equal(staging.name, 'gitvise-edge-gateway-staging');
+  assert.equal(staging.routes, undefined);
+  assert.equal(staging.workers_dev, true);
+});
+
+test('no staging binding names a production resource', () => {
+  const staging = stagingConfigOf(production, resources);
+  const productionNames = new Set([
+    production.name,
+    ...production.r2_buckets.map((bucket) => bucket.bucket_name),
+    ...production.vectorize.map((index) => index.index_name),
+    ...production.d1_databases.flatMap((db) => [db.database_name, db.database_id]),
+    ...production.kv_namespaces.map((kv) => kv.id),
+    ...production.workflows.map((workflow) => workflow.name),
+    ...production.queues.producers.map((producer) => producer.queue),
+    ...production.queues.consumers.flatMap((consumer) => [consumer.queue, consumer.dead_letter_queue]),
+  ]);
+  const stagingNames = [
+    staging.name,
+    ...staging.r2_buckets.map((bucket) => bucket.bucket_name),
+    ...staging.vectorize.map((index) => index.index_name),
+    ...staging.d1_databases.flatMap((db) => [db.database_name, db.database_id]),
+    ...staging.kv_namespaces.map((kv) => kv.id),
+    ...staging.workflows.map((workflow) => workflow.name),
+    ...staging.queues.producers.map((producer) => producer.queue),
+    ...staging.queues.consumers.flatMap((consumer) => [consumer.queue, consumer.dead_letter_queue]),
+    ...staging.containers.map((container) => container.name),
+    ...staging.ratelimits.map((limit) => limit.namespace_id),
+  ];
+  for (const name of stagingNames) {
+    assert.equal(typeof name, 'string');
+    assert.equal(productionNames.has(name), false, `${name} is a production resource`);
+  }
+  assert.equal(staging.ratelimits[0].namespace_id === production.ratelimits[0].namespace_id, false);
+});
+
+test('refuses to build a config that would point at the production database or KV', () => {
+  assert.throws(() => stagingConfigOf(production, { ...resources, d1DatabaseId: production.d1_databases[0].database_id }), /production/);
+  assert.throws(() => stagingConfigOf(production, { ...resources, kvNamespaceId: production.kv_namespaces[0].id }), /production/);
+});
+
+test('refuses missing or malformed resources', () => {
+  assert.throws(() => stagingConfigOf(production, { ...resources, d1DatabaseId: '' }), /d1DatabaseId/);
+  assert.throws(() => stagingConfigOf(production, { ...resources, kvNamespaceId: undefined }), /kvNamespaceId/);
+  assert.throws(() => stagingConfigOf(production, { ...resources, workersSubdomain: 'a.b' }), /workersSubdomain/);
+});
+
+test('every URL the Worker hands out is a staging URL, and passkeys are tied to the staging web host', () => {
+  const { vars } = stagingConfigOf(production, resources);
+  assert.equal(vars.CLOUDFLARE_GATEWAY_URL, 'https://gitvise-edge-gateway-staging.example-sub.workers.dev');
+  assert.equal(vars.PUBLIC_APP_URL, 'https://gitvise-web-staging.example-sub.workers.dev');
+  assert.equal(vars.WEBAUTHN_RP_ID, 'gitvise-web-staging.example-sub.workers.dev');
+  assert.equal(vars.WEBAUTHN_ORIGINS, 'https://gitvise-web-staging.example-sub.workers.dev');
+  for (const [key, value] of Object.entries(vars)) {
+    assert.equal(/(^|\/\/)(web|api)\.gitvise\.com/.test(String(value)), false, `${key} still names a production host`);
+  }
+});
+
+test('nothing can be bought on staging', () => {
+  const { vars } = stagingConfigOf(production, resources);
+  for (const key of Object.keys(vars).filter((name) => name.startsWith('STRIPE_PRICE_'))) {
+    assert.equal(vars[key], '');
+  }
+});
+
+test('the self-hosting settings appear only when given, and the ceiling is required with them', () => {
+  assert.equal('SELF_HOST_REPOSITORY_ID' in stagingConfigOf(production, resources).vars, false);
+  const selfHost = { workspaceId: 'w', repositoryId: 'r', dailyTokenCeiling: 500000 };
+  const { vars } = stagingConfigOf(production, { ...resources, selfHost });
+  assert.equal(vars.SELF_HOST_WORKSPACE_ID, 'w');
+  assert.equal(vars.SELF_HOST_REPOSITORY_ID, 'r');
+  assert.equal(vars.SELF_HOST_DAILY_TOKEN_CEILING, '500000');
+  assert.throws(() => stagingConfigOf(production, { ...resources, selfHost: { workspaceId: 'w', repositoryId: 'r' } }), /dailyTokenCeiling/);
+});
+
+test('staging runs few containers, so an idle staging costs little', () => {
+  const staging = stagingConfigOf(production, resources);
+  for (const container of staging.containers) {
+    assert.ok(container.max_instances <= 3, `${container.class_name} allows ${container.max_instances}`);
+  }
+});
+
+test('the production config object is not changed', () => {
+  const before = JSON.stringify(production);
+  stagingConfigOf(production, resources);
+  assert.equal(JSON.stringify(production), before);
+});
