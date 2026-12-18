@@ -28,4 +28,4 @@ openssl rand -hex 32 | put SESSION_SECRET
 openssl rand -hex 32 | put INTERNAL_GATEWAY_SECRET
 # Base64 DER PKCS#8 Ed25519 private key, the form apps/api expects for signing audit records.
 openssl genpkey -algorithm ed25519 -outform DER | openssl base64 -A | put AUDIT_SIGNING_KEY
-echo "staging-secrets: done. Deploy with: npm run deploy:cloudflare -- --env staging (from the gitvise repo)"
+echo "staging-secrets: done. Deploy with: node scripts/deploy-cloudflare.mjs --env staging (from the gitvise repo)"
