@@ -164,6 +164,32 @@ describe('MeteredInferenceDecorator', () => {
   });
 });
 
+describe('MeteredInferenceDecorator.embed', () => {
+  it('charges embeddings for their tokens, not a penny per call', async () => {
+    const orgId = uniqueId('org');
+    const records: UsageRecord[] = [];
+    const metered = new MeteredInferenceDecorator({
+      inner: { ...fakeInner(), embed: async (call: { inputs: readonly string[] }) => call.inputs.map(() => [0.1]) } as never,
+      guards: testEnv.BILLING_GUARD,
+      externalFallbackConfigured: false,
+      describeModel: () => 'test-model',
+      embeddingModel: 'embed-model',
+      onSettled: (record) => void records.push(record),
+    });
+    // About 7,000 tokens a call, as indexing a repository sends them.
+    const text = 'x'.repeat(28_000);
+    for (let index = 0; index < 60; index += 1) {
+      await metered.embed({ requestId: `embed-${orgId}-${index}`, inputs: [text] }, { orgId, userId: 'user-1' }, { wallet: 'meter' });
+    }
+    const tokens = records.reduce((sum, record) => sum + record.promptTokens, 0);
+    const charged = records.reduce((sum, record) => sum + record.costPence, 0);
+    expect(records).toHaveLength(60);
+    // 5 pence per million tokens. Rounding each call up would have charged 60 pence.
+    expect(charged).toBe(Math.floor((tokens * 5) / 1_000_000));
+    expect(charged).toBeLessThan(5);
+  });
+});
+
 describe('DirectInferenceDisabled', () => {
   it('refuses direct stream calls, so unmetered inference cannot reach the engine', () => {
     const guarded = new DirectInferenceDisabled(fakeInner());

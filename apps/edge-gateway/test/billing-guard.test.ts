@@ -158,4 +158,29 @@ describe('BillingGuardDurableObject', () => {
     expect(status.heldPence).toBe(0);
     expect(status.monthlyPence).toBe(100);
   });
+  it('charges fractions of a penny by carrying them forward, so many small calls cost what their tokens cost', async () => {
+    const stub = testEnv.BILLING_GUARD.getByName(uniqueId('org'));
+    await stub.grant({ ref: 'grant-1', bucket: 'topup', amountPence: 100 });
+
+    // 645 calls of 6,857 tokens at 5 pence per million: 34,285 micro-pence each, about 22 pence in all.
+    const costs: number[] = [];
+    for (let index = 0; index < 645; index += 1) {
+      const record = await stub.settle({ requestId: `embed-${index}`, actualPence: 1, actualMicroPence: 34_285, usage: USAGE });
+      costs.push(record.costPence);
+    }
+
+    const debited = costs.reduce((sum, pence) => sum + pence, 0);
+    expect(debited).toBe(Math.floor((645 * 34_285) / 1_000_000));
+    expect(debited).toBe(22);
+    expect((await stub.status()).topupPence).toBe(78);
+    // Most calls debit nothing; none is free, because its fraction is charged by a later call.
+    expect(costs.filter((pence) => pence === 0).length).toBeGreaterThan(600);
+  });
+
+  it('still rounds a call up to a whole penny when no fraction is given', async () => {
+    const stub = testEnv.BILLING_GUARD.getByName(uniqueId('org'));
+    await stub.grant({ ref: 'grant-1', bucket: 'topup', amountPence: 10 });
+    const record = await stub.settle({ requestId: 'gen-1', actualPence: 1, usage: USAGE });
+    expect(record.costPence).toBe(1);
+  });
 });

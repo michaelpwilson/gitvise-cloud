@@ -118,7 +118,9 @@ export class MeteredInferenceDecorator {
   }
 
   /**
-   * Metered embedding. Reserves an estimate, embeds, and settles the estimated token count once. Embedding has
+   * Metered embedding. Reserves an estimate, embeds, and settles the estimated token count once. An embedding call
+   * costs a fraction of a penny, and indexing a repository is hundreds of them, so the cost is settled exactly and
+   * the fraction carried: rounding each call up to a penny charged about thirty times the token cost. Embedding has
    * no tier of its own, so it is billed at the cheapest tier's rate and the usage row records the embedding
    * model id. A failed call releases its hold.
    */
@@ -157,6 +159,7 @@ export class MeteredInferenceDecorator {
       },
       { promptTokens, completionTokens: 0, totalTokens: promptTokens },
       0,
+      true,
     );
     return vectors;
   }
@@ -230,6 +233,8 @@ export class MeteredInferenceDecorator {
     },
     providerUsage: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined,
     producedChars: number,
+    /** Charge the exact token cost and carry the fraction, instead of rounding this call up to a penny. */
+    fractional = false,
   ): Promise<void> {
     // Without provider usage (cancel, or a stream that ended early), fall back to the same estimate the adapter uses.
     const promptTokens = providerUsage?.promptTokens ?? call.promptEstimate;
@@ -241,6 +246,8 @@ export class MeteredInferenceDecorator {
       const record = await guard.settle({
         requestId: call.requestId,
         actualPence,
+        // The rate is pence per million tokens, so tokens times rate is the cost in millionths of a penny.
+        ...(fractional ? { actualMicroPence: totalTokens * call.ratePence } : {}),
         usage: {
           orgId: call.principal.orgId,
           userId: call.principal.userId,

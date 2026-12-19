@@ -36,6 +36,8 @@ interface BillingState {
   topupPence: number;
   hardCap: boolean;
   holds: Record<string, Hold>;
+  /** Millionths of a penny owed by fractional calls and not yet debited. Always under one penny. Absent means zero. */
+  carryMicroPence?: number;
 }
 
 export interface BillingStatus {
@@ -55,6 +57,12 @@ export type ReserveResult =
 export interface SettleInput {
   readonly requestId: string;
   readonly actualPence: number;
+  /**
+   * The exact cost in millionths of a penny, for calls far cheaper than a penny each (embeddings). When given, the
+   * call is charged whole pence out of a running total and the remainder waits for the next such call, so a
+   * thousand small calls cost what their tokens cost and no call is free. `actualPence` is ignored.
+   */
+  readonly actualMicroPence?: number;
   readonly usage: UsageFacts;
 }
 
@@ -167,7 +175,13 @@ export class BillingGuardDurableObject extends DurableObject<unknown> {
     const state = this.load();
     delete state.holds[input.requestId];
 
-    const costPence = Math.ceil(input.actualPence);
+    let costPence = Math.ceil(input.actualPence);
+    if (input.actualMicroPence !== undefined) {
+      assertPence(input.actualMicroPence);
+      const owed = (state.carryMicroPence ?? 0) + input.actualMicroPence;
+      costPence = Math.floor(owed / MICRO_PENCE);
+      state.carryMicroPence = owed % MICRO_PENCE;
+    }
     const monthlyDebitPence = Math.min(Math.max(state.monthlyPence, 0), costPence);
     const topupDebitPence = costPence - monthlyDebitPence;
     state.monthlyPence -= monthlyDebitPence;
@@ -208,6 +222,8 @@ export class BillingGuardDurableObject extends DurableObject<unknown> {
     this.ctx.storage.kv.put(STATE_KEY, state);
   }
 }
+
+const MICRO_PENCE = 1_000_000;
 
 const DEFAULT_STATE: BillingState = { monthlyPence: 0, topupPence: 0, hardCap: true, holds: {} };
 
