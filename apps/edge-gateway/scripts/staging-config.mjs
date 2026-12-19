@@ -85,7 +85,8 @@ function stagingQueue(name) {
   return name.endsWith('-dlq') ? `${name.slice(0, -4)}${STAGING_SUFFIX}-dlq` : `${name}${STAGING_SUFFIX}`;
 }
 
-const STAGING_MAX_INSTANCES = { GitViseSandbox: 3, PreviewContainer: 1, GitViseApiContainer: 1, GitViseCheckSandbox: 1 };
+// The check container gets six: a whole-project check is five runs at once, and each sleeps when it is done.
+const STAGING_MAX_INSTANCES = { GitViseSandbox: 3, PreviewContainer: 1, GitViseApiContainer: 1, GitViseCheckSandbox: 6 };
 
 export function stagingConfigOf(production, resources) {
   const subdomain = required(resources, 'workersSubdomain', /^[a-z0-9-]+$/);

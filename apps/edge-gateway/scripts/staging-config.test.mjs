@@ -94,8 +94,11 @@ test('the self-hosting settings appear only when given, and the ceiling is requi
 test('staging runs few containers, so an idle staging costs little', () => {
   const staging = stagingConfigOf(production, resources);
   for (const container of staging.containers) {
-    assert.ok(container.max_instances <= 3, `${container.class_name} allows ${container.max_instances}`);
+    // A check of a whole project is five runs at once: the typecheck and four parts of the tests. They sleep when done.
+    const most = container.class_name === 'GitViseCheckSandbox' ? 6 : 3;
+    assert.ok(container.max_instances <= most, `${container.class_name} allows ${container.max_instances}`);
   }
+  assert.equal(staging.containers.find((container) => container.class_name === 'GitViseCheckSandbox').max_instances, 6);
 });
 
 test('the production config object is not changed', () => {
