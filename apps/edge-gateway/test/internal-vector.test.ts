@@ -157,6 +157,33 @@ describe('POST /internal/ports/vector/delete', () => {
     expect(vectorize.vectors.has(`${ns}-a`)).toBe(false);
   });
 
+  it('clears a row whose id the index would refuse, without asking the index to delete it', async () => {
+    // A write of an over-long id was once recorded here and then refused by Vectorize. The row has no vector.
+    const { vectorize, env } = setup();
+    const ns = uniqueId('repo');
+    const stale = `${ns}-${'x'.repeat(80)}`;
+    await env.D1.prepare('INSERT INTO vector_index (id, namespace, kind, payload) VALUES (?1, ?2, ?3, ?4)')
+      .bind(stale, ns, 'code-embedding', JSON.stringify({ filePath: 'a.ts' }))
+      .run();
+    await upsert(env, [record(`${ns}-a`, ns, 'code-embedding', { filePath: 'a.ts' })]);
+
+    const response = await call('/internal/ports/vector/delete', { namespace: ns, payloadIn: { filePath: ['a.ts'] } }, env);
+
+    expect(response.status).toBe(200);
+    expect(vectorize.deletes).toEqual([[`${ns}-a`]]);
+    const left = await env.D1.prepare('SELECT count(*) AS n FROM vector_index WHERE namespace = ?1').bind(ns).first<{ n: number }>();
+    expect(left?.n).toBe(0);
+  });
+
+  it('refuses a write whose id the index would refuse, before recording anything', async () => {
+    const { env } = setup();
+    const ns = uniqueId('repo');
+    const response = await upsert(env, [record(`${ns}-${'x'.repeat(80)}`, ns, 'code-embedding', { filePath: 'a.ts' })]);
+    expect(response.status).toBe(400);
+    const left = await env.D1.prepare('SELECT count(*) AS n FROM vector_index WHERE namespace = ?1').bind(ns).first<{ n: number }>();
+    expect(left?.n).toBe(0);
+  });
+
   it('deletes every match across more than one page', async () => {
     const { vectorize, env } = setup();
     const ns = uniqueId('repo');

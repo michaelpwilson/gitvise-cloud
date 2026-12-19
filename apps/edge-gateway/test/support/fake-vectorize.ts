@@ -32,6 +32,7 @@ export function fakeVectorize(): FakeVectorize {
     deletes,
     failNextDelete: undefined,
     async upsert(batch) {
+      for (const vector of batch) assertIdFits(vector.id);
       for (const vector of batch) vectors.set(vector.id, vector);
       return { mutationId: `up-${batch.length}` };
     },
@@ -53,6 +54,7 @@ export function fakeVectorize(): FakeVectorize {
     },
     async deleteByIds(ids) {
       deletes.push([...ids]);
+      for (const id of ids) assertIdFits(id);
       if (fake.failNextDelete !== undefined) {
         const message = fake.failNextDelete;
         fake.failNextDelete = undefined;
@@ -63,6 +65,12 @@ export function fakeVectorize(): FakeVectorize {
     },
   };
   return fake;
+}
+
+/** Vectorize refuses an id over 64 bytes, on a write and on a delete alike. */
+function assertIdFits(id: string): void {
+  const bytes = new TextEncoder().encode(id).length;
+  if (bytes > 64) throw new Error(`id too long; max is 64 bytes, got ${bytes} bytes`);
 }
 
 function cosine(a: readonly number[], b: readonly number[]): number {

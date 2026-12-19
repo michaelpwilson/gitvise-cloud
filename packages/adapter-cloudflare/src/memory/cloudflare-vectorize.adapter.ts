@@ -47,6 +47,11 @@ export class CloudflareVectorizeAdapter implements VectorMemoryPort {
       if (record.payload[KIND_KEY] !== undefined) {
         throw invalid(`payload may not use the reserved key "${KIND_KEY}"`);
       }
+      // Checked before the index row is written. Vectorize would refuse the vector, and the row left behind would
+      // name a vector that does not exist.
+      if (!idFits(record.id)) {
+        throw invalid(`a vector id may be at most ${MAX_ID_BYTES} bytes`);
+      }
     }
     for (const group of chunk(records, UPSERT_BATCH)) {
       for (const rows of chunk(group, INDEX_BATCH)) {
@@ -112,8 +117,11 @@ export class CloudflareVectorizeAdapter implements VectorMemoryPort {
       const rows = await this.db.prepare(sql).bind(...params).all<{ id: string }>();
       const ids = rows.results.map((row) => row.id);
       if (ids.length === 0) return;
+      // A row with an id Vectorize refuses has no vector: it was recorded before a write that was then refused.
+      // Vectorize refuses to delete such an id too, which once left those paths impossible to index again.
+      const held = ids.filter(idFits);
       try {
-        await this.index.deleteByIds(ids);
+        if (held.length > 0) await this.index.deleteByIds(held);
       } catch (error) {
         throw upstreamError('vector delete failed', error);
       }
@@ -131,6 +139,13 @@ export class CloudflareVectorizeAdapter implements VectorMemoryPort {
     }));
     await this.db.prepare(UPSERT_INDEX_SQL).bind(JSON.stringify(rows)).run();
   }
+}
+
+/** The longest id Vectorize accepts, in bytes. */
+const MAX_ID_BYTES = 64;
+
+function idFits(id: string): boolean {
+  return new TextEncoder().encode(id).length <= MAX_ID_BYTES;
 }
 
 const UPSERT_INDEX_SQL = `INSERT INTO vector_index (id, namespace, kind, payload)
