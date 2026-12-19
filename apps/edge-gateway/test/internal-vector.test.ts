@@ -184,6 +184,35 @@ describe('POST /internal/ports/vector/delete', () => {
     expect(left?.n).toBe(0);
   });
 
+  it('deletes more vectors than the index takes in one call, a hundred at a time', async () => {
+    const { vectorize, env } = setup();
+    const ns = uniqueId('repo');
+    const records = Array.from({ length: 230 }, (_, index) => record(`${ns.slice(0, 40)}-${index}`, ns, 'code-embedding', { filePath: 'big.ts' }));
+    await upsert(env, records);
+
+    const response = await call('/internal/ports/vector/delete', { namespace: ns, payloadIn: { filePath: ['big.ts'] } }, env);
+
+    expect(response.status).toBe(200);
+    expect(vectorize.deletes.map((ids) => ids.length)).toEqual([100, 100, 30]);
+    expect(vectorize.vectors.size).toBe(0);
+  });
+
+  it('deletes a vector whose id holds a NUL character, as ids written before they were hashed do', async () => {
+    const { vectorize, env } = setup();
+    const ns = uniqueId('repo');
+    const legacy = ['c', ns.slice(0, 40), '0'].join('\u0000');
+    await upsert(env, [record(legacy, ns, 'code-embedding', { filePath: 'a.ts' })]);
+    expect(vectorize.vectors.has(legacy)).toBe(true);
+
+    const response = await call('/internal/ports/vector/delete', { namespace: ns, payloadIn: { filePath: ['a.ts'] } }, env);
+
+    expect(response.status).toBe(200);
+    expect(vectorize.deletes).toEqual([[legacy]]);
+    expect(vectorize.vectors.has(legacy)).toBe(false);
+    const left = await env.D1.prepare('SELECT count(*) AS n FROM vector_index WHERE namespace = ?1').bind(ns).first<{ n: number }>();
+    expect(left?.n).toBe(0);
+  });
+
   it('deletes every match across more than one page', async () => {
     const { vectorize, env } = setup();
     const ns = uniqueId('repo');

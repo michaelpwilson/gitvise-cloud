@@ -121,7 +121,7 @@ export class CloudflareVectorizeAdapter implements VectorMemoryPort {
       // Vectorize refuses to delete such an id too, which once left those paths impossible to index again.
       const held = ids.filter(idFits);
       try {
-        if (held.length > 0) await this.index.deleteByIds(held);
+        for (const ids of chunk(held, MAX_DELETE_IDS)) await this.index.deleteByIds(ids);
       } catch (error) {
         throw upstreamError('vector delete failed', error);
       }
@@ -140,6 +140,12 @@ export class CloudflareVectorizeAdapter implements VectorMemoryPort {
     await this.db.prepare(UPSERT_INDEX_SQL).bind(JSON.stringify(rows)).run();
   }
 }
+
+/**
+ * The most ids Vectorize deletes in one call; 101 is refused. A page of index rows is larger than this, and sending
+ * it whole made any path with more than a hundred vectors impossible to index again.
+ */
+const MAX_DELETE_IDS = 100;
 
 /** The longest id Vectorize accepts, in bytes. */
 const MAX_ID_BYTES = 64;

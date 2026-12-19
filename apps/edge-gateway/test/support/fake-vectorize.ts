@@ -54,6 +54,8 @@ export function fakeVectorize(): FakeVectorize {
     },
     async deleteByIds(ids) {
       deletes.push([...ids]);
+      // Vectorize deletes at most 100 ids in one call: 101 is refused with "too many ids in payload".
+      if (ids.length > 100) throw new Error(`too many ids in payload; max id count is 100, got ${ids.length}`);
       for (const id of ids) assertIdFits(id);
       if (fake.failNextDelete !== undefined) {
         const message = fake.failNextDelete;
