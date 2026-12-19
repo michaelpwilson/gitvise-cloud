@@ -23,7 +23,12 @@ const NATIVE_ENGINE_HOME = 'packages/core-native/git-engine/git-engine.linux-x64
 const PROJECT = /^((?:apps|libs|packages)\/[a-z0-9][a-z0-9-]*)(?:\/|$)/;
 const PLAIN = /^[A-Za-z0-9_@()[\]][A-Za-z0-9_.@()[\]-]*(\/[A-Za-z0-9_.@()[\]][A-Za-z0-9_.@()[\]-]*)*$/;
 
-/** Reads the plan argument. Anything but two lists of plain paths inside a project is refused. */
+/** `part` is "2/4": the second of four shares of a whole project's tests. One digit each, so at most nine. */
+const PART = /^([1-9])\/([1-9])$/;
+
+/**
+ * Reads the plan argument. Anything but two lists of plain paths inside a project, and at most a part, is refused.
+ */
 export function planOf(text) {
   let value;
   try {
@@ -32,10 +37,19 @@ export function planOf(text) {
     throw new Error('the plan is not JSON');
   }
   const keys = value === null || typeof value !== 'object' ? [] : Object.keys(value).sort();
-  if (keys.length !== 2 || keys[0] !== 'tests' || keys[1] !== 'typecheck') {
-    throw new Error('the plan must have exactly "typecheck" and "tests"');
+  const lists = keys.filter((key) => key !== 'part');
+  if (lists.length !== 2 || lists[0] !== 'tests' || lists[1] !== 'typecheck' || keys.length > 3) {
+    throw new Error('the plan must have exactly "typecheck" and "tests", and at most a "part"');
   }
-  for (const key of keys) {
+  let part;
+  if (keys.includes('part')) {
+    const match = typeof value.part === 'string' ? PART.exec(value.part) : null;
+    if (match === null || Number(match[1]) > Number(match[2])) {
+      throw new Error('plan.part must be like "2/4"');
+    }
+    part = { index: Number(match[1]), of: Number(match[2]) };
+  }
+  for (const key of lists) {
     const list = value[key];
     if (!Array.isArray(list) || list.length > 100) {
       throw new Error(`plan.${key} must be a list of at most 100 paths`);
@@ -51,13 +65,19 @@ export function planOf(text) {
       }
     }
   }
-  return { typecheck: [...value.typecheck], tests: [...value.tests] };
+  return { typecheck: [...value.typecheck], tests: [...value.tests], ...(part === undefined ? {} : { part }) };
 }
 
-/** The commands a plan runs, in order. `exists` says whether a file is in the workspace. */
+/**
+ * The commands a plan runs, in order. `exists` says whether a file is in the workspace.
+ *
+ * A whole project's tests can take longer than one run is allowed, so the API may ask for them in parts. Part 1
+ * runs everything else too. A later part runs only its share of each whole project.
+ */
 export function commandsFor(plan, exists) {
   const commands = [];
-  for (const project of plan.typecheck) {
+  const later = plan.part !== undefined && plan.part.index > 1;
+  for (const project of later ? [] : plan.typecheck) {
     const tsconfig = ['tsconfig.app.json', 'tsconfig.lib.json', 'tsconfig.json'].map((name) => `${project}/${name}`).find(exists);
     if (tsconfig === undefined) {
       throw new Error(`${project} has no tsconfig, so it cannot be typechecked`);
@@ -83,7 +103,14 @@ export function commandsFor(plan, exists) {
     }
     const jest = [process.execPath, 'node_modules/jest/bin/jest.js', '-c', config, '--ci', '--runInBand', '--watchman=false'];
     if (group.whole) {
-      commands.push({ name: `test ${project}`, argv: jest });
+      commands.push(
+        plan.part === undefined
+          ? { name: `test ${project}`, argv: jest }
+          : { name: `test ${project} (part ${plan.part.index} of ${plan.part.of})`, argv: [...jest, `--shard=${plan.part.index}/${plan.part.of}`] },
+      );
+      continue;
+    }
+    if (later) {
       continue;
     }
     if (group.files.length > 0) {

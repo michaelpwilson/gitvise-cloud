@@ -67,3 +67,26 @@ test('a project with no tsconfig or no jest config cannot be checked, which is r
 test('the could-not-run exit code is not one a failing test produces', () => {
   assert.equal(COULD_NOT_RUN_EXIT, 78);
 });
+
+test('a plan may name one part of a whole project’s tests, as "2/4", and nothing else extra', () => {
+  assert.deepEqual(planOf('{"typecheck":[],"tests":["apps/api"],"part":"2/4"}'), {
+    typecheck: [],
+    tests: ['apps/api'],
+    part: { index: 2, of: 4 },
+  });
+  for (const bad of ['"0/4"', '"5/4"', '"2"', '"2/40"', '"x/y"', '2', '"1/4 --config=x"']) {
+    assert.throws(() => planOf(`{"typecheck":[],"tests":["apps/api"],"part":${bad}}`), /plan/, bad);
+  }
+});
+
+test('part 1 runs everything, with the first share of a whole project; a later part runs only its share', () => {
+  const plan = { typecheck: ['apps/api'], tests: ['apps/api', 'libs/flow/src/a.spec.ts'] };
+  const present = exists('apps/api/tsconfig.app.json', 'apps/api/jest.config.cts', 'libs/flow/jest.config.cts');
+  const first = commandsFor({ ...plan, part: { index: 1, of: 4 } }, present);
+  assert.deepEqual(first.map((command) => command.name), ['typecheck apps/api', 'test apps/api (part 1 of 4)', 'test libs/flow (1 files)']);
+  assert.ok(first[1].argv.includes('--shard=1/4'));
+  assert.ok(!first[2].argv.some((arg) => arg.startsWith('--shard')));
+  const third = commandsFor({ ...plan, part: { index: 3, of: 4 } }, present);
+  assert.deepEqual(third.map((command) => command.name), ['test apps/api (part 3 of 4)']);
+  assert.ok(third[0].argv.includes('--shard=3/4'));
+});
