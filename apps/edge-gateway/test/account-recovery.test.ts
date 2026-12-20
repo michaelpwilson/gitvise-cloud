@@ -1,0 +1,375 @@
+import { describe, expect, it } from 'vitest';
+import { app } from '../src/app';
+import type { GatewayEnv } from '../src/env';
+import { hashRecoveryToken, MAX_REDEEMS_PER_IP, MAX_REQUESTS_PER_ADDRESS, MAX_REQUESTS_PER_IP } from '../src/routes/recovery';
+import { registerAccount, sessionCookie, TEST_PASSWORD, type Account } from './support/auth';
+import { httpEnv, testEnv, uniqueId } from './support/bindings';
+
+const APP_URL = 'https://gitvise.test';
+const NEW_PASSWORD = 'a brand new passphrase 42';
+
+type Message = { to: string; from: string; subject: string; text: string; html: string };
+
+/** A sender that records every message, so a test can read the link the email carries. No email leaves the test. */
+class RecordingMailer {
+  readonly sent: Message[] = [];
+  send(message: Message): Promise<unknown> {
+    this.sent.push(message);
+    return Promise.resolve({ messageId: uniqueId('msg') });
+  }
+  tokens(): string[] {
+    return this.sent.map((message) => {
+      const match = message.text.match(/\/reset-password#token=([A-Za-z0-9_-]+)/);
+      if (match?.[1] === undefined) throw new Error('no recovery link in the email');
+      return match[1];
+    });
+  }
+  lastToken(): string {
+    const token = this.tokens().at(-1);
+    if (token === undefined) throw new Error('no recovery email was sent');
+    return token;
+  }
+}
+
+function recoveryEnv(mailer: RecordingMailer, overrides: Partial<GatewayEnv> = {}): GatewayEnv {
+  return httpEnv({ EMAIL: mailer as unknown as GatewayEnv['EMAIL'], PUBLIC_APP_URL: APP_URL, ...overrides });
+}
+
+/** Each test calls from its own address, so one test's requests never count against another's limit. */
+function freshIp(): string {
+  const part = () => Math.floor(Math.random() * 65_536).toString(16);
+  return `2001:db8:${part()}:${part()}:${part()}:${part()}:${part()}:${part()}`;
+}
+
+function post(path: string, body: unknown, ip: string, headers: Record<string, string> = {}): Request {
+  return new Request(`${APP_URL}${path}`, {
+    method: 'POST',
+    headers: { 'content-type': 'application/json', 'cf-connecting-ip': ip, ...headers },
+    body: JSON.stringify(body),
+  });
+}
+
+async function requestLink(env: GatewayEnv, email: string, ip = freshIp()): Promise<Response> {
+  return app.fetch(post('/api/auth/recovery/request', { email }, ip), env);
+}
+
+async function redeem(env: GatewayEnv, body: Record<string, unknown>, ip = freshIp()): Promise<Response> {
+  return app.fetch(post('/api/auth/recovery/redeem', body, ip), env);
+}
+
+async function whoAmI(env: GatewayEnv, cookie: string): Promise<number> {
+  return (await app.fetch(new Request(`${APP_URL}/api/auth/me`, { headers: { cookie } }), env)).status;
+}
+
+async function signIn(env: GatewayEnv, email: string, password: string): Promise<number> {
+  return (await app.fetch(post('/api/auth/login', { email, password }, freshIp()), env)).status;
+}
+
+async function tokenRows(userId: string): Promise<{ token_hash: string; expires_at: number; used_at: number | null; created_at: number }[]> {
+  const rows = await testEnv.D1.prepare(
+    'SELECT token_hash, expires_at, used_at, created_at FROM account_recovery_tokens WHERE user_id = ?1 ORDER BY created_at, rowid',
+  )
+    .bind(userId)
+    .all<{ token_hash: string; expires_at: number; used_at: number | null; created_at: number }>();
+  return rows.results;
+}
+
+/** An account with a link already emailed to it. */
+async function accountWithLink(): Promise<{ env: GatewayEnv; mailer: RecordingMailer; account: Account; token: string }> {
+  const mailer = new RecordingMailer();
+  const env = recoveryEnv(mailer);
+  const account = await registerAccount(env);
+  expect((await requestLink(env, account.email)).status).toBe(202);
+  return { env, mailer, account, token: mailer.lastToken() };
+}
+
+describe('account recovery: asking for a link', () => {
+  it('answers an unknown address exactly as it answers an account, and sends the unknown address nothing', async () => {
+    const mailer = new RecordingMailer();
+    const env = recoveryEnv(mailer);
+    const account = await registerAccount(env);
+
+    const known = await requestLink(env, account.email);
+    const unknown = await requestLink(env, `${uniqueId('nobody')}@example.test`);
+
+    expect(known.status).toBe(202);
+    expect(unknown.status).toBe(known.status);
+    expect(await unknown.text()).toBe(await known.text());
+    expect([...unknown.headers.keys()].sort()).toEqual([...known.headers.keys()].sort());
+    expect(mailer.sent).toHaveLength(1);
+    expect(mailer.sent[0]?.to).toBe(account.email);
+  });
+
+  it('emails a link on the configured web origin, whatever host the request names, and stores only a hash', async () => {
+    const mailer = new RecordingMailer();
+    const env = recoveryEnv(mailer);
+    const account = await registerAccount(env);
+
+    const before = Date.now();
+    const response = await app.fetch(
+      new Request('https://attacker.example/api/auth/recovery/request', {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'cf-connecting-ip': freshIp(),
+          host: 'attacker.example',
+          origin: 'https://attacker.example',
+          'x-forwarded-host': 'attacker.example',
+        },
+        body: JSON.stringify({ email: account.email }),
+      }),
+      env,
+    );
+    expect(response.status).toBe(202);
+
+    const token = mailer.lastToken();
+    expect(mailer.sent[0]?.text).toContain(`${APP_URL}/reset-password#token=${token}`);
+    expect(mailer.sent[0]?.text).not.toContain('attacker.example');
+    expect(mailer.sent[0]?.html).not.toContain('attacker.example');
+    // 32 random bytes, base64url: 43 characters.
+    expect(token).toMatch(/^[A-Za-z0-9_-]{43}$/);
+
+    const rows = await tokenRows(account.userId);
+    expect(rows).toHaveLength(1);
+    expect(rows[0]?.token_hash).toBe(await hashRecoveryToken(token));
+    expect(rows[0]?.token_hash).not.toContain(token);
+    expect(rows[0]?.used_at).toBeNull();
+    const lifetime = (rows[0]?.expires_at ?? 0) - before;
+    expect(lifetime).toBeGreaterThan(29 * 60_000);
+    expect(lifetime).toBeLessThanOrEqual(30 * 60_000 + 5_000);
+  });
+
+  it('refuses to send a link when no web origin is configured, and never falls back to the request host', async () => {
+    const mailer = new RecordingMailer();
+    const account = await registerAccount(recoveryEnv(mailer));
+    for (const origin of [undefined, '', 'not a url', 'https://gitvise.test/path']) {
+      const response = await requestLink(recoveryEnv(mailer, { PUBLIC_APP_URL: origin }), account.email);
+      expect(response.status).toBe(503);
+    }
+    const noSender = await requestLink(httpEnv({ PUBLIC_APP_URL: APP_URL }), account.email);
+    expect(noSender.status).toBe(503);
+    expect(await noSender.json()).toMatchObject({ error: { code: 'UNCONFIGURED' }, detail: expect.any(String) });
+    expect(mailer.sent).toHaveLength(0);
+  });
+
+  it('answers before the lookup and the email happen, handing that work to the runtime', async () => {
+    let release: (() => void) | undefined;
+    const held = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const sent: Message[] = [];
+    const slowMailer = {
+      send: async (message: Message) => {
+        await held;
+        sent.push(message);
+      },
+    };
+    const env = httpEnv({ EMAIL: slowMailer as unknown as GatewayEnv['EMAIL'], PUBLIC_APP_URL: APP_URL });
+    const account = await registerAccount(env);
+
+    const pending: Promise<unknown>[] = [];
+    const ctx = {
+      waitUntil: (promise: Promise<unknown>) => void pending.push(promise),
+      passThroughOnException: () => undefined,
+    } as unknown as ExecutionContext;
+
+    // The sender is still blocked when this resolves, so the answer cannot have waited for the email.
+    const response = await app.fetch(post('/api/auth/recovery/request', { email: account.email }, freshIp()), env, ctx);
+    expect(response.status).toBe(202);
+    expect(sent).toHaveLength(0);
+    expect(pending).toHaveLength(1);
+
+    release?.();
+    await Promise.all(pending);
+    expect(sent).toHaveLength(1);
+  });
+
+  it('limits how many links one address may ask for, the same for an account and for an unknown address', async () => {
+    const mailer = new RecordingMailer();
+    const env = recoveryEnv(mailer);
+    const account = await registerAccount(env);
+
+    for (const email of [account.email, `${uniqueId('nobody')}@example.test`]) {
+      const statuses: number[] = [];
+      for (let attempt = 0; attempt <= MAX_REQUESTS_PER_ADDRESS; attempt += 1) {
+        // A different client address each time, so only the per-address limit can refuse.
+        statuses.push((await requestLink(env, email)).status);
+      }
+      expect(statuses).toEqual([...Array.from({ length: MAX_REQUESTS_PER_ADDRESS }, () => 202), 429]);
+    }
+    // The limit is on the address, however it is capitalised.
+    const shouted = await requestLink(env, account.email.toUpperCase());
+    expect(shouted.status).toBe(429);
+    expect(shouted.headers.get('retry-after')).toBe('900');
+    expect(await shouted.json()).toMatchObject({ error: { code: 'RATE_LIMITED' }, detail: expect.stringContaining('Too many') });
+    expect(mailer.sent).toHaveLength(MAX_REQUESTS_PER_ADDRESS);
+  });
+
+  it('limits how many requests one client address may make, whatever email addresses it names', async () => {
+    const mailer = new RecordingMailer();
+    const env = recoveryEnv(mailer);
+    const ip = freshIp();
+
+    for (let attempt = 0; attempt < MAX_REQUESTS_PER_IP; attempt += 1) {
+      expect((await requestLink(env, `${uniqueId('spray')}@example.test`, ip)).status).toBe(202);
+    }
+    expect((await requestLink(env, `${uniqueId('spray')}@example.test`, ip)).status).toBe(429);
+    // Another client is not affected.
+    expect((await requestLink(env, `${uniqueId('other')}@example.test`)).status).toBe(202);
+  });
+
+  it('refuses a body that is not JSON, and an address that is not an email', async () => {
+    const env = recoveryEnv(new RecordingMailer());
+    const form = await app.fetch(
+      new Request(`${APP_URL}/api/auth/recovery/request`, {
+        method: 'POST',
+        headers: { 'content-type': 'application/x-www-form-urlencoded', 'cf-connecting-ip': freshIp() },
+        body: 'email=someone%40example.test',
+      }),
+      env,
+    );
+    expect(form.status).toBe(415);
+    const invalid = await requestLink(env, 'not-an-email');
+    expect(invalid.status).toBe(400);
+    expect(await invalid.json()).toMatchObject({ detail: 'Enter a valid email address.' });
+  });
+});
+
+describe('account recovery: using a link', () => {
+  it('signs the person in, and works only once', async () => {
+    const { env, account, token } = await accountWithLink();
+
+    const first = await redeem(env, { token });
+    expect(first.status).toBe(200);
+    expect(await first.json()).toMatchObject({ userId: account.userId, orgId: account.orgId, role: 'owner', passwordChanged: false });
+    expect(await whoAmI(env, sessionCookie(first))).toBe(200);
+
+    const second = await redeem(env, { token });
+    expect(second.status).toBe(400);
+    expect(second.headers.get('set-cookie')).toBeNull();
+    expect(await second.json()).toMatchObject({ detail: expect.stringContaining('invalid or has expired') });
+  });
+
+  it('gives a link to one of two callers who use it at the same moment', async () => {
+    const { env, token } = await accountWithLink();
+    const outcomes = await Promise.all([redeem(env, { token }), redeem(env, { token }), redeem(env, { token })]);
+    expect(outcomes.map((response) => response.status).sort()).toEqual([200, 400, 400]);
+  });
+
+  it('refuses a link after its 30 minutes', async () => {
+    const { env, account, token } = await accountWithLink();
+    // One second past the expiry, set directly: the test cannot wait half an hour.
+    await testEnv.D1.prepare('UPDATE account_recovery_tokens SET expires_at = ?1 WHERE user_id = ?2')
+      .bind(Date.now() - 1_000, account.userId)
+      .run();
+
+    const response = await redeem(env, { token });
+    expect(response.status).toBe(400);
+    expect(response.headers.get('set-cookie')).toBeNull();
+    // The session from before is untouched, because nothing was recovered.
+    expect(await whoAmI(env, account.cookie)).toBe(200);
+  });
+
+  it('voids an earlier link when a newer one is asked for', async () => {
+    const { env, mailer, account, token: older } = await accountWithLink();
+    expect((await requestLink(env, account.email)).status).toBe(202);
+    const newer = mailer.lastToken();
+    expect(newer).not.toBe(older);
+
+    expect((await redeem(env, { token: older })).status).toBe(400);
+    expect((await redeem(env, { token: newer })).status).toBe(200);
+  });
+
+  it('ends every session the account had, on every device, and leaves other accounts alone', async () => {
+    const { env, account, token } = await accountWithLink();
+    const secondDevice = await app.fetch(post('/api/auth/login', { email: account.email, password: TEST_PASSWORD }, freshIp()), env);
+    const secondCookie = sessionCookie(secondDevice);
+    const bystander = await registerAccount(env);
+    expect(await whoAmI(env, account.cookie)).toBe(200);
+    expect(await whoAmI(env, secondCookie)).toBe(200);
+
+    const response = await redeem(env, { token });
+    expect(response.status).toBe(200);
+
+    expect(await whoAmI(env, account.cookie)).toBe(401);
+    expect(await whoAmI(env, secondCookie)).toBe(401);
+    expect(await whoAmI(env, sessionCookie(response))).toBe(200);
+    expect(await whoAmI(env, bystander.cookie)).toBe(200);
+  });
+
+  it('refuses a weak password without spending the link, then sets a password that passes the sign-up policy', async () => {
+    const { env, account, token } = await accountWithLink();
+
+    const weak = await redeem(env, { token, password: 'short' });
+    expect(weak.status).toBe(400);
+    expect(weak.headers.get('set-cookie')).toBeNull();
+    expect(await weak.json()).toMatchObject({ detail: expect.stringContaining('password must be between 12 characters') });
+    expect((await redeem(env, { token, password: 12345678901234 })).status).toBe(400);
+    // Nothing changed: the old password and the old session still work, and the link is still unused.
+    expect(await signIn(env, account.email, TEST_PASSWORD)).toBe(200);
+    expect(await whoAmI(env, account.cookie)).toBe(200);
+    expect((await tokenRows(account.userId))[0]?.used_at).toBeNull();
+
+    const strong = await redeem(env, { token, password: NEW_PASSWORD });
+    expect(strong.status).toBe(200);
+    expect(await strong.json()).toMatchObject({ passwordChanged: true });
+    expect(await signIn(env, account.email, NEW_PASSWORD)).toBe(200);
+    expect(await signIn(env, account.email, TEST_PASSWORD)).toBe(401);
+
+    const stored = await testEnv.D1.prepare('SELECT password_hash FROM users WHERE id = ?1').bind(account.userId).first<{ password_hash: string }>();
+    expect(stored?.password_hash.startsWith('pbkdf2-sha256$100000$')).toBe(true);
+    expect(stored?.password_hash).not.toContain(NEW_PASSWORD);
+  });
+
+  it('keeps the password when the link is used without one', async () => {
+    const { env, account, token } = await accountWithLink();
+    expect((await redeem(env, { token })).status).toBe(200);
+    expect(await signIn(env, account.email, TEST_PASSWORD)).toBe(200);
+  });
+
+  it('refuses a token that is malformed, unknown, or sent as a form', async () => {
+    const { env } = await accountWithLink();
+    for (const token of ['', 'short', 'x'.repeat(200), 'has spaces in it and is long enough to pass', 42, null]) {
+      expect((await redeem(env, { token })).status).toBe(400);
+    }
+    expect((await redeem(env, { token: 'A'.repeat(43) })).status).toBe(400);
+    const form = await app.fetch(
+      new Request(`${APP_URL}/api/auth/recovery/redeem`, {
+        method: 'POST',
+        headers: { 'content-type': 'text/plain', 'cf-connecting-ip': freshIp() },
+        body: JSON.stringify({ token: 'A'.repeat(43) }),
+      }),
+      env,
+    );
+    expect(form.status).toBe(415);
+  });
+
+  it('limits how many links one client address may try, and a good link still works from elsewhere', async () => {
+    const { env, token } = await accountWithLink();
+    const ip = freshIp();
+    for (let attempt = 0; attempt < MAX_REDEEMS_PER_IP; attempt += 1) {
+      expect((await redeem(env, { token: 'B'.repeat(43) }, ip)).status).toBe(400);
+    }
+    const refused = await redeem(env, { token }, ip);
+    expect(refused.status).toBe(429);
+    expect(refused.headers.get('set-cookie')).toBeNull();
+    // The refusal did not spend the link.
+    expect((await redeem(env, { token })).status).toBe(200);
+  });
+
+  it('is served by the gateway itself and never forwarded to the API container', async () => {
+    const forwarded: string[] = [];
+    const container = {
+      getByName: () => ({
+        fetch: (request: Request) => {
+          forwarded.push(new URL(request.url).pathname);
+          return Promise.resolve(new Response('{}', { status: 503 }));
+        },
+      }),
+    };
+    const env = recoveryEnv(new RecordingMailer(), { GitViseApiContainer: container as unknown as GatewayEnv['GitViseApiContainer'] });
+    expect((await requestLink(env, `${uniqueId('nobody')}@example.test`)).status).toBe(202);
+    expect((await redeem(env, { token: 'A'.repeat(43) })).status).toBe(400);
+    expect(forwarded).toEqual([]);
+  });
+});

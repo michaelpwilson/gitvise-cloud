@@ -53,6 +53,36 @@ export async function sendConfirmationEmail(
   });
 }
 
+export interface RecoveryEmail {
+  readonly to: string;
+  readonly link: string;
+  readonly expiresInMinutes: number;
+}
+
+/** The text of the account recovery email. Plain text and HTML carry the same link. */
+export function recoveryMessage(input: RecoveryEmail): { subject: string; text: string; html: string } {
+  const subject = 'Get back into your Galelight account';
+  const closing = `This link works once and expires in ${input.expiresInMinutes} minutes. Using it signs you out everywhere else. If you did not ask for it, you can ignore this email and nothing changes.`;
+  const text = ['Use this link to get back into your Galelight account:', input.link, '', closing].join('\n');
+  const html = [
+    '<p>Use this link to get back into your Galelight account:</p>',
+    `<p><a href="${escapeHtml(input.link)}">Recover my account</a></p>`,
+    `<p>${escapeHtml(closing)}</p>`,
+  ].join('');
+  return { subject, text, html };
+}
+
+/**
+ * Sends the recovery email. Throws `UPSTREAM_FAILURE` when the send fails. The message never quotes the sender's own
+ * error, which may name the address.
+ */
+export async function sendRecoveryEmail(mailer: TransactionalMailer, from: string, input: RecoveryEmail): Promise<void> {
+  const message = recoveryMessage(input);
+  await mailer.send({ to: input.to, from, ...message }).catch(() => {
+    throw new GalelightError('UPSTREAM_FAILURE', 'recovery email could not be sent');
+  });
+}
+
 function escapeHtml(value: string): string {
   return value
     .replaceAll('&', '&amp;')

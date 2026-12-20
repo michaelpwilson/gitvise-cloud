@@ -248,13 +248,13 @@ function requireJsonBody(c: Context<AppEnv>): void {
   }
 }
 
-function mailer(c: Context<AppEnv>): { send(message: { to: string; from: string; subject: string; text: string; html: string }): Promise<unknown> } | undefined {
+export function mailer(c: Context<AppEnv>): { send(message: { to: string; from: string; subject: string; text: string; html: string }): Promise<unknown> } | undefined {
   const binding = c.env.EMAIL;
   if (binding === undefined) return undefined;
   return { send: (message) => binding.send(message) };
 }
 
-function fromAddress(c: Context<AppEnv>): string {
+export function fromAddress(c: Context<AppEnv>): string {
   const configured = (c.env.SIGNUP_FROM_ADDRESS ?? '').trim();
   return configured === '' ? DEFAULT_FROM : configured;
 }
