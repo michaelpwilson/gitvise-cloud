@@ -17,18 +17,18 @@ export interface ConfirmationEmail {
 
 /** The text of the email that confirms a new account. Plain text and HTML carry the same link. */
 export function confirmationMessage(input: ConfirmationEmail): { subject: string; text: string; html: string } {
-  const subject = 'Confirm your GitStrand email';
+  const subject = 'Confirm your Galelight email';
   const text = [
     `Hi ${input.firstName},`,
     '',
-    'Confirm your email address to finish creating your GitStrand account:',
+    'Confirm your email address to finish creating your Galelight account:',
     input.link,
     '',
     `This link expires in ${input.expiresInHours} hours. If you did not sign up, you can ignore this email.`,
   ].join('\n');
   const html = [
     `<p>Hi ${escapeHtml(input.firstName)},</p>`,
-    '<p>Confirm your email address to finish creating your GitStrand account:</p>',
+    '<p>Confirm your email address to finish creating your Galelight account:</p>',
     `<p><a href="${escapeHtml(input.link)}">Confirm my email</a></p>`,
     `<p>This link expires in ${input.expiresInHours} hours. If you did not sign up, you can ignore this email.</p>`,
   ].join('');

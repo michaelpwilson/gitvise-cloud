@@ -8,7 +8,7 @@ const base = {
   CLOUDFLARE_GATEWAY_URL: 'https://api.gitvise.com',
   INTERNAL_GATEWAY_SECRET: 'internal-secret',
   WEBAUTHN_RP_ID: 'web.gitvise.com',
-  WEBAUTHN_RP_NAME: 'GitStrand',
+  WEBAUTHN_RP_NAME: 'Galelight',
   WEBAUTHN_ORIGINS: 'https://web.gitvise.com',
 } as unknown as GatewayEnv;
 
@@ -16,7 +16,7 @@ describe('apiContainerEnv', () => {
   it('passes the WebAuthn relying party through, so passkeys do not fall back to localhost', () => {
     const env = apiContainerEnv(base);
     expect(env.WEBAUTHN_RP_ID).toBe('web.gitvise.com');
-    expect(env.WEBAUTHN_RP_NAME).toBe('GitStrand');
+    expect(env.WEBAUTHN_RP_NAME).toBe('Galelight');
     expect(env.WEBAUTHN_ORIGINS).toBe('https://web.gitvise.com');
   });
 

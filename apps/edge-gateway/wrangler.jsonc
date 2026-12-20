@@ -367,8 +367,8 @@
 		// Passkeys. The RP ID is the host the browser is on, so a passkey made here cannot be used on another host.
 		// Changing it later means every passkey must be registered again.
 		"WEBAUTHN_RP_ID": "web.gitvise.com",
-		"WEBAUTHN_RP_NAME": "GitStrand",
+		"WEBAUTHN_RP_NAME": "Galelight",
 		"WEBAUTHN_ORIGINS": "https://web.gitvise.com",
-		"SIGNUP_FROM_ADDRESS": "GitStrand <no-reply@mail.gitvise.com>"
+		"SIGNUP_FROM_ADDRESS": "Galelight <no-reply@mail.gitvise.com>"
 	}
 }

@@ -21,7 +21,7 @@ export const SIGNUP_COOKIE = 'gv_signup';
 const SIGNUP_COOKIE_PATH = '/api/auth/signup';
 const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 const RESEND_COOLDOWN_MS = 60 * 1000;
-const DEFAULT_FROM = 'GitStrand <no-reply@mail.gitvise.com>';
+const DEFAULT_FROM = 'Galelight <no-reply@mail.gitvise.com>';
 
 interface PendingRow {
   readonly id: string;
