@@ -1,5 +1,5 @@
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
-import { GitViseError } from '@gitvise/core';
+import { GalelightError } from '@galelight/core';
 import type { AppEnv } from '../app-env';
 import { readJson } from '../http';
 import { constraintFailure, parseStatement, runBatch, runQuery, type D1WireStatement } from './d1';
@@ -8,6 +8,7 @@ import { kvRoutes } from './kv';
 import { portRoutes } from './ports';
 import { queueRoutes } from './queues';
 import { deleteVectors, queryVectors, upsertVectors } from './vector';
+import { pushChat, pushNotification } from '../realtime/routes';
 
 /**
  * Container-to-gateway routes, mounted at `/internal`. Only the apps/api container calls them, and every request must
@@ -19,7 +20,7 @@ export const internalRoutes = new Hono<AppEnv>();
  * Blob writes are the only streamed bodies. They are signed as `UNSIGNED-PAYLOAD`, so the gateway never buffers
  * a packfile. R2 checks the digest in the path while it writes.
  */
-const STREAMED_ROUTE = /^\/internal\/ports\/blob\/(?:packfile|lfs-object)\/[0-9a-f]{64}$/;
+const STREAMED_ROUTE = /^\/internal\/ports\/blob\/(?:packfile|lfs-object|sandbox-archive)\/[0-9a-f]{64}$/;
 
 /**
  * Checks the signature before any route runs, then refuses a nonce the gateway has already seen. A replayed signed
@@ -58,6 +59,10 @@ const requireInternal: MiddlewareHandler<AppEnv> = async (c, next) => {
 };
 
 internalRoutes.use('*', requireInternal);
+
+/** Realtime fan-out. apps/api writes the line first, then asks the gateway to deliver it to open sockets. */
+internalRoutes.post('/notifications/push', pushNotification);
+internalRoutes.post('/chats/push', pushChat);
 internalRoutes.route('/', kvRoutes);
 internalRoutes.route('/', portRoutes);
 internalRoutes.route('/', queueRoutes);
@@ -75,7 +80,7 @@ internalRoutes.post('/d1/query', async (c) => {
 internalRoutes.post('/d1/batch', async (c) => {
   const body = await readJson<{ statements?: unknown }>(c.req.raw);
   if (!Array.isArray(body.statements) || body.statements.length === 0) {
-    throw new GitViseError('INVALID_REQUEST', 'statements must be a non-empty array');
+    throw new GalelightError('INVALID_REQUEST', 'statements must be a non-empty array');
   }
   const statements: D1WireStatement[] = body.statements.map(parseStatement);
   return withConstraintMapping(c, () => runBatch(c.env.D1, statements));

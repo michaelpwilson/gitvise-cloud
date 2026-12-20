@@ -1,13 +1,13 @@
 import {
   BLOB_ENCODINGS,
-  GitViseError,
+  GalelightError,
   type BlobEncoding,
   type BlobInfo,
   type BlobKind,
   type BlobRef,
   type BlobStoragePort,
   type BlobWriteOptions,
-} from '@gitvise/core';
+} from '@galelight/core';
 import { errorMessage, upstreamError } from '../shared/errors';
 import { isSha256Hex } from '../shared/bytes';
 
@@ -70,15 +70,15 @@ function keyFor(ref: BlobRef): string {
 }
 
 function assertRef(ref: BlobRef): void {
-  if (!isBlobKind(ref.kind)) throw new GitViseError('INVALID_REQUEST', 'blob kind is not supported');
-  if (!isSha256Hex(ref.sha256)) throw new GitViseError('INVALID_REQUEST', 'blob sha256 must be lowercase hex');
+  if (!isBlobKind(ref.kind)) throw new GalelightError('INVALID_REQUEST', 'blob kind is not supported');
+  if (!isSha256Hex(ref.sha256)) throw new GalelightError('INVALID_REQUEST', 'blob sha256 must be lowercase hex');
 }
 
 function assertWriteOptions(options: BlobWriteOptions): void {
   if (!Number.isSafeInteger(options.byteLength) || options.byteLength < 0) {
-    throw new GitViseError('INVALID_REQUEST', 'byteLength must be a non-negative integer');
+    throw new GalelightError('INVALID_REQUEST', 'byteLength must be a non-negative integer');
   }
-  if (!isBlobEncoding(options.encoding)) throw new GitViseError('INVALID_REQUEST', 'encoding is not supported');
+  if (!isBlobEncoding(options.encoding)) throw new GalelightError('INVALID_REQUEST', 'encoding is not supported');
 }
 
 function infoFrom(ref: BlobRef, metadata: Record<string, string> | undefined): BlobInfo {
@@ -90,16 +90,16 @@ function infoFrom(ref: BlobRef, metadata: Record<string, string> | undefined): B
   return { kind: ref.kind, sha256: ref.sha256, encoding, byteLength };
 }
 
-function classifyWriteError(ref: BlobRef, error: unknown): GitViseError {
+function classifyWriteError(ref: BlobRef, error: unknown): GalelightError {
   const message = errorMessage(error);
   if (INTEGRITY_ERROR.test(message)) {
-    return new GitViseError('INVALID_REQUEST', `blob ${ref.sha256} was rejected: ${message}`);
+    return new GalelightError('INVALID_REQUEST', `blob ${ref.sha256} was rejected: ${message}`);
   }
   return upstreamError(`writing blob ${ref.sha256} failed`, error);
 }
 
 function isBlobKind(value: string): value is BlobKind {
-  return value === 'packfile' || value === 'lfs-object';
+  return value === 'packfile' || value === 'lfs-object' || value === 'sandbox-archive';
 }
 
 function isBlobEncoding(value: unknown): value is BlobEncoding {

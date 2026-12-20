@@ -1,4 +1,4 @@
-// Copies the Rust source of @gitvise/core-native's git-engine addon into ./native/git-engine, so the
+// Copies the Rust source of @galelight/core-native's git-engine addon into ./native/git-engine, so the
 // sandbox Dockerfile can compile it. The Dockerfile cannot reach the sibling repo directly, because the
 // build context is this app.
 //

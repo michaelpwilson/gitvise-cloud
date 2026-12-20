@@ -1,5 +1,5 @@
 import {
-  GitViseError,
+  GalelightError,
   UNIFIED_BILLING_HEADER,
   byokHeaders,
   completeByokProvider,
@@ -13,7 +13,7 @@ import {
   type InferenceTier,
   type InferenceToolSpec,
   INFERENCE_TIERS,
-} from '@gitvise/core';
+} from '@galelight/core';
 import { upstreamError } from '../shared/errors';
 import { readChunk, SseDataReader, singleEventBody, type ProviderUsage } from './sse';
 
@@ -105,14 +105,14 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
 
   stream(request: InferenceRequest): ReadableStream<InferenceEvent> {
     if (!this.availableTiers().includes(request.tier)) {
-      throw new GitViseError('TIER_UNAVAILABLE', `tier ${request.tier} is not configured in this deployment`);
+      throw new GalelightError('TIER_UNAVAILABLE', `tier ${request.tier} is not configured in this deployment`);
     }
     const promptTokens = estimateTokens(request.messages.map((message) => message.content).join('\n'));
     const route = this.route(request, promptTokens);
     const tools = request.tools ?? [];
     if (tools.length > 0) {
       if (route.kind !== 'workers-ai') {
-        throw new GitViseError('INVALID_REQUEST', 'tool calling is served on the Workers AI route only');
+        throw new GalelightError('INVALID_REQUEST', 'tool calling is served on the Workers AI route only');
       }
       return this.generateWithTools(request, route, tools, promptTokens);
     }
@@ -123,11 +123,11 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
   async embed(request: InferenceEmbeddingRequest): Promise<readonly (readonly number[])[]> {
     const model = (this.options.embeddingModel ?? '').trim();
     if (model === '') {
-      throw new GitViseError('TIER_UNAVAILABLE', 'no embedding model is configured in this deployment');
+      throw new GalelightError('TIER_UNAVAILABLE', 'no embedding model is configured in this deployment');
     }
     if (request.inputs.length === 0) return [];
     if (request.inputs.length > MAX_EMBEDDING_INPUTS) {
-      throw new GitViseError('INVALID_REQUEST', `at most ${MAX_EMBEDDING_INPUTS} inputs per embedding call`);
+      throw new GalelightError('INVALID_REQUEST', `at most ${MAX_EMBEDDING_INPUTS} inputs per embedding call`);
     }
     const runner = this.options.ai as unknown as AiRunner;
     let result: unknown;
@@ -147,7 +147,7 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
     if (request.tier === 'architect-30b' && promptTokens > this.fallbackAbove) {
       const fallback = this.options.fallback;
       if (fallback === undefined) {
-        throw new GitViseError(
+        throw new GalelightError(
           'INVALID_REQUEST',
           `prompt is about ${promptTokens} tokens, above the ${this.fallbackAbove} limit, and no external fallback is configured`,
         );
@@ -182,7 +182,7 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
           try {
             reply = await this.runWithTools(request, route, tools);
           } catch (error) {
-            throw error instanceof GitViseError ? error : upstreamError('tool-calling inference failed', error);
+            throw error instanceof GalelightError ? error : upstreamError('tool-calling inference failed', error);
           }
           if (reply.text !== '') pending.push({ type: 'token', text: reply.text });
           for (const call of reply.calls) pending.push({ type: 'tool-call', call });
@@ -267,7 +267,7 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
             for (const payload of parser.push(chunk.value)) consume(payload);
           }
         } catch (error) {
-          throw error instanceof GitViseError ? error : upstreamError('inference stream failed', error);
+          throw error instanceof GalelightError ? error : upstreamError('inference stream failed', error);
         }
 
         const next = pending.shift();
@@ -336,7 +336,7 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
           },
         }).getReader();
       } catch (error) {
-        throw error instanceof GitViseError ? error : upstreamError('external fallback request failed', error);
+        throw error instanceof GalelightError ? error : upstreamError('external fallback request failed', error);
       }
     }
 

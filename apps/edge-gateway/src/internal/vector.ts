@@ -1,12 +1,12 @@
 import {
-  GitViseError,
+  GalelightError,
   VECTOR_RECORD_KINDS,
   type VectorDeleteFilter,
   type VectorQuery,
   type VectorRecord,
   type VectorRecordKind,
-} from '@gitvise/core';
-import { CloudflareVectorizeAdapter } from '@gitvise/adapter-cloudflare';
+} from '@galelight/core';
+import { CloudflareVectorizeAdapter } from '@galelight/adapter-cloudflare';
 import type { GatewayEnv } from '../env';
 
 /**
@@ -24,9 +24,9 @@ function vectors(env: GatewayEnv): CloudflareVectorizeAdapter {
 }
 
 export async function upsertVectors(env: GatewayEnv, body: { records?: unknown }): Promise<number> {
-  if (!Array.isArray(body.records)) throw new GitViseError('INVALID_REQUEST', 'records must be an array');
+  if (!Array.isArray(body.records)) throw new GalelightError('INVALID_REQUEST', 'records must be an array');
   if (body.records.length > MAX_RECORDS_PER_UPSERT) {
-    throw new GitViseError('INVALID_REQUEST', `records must hold at most ${MAX_RECORDS_PER_UPSERT} entries`);
+    throw new GalelightError('INVALID_REQUEST', `records must hold at most ${MAX_RECORDS_PER_UPSERT} entries`);
   }
   const records = body.records.map(parseRecord);
   await vectors(env).upsert(records);
@@ -78,35 +78,35 @@ function parseRecord(value: unknown): VectorRecord {
 
 function parseEmbedding(value: unknown): number[] {
   if (!Array.isArray(value) || value.length === 0 || !value.every((n) => typeof n === 'number' && Number.isFinite(n))) {
-    throw new GitViseError('INVALID_REQUEST', 'embedding must be a non-empty array of finite numbers');
+    throw new GalelightError('INVALID_REQUEST', 'embedding must be a non-empty array of finite numbers');
   }
   return value as number[];
 }
 
 function parseMinScore(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value)) {
-    throw new GitViseError('INVALID_REQUEST', 'minScore must be a finite number');
+    throw new GalelightError('INVALID_REQUEST', 'minScore must be a finite number');
   }
   return value;
 }
 
 function parseKind(value: unknown): VectorRecordKind {
   if (typeof value !== 'string' || !(VECTOR_RECORD_KINDS as readonly string[]).includes(value)) {
-    throw new GitViseError('INVALID_REQUEST', 'kind is not supported');
+    throw new GalelightError('INVALID_REQUEST', 'kind is not supported');
   }
   return value as VectorRecordKind;
 }
 
 function requireId(value: unknown, field: string): string {
   if (typeof value !== 'string' || value === '' || value.length > MAX_ID_CHARS) {
-    throw new GitViseError('INVALID_REQUEST', `${field} must be a non-empty string of at most ${MAX_ID_CHARS} characters`);
+    throw new GalelightError('INVALID_REQUEST', `${field} must be a non-empty string of at most ${MAX_ID_CHARS} characters`);
   }
   return value;
 }
 
 function objectOf(value: unknown, field: string): Record<string, unknown> {
   if (typeof value !== 'object' || value === null || Array.isArray(value)) {
-    throw new GitViseError('INVALID_REQUEST', `${field} must be an object`);
+    throw new GalelightError('INVALID_REQUEST', `${field} must be an object`);
   }
   return value as Record<string, unknown>;
 }

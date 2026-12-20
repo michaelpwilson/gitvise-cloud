@@ -3,6 +3,7 @@
 // Routes (called only by GitViseSandbox, the Durable Object in front of this container):
 //   GET  /health    liveness plus whether the git-engine addon loaded
 //   POST /hydrate   stream a packfile (optionally zstd-compressed) into the bare repo, then check out the commit
+//   POST /unpack    stream a gzipped tar of installed packages into /workspace, checking its sha256 as it streams
 //   POST /exec      run one argv in /workspace with a stripped environment and a hard timeout
 //   POST /export    stream a zstd packfile of one commit's history out of the bare repo (size-capped)
 //
@@ -11,15 +12,20 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import { access, mkdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { constants } from 'node:os';
+import { Transform } from 'node:stream';
+import { pipeline } from 'node:stream/promises';
 
 const PORT = Number(process.env.PORT ?? 8080);
 const WORKSPACE = process.env.GITVISE_WORKSPACE ?? '/workspace';
 const REPO = process.env.GITVISE_REPO ?? '/var/gitvise/repo.git';
 const NATIVE_ENGINE = process.env.GITVISE_NATIVE_ENGINE ?? '';
 
+const SHA256_PATTERN = /^[0-9a-f]{64}$/;
+const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
 const MAX_ARGS = 64;
 const MAX_ARG_LENGTH = 4_096;
 const MAX_ENV_ENTRIES = 64;
@@ -70,6 +76,9 @@ const server = createServer(async (req, res) => {
     }
     if (req.method === 'POST' && req.url === '/hydrate') {
       return await hydrate(req, res);
+    }
+    if (req.method === 'POST' && req.url === '/unpack') {
+      return await unpack(req, res);
     }
     if (req.method === 'POST' && req.url === '/exec') {
       return await exec(req, res);
@@ -148,6 +157,55 @@ async function hydrate(req, res) {
     return json(res, 422, { error: 'checkout failed', detail: checkout.stderr });
   }
   return json(res, 200, { commit });
+}
+
+/**
+ * Unpacks a gzipped tar of installed packages into the workspace. The body streams straight into `tar`, so it is never
+ * buffered. Its sha256 is computed as it streams and must match the header. The gateway already checked the digest when
+ * it stored the blob, so a mismatch here means the bytes changed on the way in, and the run must not use them.
+ */
+async function unpack(req, res) {
+  const digest = req.headers['x-gitvise-archive-sha256'];
+  if (typeof digest !== 'string' || !SHA256_PATTERN.test(digest)) {
+    req.resume();
+    return json(res, 400, { error: 'x-gitvise-archive-sha256 must be a sha256 digest' });
+  }
+
+  const tar = spawn('tar', ['-xzf', '-', '--no-same-owner', '-C', WORKSPACE], {
+    env: childEnv({}),
+    stdio: ['pipe', 'ignore', 'pipe'],
+  });
+  tar.stdin.on('error', () => {});
+  const stderr = collectStderr(tar);
+  const finished = exitCode(tar);
+
+  const hash = createHash('sha256');
+  let size = 0;
+  let tooLarge = false;
+  const meter = new Transform({
+    transform(chunk, _encoding, callback) {
+      size += chunk.length;
+      if (size > MAX_ARCHIVE_BYTES) {
+        tooLarge = true;
+        callback(new Error('archive is too large'));
+        return;
+      }
+      hash.update(chunk);
+      callback(null, chunk);
+    },
+  });
+  const transfer = pipeline(req, meter, tar.stdin).then(
+    () => null,
+    (error) => error,
+  );
+
+  const status = await finished;
+  const transferError = await transfer;
+  if (tooLarge) return json(res, 413, { error: `archive exceeds ${MAX_ARCHIVE_BYTES} bytes` });
+  if (status !== 0) return json(res, 422, { error: 'tar rejected the archive', detail: stderr() });
+  if (transferError !== null) return json(res, 422, { error: 'archive stream failed' });
+  if (hash.digest('hex') !== digest) return json(res, 422, { error: 'archive digest does not match' });
+  return json(res, 200, { unpacked: true, sha256: digest });
 }
 
 /** Runs one argv. Validation mirrors the core sandbox limits, so a bad request fails before any process starts. */

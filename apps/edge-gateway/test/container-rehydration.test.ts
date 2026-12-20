@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from 'vitest';
-import { CloudflareContainerSandboxAdapter, type CommitSnapshotLocator } from '@gitvise/adapter-cloudflare';
-import { GitViseError, type BlobRef } from '@gitvise/core';
+import { CloudflareContainerSandboxAdapter, type CommitSnapshotLocator } from '@galelight/adapter-cloudflare';
+import { GalelightError, type BlobRef } from '@galelight/core';
 import { FakeBlobs, FakeContainerNamespace } from './support/fake-container';
 
 const REPO = 'repo-demo';
@@ -116,7 +116,7 @@ describe('container lease sleep/wake re-hydration', () => {
   it('refuses to acquire a lease for a commit that has no snapshot, and tears the container down', async () => {
     const lease = sandbox.acquire({ ...SANDBOX, source: { repoId: REPO, commitHash: 'c'.repeat(40) } });
 
-    await expect(lease).rejects.toBeInstanceOf(GitViseError);
+    await expect(lease).rejects.toBeInstanceOf(GalelightError);
     await expect(lease).rejects.toMatchObject({ code: 'NOT_FOUND' });
 
     // The failed provision released its container, so nothing is left running with no workspace.

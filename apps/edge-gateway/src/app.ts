@@ -1,11 +1,11 @@
 import { Hono, type Context } from 'hono';
 import {
-  GitViseError,
+  GalelightError,
   INFERENCE_TIERS,
   type AgentCursorPresence,
   type BlobEncoding,
   type BlobKind,
-  type GitViseErrorCode,
+  type GalelightErrorCode,
   type InferenceEvent,
   type InferenceMessage,
   type InferenceRequest,
@@ -18,8 +18,8 @@ import {
   type VectorQuery,
   type VectorRecord,
   type VectorRecordKind,
-} from '@gitvise/core';
-import { toBase64 } from '@gitvise/adapter-cloudflare';
+} from '@galelight/core';
+import { toBase64 } from '@galelight/adapter-cloudflare';
 import type { AppEnv } from './app-env';
 import { gatewayTimerFor, withGatewayTiming } from './telemetry';
 import { createEdgeServices, CommitSnapshotConflict } from './composition';
@@ -36,6 +36,7 @@ import { GATEWAY_IDENTITY_HEADERS, setGatewayIdentity } from './auth/gateway-ide
 import { authRoutes } from './routes/auth';
 import { keyRoutes } from './routes/keys';
 import { internalRoutes } from './internal/routes';
+import { chatSocket, notificationSocket } from './realtime/routes';
 import { readJson } from './http';
 import { assertLeaseOwner, forgetLease, recordLeaseOwner, scopeFlowSpec, scopeId, unscopeId } from './tenancy';
 import type { GatewayEnv } from './env';
@@ -45,7 +46,7 @@ export type { AppEnv } from './app-env';
 
 type ErrorStatus = 400 | 404 | 409 | 423 | 502 | 503;
 
-const STATUS_BY_CODE: Record<GitViseErrorCode, ErrorStatus> = {
+const STATUS_BY_CODE: Record<GalelightErrorCode, ErrorStatus> = {
   INVALID_REQUEST: 400,
   NOT_FOUND: 404,
   INVALID_STATE: 409,
@@ -77,7 +78,7 @@ app.use('*', async (c, next) => {
 });
 
 app.onError((error, c) => {
-  if (error instanceof GitViseError) {
+  if (error instanceof GalelightError) {
     return c.json({ error: { code: error.code, message: error.message } }, STATUS_BY_CODE[error.code]);
   }
   if (error instanceof CreditExhaustedError) {
@@ -120,6 +121,11 @@ app.route('/api/keys', keyRoutes);
 // Container-to-gateway calls. Each request is checked against its gitvise-internal-v1 signature in the sub-router.
 app.route('/internal', internalRoutes);
 
+// Realtime sockets. The browser opens these on a ticket apps/api issued, so they are public routes that verify the
+// ticket themselves. They must sit before the catch-all below, which would otherwise forward them to the container.
+app.get('/notifications/socket', notificationSocket);
+app.get('/chats/socket', chatSocket);
+
 app.use('/v1/*', requirePrincipal);
 app.use('/api/billing/*', requirePrincipal);
 app.use('/api/admin/*', requireOperator);
@@ -151,7 +157,7 @@ app.post('/v1/sandbox/leases/:leaseId/runs', async (c) => {
   await assertLeaseOwner(c.env.D1, leaseId, orgId);
   const { sandbox } = createEdgeServices(c.env);
   const body = await readJson<{ argv?: unknown }>(c.req.raw);
-  if (!isStringArray(body.argv)) throw new GitViseError('INVALID_REQUEST', 'argv must be an array of strings');
+  if (!isStringArray(body.argv)) throw new GalelightError('INVALID_REQUEST', 'argv must be an array of strings');
   const lease = await sandbox.attach(leaseId);
   return c.json(await lease.run(body.argv, c.req.raw.signal));
 });
@@ -190,14 +196,14 @@ app.post('/v1/swarm/flows/:flowId/tasks/:taskId/:action', async (c) => {
   const flowId = scopeId(orgId, c.req.param('flowId'), 'flowId');
   const taskId = c.req.param('taskId');
   const action = c.req.param('action');
-  if (!isTaskAction(action)) throw new GitViseError('INVALID_REQUEST', 'action must be start, finish, or fail');
+  if (!isTaskAction(action)) throw new GalelightError('INVALID_REQUEST', 'action must be start, finish, or fail');
 
   if (action === 'start') await engine.swarm.startTask(flowId, taskId);
   if (action === 'fail') await engine.swarm.failTask(flowId, taskId);
   if (action === 'finish') {
     const body = await readJson<{ outcome?: unknown }>(c.req.raw);
     if (body.outcome !== 'succeeded' && body.outcome !== 'failed') {
-      throw new GitViseError('INVALID_REQUEST', 'outcome must be succeeded or failed');
+      throw new GalelightError('INVALID_REQUEST', 'outcome must be succeeded or failed');
     }
     await engine.swarm.finishTask(flowId, taskId, body.outcome);
   }
@@ -231,7 +237,7 @@ app.post('/v1/realtime/rooms/:worktreeId/:roomId/updates', async (c) => {
   const { engine } = createEdgeServices(c.env);
   const origin = c.req.header('x-gitvise-origin');
   if (origin === undefined || origin === '') {
-    throw new GitViseError('INVALID_REQUEST', 'x-gitvise-origin is required');
+    throw new GalelightError('INVALID_REQUEST', 'x-gitvise-origin is required');
   }
   const update = new Uint8Array(await c.req.arrayBuffer());
   await engine.realtime.publishUpdate(roomRef(orgId, c.req.param('worktreeId'), c.req.param('roomId')), update, origin);
@@ -254,7 +260,7 @@ app.post('/v1/memory/records', async (c) => {
   const { orgId } = c.get('principal');
   const { engine } = createEdgeServices(c.env);
   const body = await readJson<{ records?: Array<WireRecord> }>(c.req.raw);
-  if (!Array.isArray(body.records)) throw new GitViseError('INVALID_REQUEST', 'records must be an array');
+  if (!Array.isArray(body.records)) throw new GalelightError('INVALID_REQUEST', 'records must be an array');
   const records: VectorRecord[] = body.records.map((record) => ({
     id: scopeId(orgId, record.id, 'records[].id'),
     namespace: scopeId(orgId, record.namespace, 'records[].namespace'),
@@ -290,7 +296,7 @@ app.put('/v1/blobs/:kind/:sha256', async (c) => {
   if (lengthHeader === undefined) {
     return c.json({ error: { code: 'INVALID_REQUEST', message: 'content-length is required' } }, 411);
   }
-  if (c.req.raw.body === null) throw new GitViseError('INVALID_REQUEST', 'body is required');
+  if (c.req.raw.body === null) throw new GalelightError('INVALID_REQUEST', 'body is required');
   const created = await engine.blobs.store(
     { kind: c.req.param('kind') as BlobKind, sha256: c.req.param('sha256') },
     c.req.raw.body,
@@ -326,17 +332,17 @@ app.put('/v1/repos/:repoId/commits/:commitHash/snapshot', async (c) => {
   const repoId = scopeId(orgId, c.req.param('repoId'), 'repoId');
   const commitHash = c.req.param('commitHash');
   if (!/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(commitHash)) {
-    throw new GitViseError('INVALID_REQUEST', 'commitHash must be a git object id');
+    throw new GalelightError('INVALID_REQUEST', 'commitHash must be a git object id');
   }
   const body = await readJson<{ sha256?: unknown; parentHash?: unknown }>(c.req.raw);
-  if (typeof body.sha256 !== 'string') throw new GitViseError('INVALID_REQUEST', 'sha256 is required');
+  if (typeof body.sha256 !== 'string') throw new GalelightError('INVALID_REQUEST', 'sha256 is required');
   if (body.parentHash !== undefined && (typeof body.parentHash !== 'string' || !/^(?:[0-9a-f]{40}|[0-9a-f]{64})$/.test(body.parentHash))) {
-    throw new GitViseError('INVALID_REQUEST', 'parentHash must be a git object id');
+    throw new GalelightError('INVALID_REQUEST', 'parentHash must be a git object id');
   }
 
   // The packfile must already be uploaded, so no commit points at a missing blob.
   const info = await blobs.headBlob({ kind: 'packfile', sha256: body.sha256 });
-  if (info === undefined) throw new GitViseError('NOT_FOUND', 'upload the packfile before recording a snapshot');
+  if (info === undefined) throw new GalelightError('NOT_FOUND', 'upload the packfile before recording a snapshot');
 
   const outcome = await snapshots.record(repoId, commitHash, body.sha256, typeof body.parentHash === 'string' ? body.parentHash : null);
   return c.json({ outcome }, outcome === 'created' ? 201 : 200);
@@ -349,7 +355,7 @@ app.post('/v1/inference/:tier', async (c) => {
   const { metered } = createEdgeServices(c.env);
   const tier = c.req.param('tier');
   if (!isInferenceTier(tier)) {
-    throw new GitViseError('INVALID_REQUEST', 'tier must be fast-3b, worker-7b, or architect-30b');
+    throw new GalelightError('INVALID_REQUEST', 'tier must be fast-3b, worker-7b, or architect-30b');
   }
   const body = await readJson<InferenceBody>(c.req.raw);
   const request: InferenceRequest = {
@@ -406,7 +412,7 @@ app.post('/api/billing/checkout', requireOwner, async (c) => {
       ['metadata[creditPence]', String(TOPUP_PACK.creditsPence)],
     ];
   } else if (body.kind === 'subscription') {
-    if (!isPaidTier(body.tier)) throw new GitViseError('INVALID_REQUEST', 'tier must be pro, business, or enterprise');
+    if (!isPaidTier(body.tier)) throw new GalelightError('INVALID_REQUEST', 'tier must be pro, business, or enterprise');
     const tier: PaidTier = body.tier;
     const seats = PLANS[tier].perSeat ? seatCount(body.seats) : 1;
     const price = priceFor(c.env, tier);
@@ -421,7 +427,7 @@ app.post('/api/billing/checkout', requireOwner, async (c) => {
       ['metadata[seats]', String(seats)],
     ];
   } else {
-    throw new GitViseError('INVALID_REQUEST', 'kind must be subscription or topup');
+    throw new GalelightError('INVALID_REQUEST', 'kind must be subscription or topup');
   }
 
   const session = await createCheckoutSession(secret, params);
@@ -511,7 +517,7 @@ app.post('/api/admin/reconcile', async (c) => {
   let orgIds: string[] | undefined;
   if (body.orgIds !== undefined) {
     if (!Array.isArray(body.orgIds) || body.orgIds.length > MAX_RECONCILE_ORGS || !body.orgIds.every(isIdentifier)) {
-      throw new GitViseError('INVALID_REQUEST', `orgIds must be up to ${MAX_RECONCILE_ORGS} identifiers`);
+      throw new GalelightError('INVALID_REQUEST', `orgIds must be up to ${MAX_RECONCILE_ORGS} identifiers`);
     }
     orgIds = body.orgIds as string[];
   }
@@ -621,41 +627,41 @@ function isInferenceTier(value: string): value is InferenceTier {
 
 function positiveInt(value: unknown, field: string): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
-    throw new GitViseError('INVALID_REQUEST', `${field} must be a positive integer`);
+    throw new GalelightError('INVALID_REQUEST', `${field} must be a positive integer`);
   }
   return value;
 }
 
 function temperatureValue(value: unknown): number {
   if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 2) {
-    throw new GitViseError('INVALID_REQUEST', 'temperature must be from 0 to 2');
+    throw new GalelightError('INVALID_REQUEST', 'temperature must be from 0 to 2');
   }
   return value;
 }
 
 function parseMessages(value: unknown): InferenceMessage[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > 100) {
-    throw new GitViseError('INVALID_REQUEST', 'messages must be an array of 1-100 entries');
+    throw new GalelightError('INVALID_REQUEST', 'messages must be an array of 1-100 entries');
   }
   let total = 0;
   return value.map((entry: unknown) => {
     const message = entry as Partial<InferenceMessage> | null;
     if (typeof message !== 'object' || message === null) {
-      throw new GitViseError('INVALID_REQUEST', 'each message must be an object');
+      throw new GalelightError('INVALID_REQUEST', 'each message must be an object');
     }
     if (message.role !== 'system' && message.role !== 'user' && message.role !== 'assistant') {
-      throw new GitViseError('INVALID_REQUEST', 'message role must be system, user, or assistant');
+      throw new GalelightError('INVALID_REQUEST', 'message role must be system, user, or assistant');
     }
-    if (typeof message.content !== 'string') throw new GitViseError('INVALID_REQUEST', 'message content must be a string');
+    if (typeof message.content !== 'string') throw new GalelightError('INVALID_REQUEST', 'message content must be a string');
     total += message.content.length;
-    if (total > MAX_MESSAGE_CHARS) throw new GitViseError('INVALID_REQUEST', 'messages exceed the size limit');
+    if (total > MAX_MESSAGE_CHARS) throw new GalelightError('INVALID_REQUEST', 'messages exceed the size limit');
     return { role: message.role, content: message.content };
   });
 }
 
 function seatCount(value: unknown): number {
   if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > MAX_SEATS) {
-    throw new GitViseError('INVALID_REQUEST', `seats must be an integer from 1 to ${MAX_SEATS}`);
+    throw new GalelightError('INVALID_REQUEST', `seats must be an integer from 1 to ${MAX_SEATS}`);
   }
   return value;
 }

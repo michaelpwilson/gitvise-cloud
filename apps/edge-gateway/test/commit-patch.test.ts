@@ -4,7 +4,7 @@ import {
   CloudflareR2BlobStorageAdapter,
   NonRetryableTaskError,
   type SwarmTaskMessage,
-} from '@gitvise/adapter-cloudflare';
+} from '@galelight/adapter-cloudflare';
 import { createBaselineHandlers, type HandlerServices } from '../src/swarm/handlers';
 import { D1CommitSnapshots, SANDBOX_CAPACITY, SANDBOX_IMAGE } from '../src/composition';
 import { sha256Hex } from '../src/crypto';

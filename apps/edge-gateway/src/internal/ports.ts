@@ -1,3 +1,4 @@
+import { sandboxForImage } from '../checks/check-image';
 import { Hono, type Context } from 'hono';
 import {
   BLOB_ENCODINGS,
@@ -7,7 +8,6 @@ import {
   type BlobInfo,
   type BlobKind,
   type RealtimeEvent,
-  type SandboxExecRequest,
   type SandboxLeaseRequest,
   type SandboxSource,
   type SandboxSpec,
@@ -16,8 +16,14 @@ import {
   type SwarmFlowSpec,
   type SwarmStepStatus,
   type WorktreeMutexLease,
-} from '@gitvise/core';
-import { fromBase64, toBase64 } from '@gitvise/adapter-cloudflare';
+} from '@galelight/core';
+import {
+  MAX_ARCHIVE_BYTES,
+  fromBase64,
+  toBase64,
+  type SandboxArchiveRef,
+  type StagedExecRequest,
+} from '@galelight/adapter-cloudflare';
 import type { AppEnv } from '../app-env';
 import { createEdgeServices } from '../composition';
 import { readJson } from '../http';
@@ -36,7 +42,7 @@ import {
 } from './validate';
 
 /**
- * `/internal/ports/*`. Each route exposes one core port over the adapters in `@gitvise/adapter-cloudflare`, so the
+ * `/internal/ports/*`. Each route exposes one core port over the adapters in `@galelight/adapter-cloudflare`, so the
  * apps/api container can run its ports on Cloudflare. The bodies and replies match the clients in
  * `apps/api/src/adapter-registry/cloud/*.bridge.ts`.
  *
@@ -146,9 +152,10 @@ portRoutes.post('/ports/snapshots', async (c) => {
 
 portRoutes.post('/ports/sandbox/exec', async (c) => {
   const body = objectBody(await readJson<unknown>(c.req.raw));
-  const request = sandboxExecOf(body);
-  const { sandbox } = createEdgeServices(c.env);
-  return c.json(await sandbox.runInSandbox(request));
+  const { request, archive } = sandboxExecOf(body);
+  const { sandbox, checks } = createEdgeServices(c.env);
+  // A check run goes to the check container, which has the repository's dependencies installed, or is refused.
+  return c.json(await sandboxForImage(request.sandbox.image, sandbox, checks).runStaged(request, archive));
 });
 
 portRoutes.post('/ports/sandbox/leases', async (c) => {
@@ -309,16 +316,34 @@ function blobHeaders(info: BlobInfo): Headers {
 /**
  * An exec request as the API's `CloudSandboxPort` sends it: the commit to hydrate (`orgId`, `repoId`, `commitHash`),
  * the sandbox spec, the argv, and the run's limits. Every field is checked here, so a malformed request is a 400 at the
- * route, not a failure deeper in the adapter.
+ * route, not a failure deeper in the adapter. The optional archive is a reference to a blob the API already stored.
  */
-function sandboxExecOf(body: Record<string, unknown>): SandboxExecRequest {
+function sandboxExecOf(body: Record<string, unknown>): {
+  readonly request: StagedExecRequest;
+  readonly archive: SandboxArchiveRef | undefined;
+} {
   return {
-    sandbox: sandboxSpecOf(objectBody(body['sandbox'], 'sandbox')),
-    ...sourceOf(body),
-    command: argvOf(body['command']),
-    timeoutMs: intField(body['timeoutMs'], 'timeoutMs', 1, MAX_TIMEOUT_MS),
-    env: envOf(body['env']),
+    request: {
+      sandbox: sandboxSpecOf(objectBody(body['sandbox'], 'sandbox')),
+      ...sourceOf(body),
+      command: argvOf(body['command']),
+      timeoutMs: intField(body['timeoutMs'], 'timeoutMs', 1, MAX_TIMEOUT_MS),
+      env: envOf(body['env']),
+    },
+    archive: archiveRefOf(body['archive']),
   };
+}
+
+/**
+ * The installed-packages archive a run unpacks: its digest and byte length, both checked. A missing field means the run
+ * has no archive. A present but malformed one is a 400, never a silent run without its packages.
+ */
+function archiveRefOf(value: unknown): SandboxArchiveRef | undefined {
+  if (value === undefined) return undefined;
+  const ref = objectBody(value, 'archive');
+  const sha256 = stringField(ref['sha256'], 'archive.sha256', 64, 64);
+  if (!SHA256_HEX.test(sha256)) throw invalid('archive.sha256 must be lowercase hex SHA-256');
+  return { sha256, byteLength: intField(ref['byteLength'], 'archive.byteLength', 1, MAX_ARCHIVE_BYTES) };
 }
 
 function sandboxLeaseOf(body: Record<string, unknown>): SandboxLeaseRequest {

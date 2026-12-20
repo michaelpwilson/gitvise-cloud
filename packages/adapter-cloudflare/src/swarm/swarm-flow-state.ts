@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { SwarmFlowSpec, SwarmStepStatus } from '@gitvise/core';
+import type { SwarmFlowSpec, SwarmStepStatus } from '@galelight/core';
 import type { FlowEnqueueOutcome, ReadyStep } from './swarm-types';
 
 interface StepRow {

@@ -1,4 +1,4 @@
-import { GitViseError, type JsonValue, type SwarmFlowSpec, type SwarmTaskSpec } from '@gitvise/core';
+import { GalelightError, type JsonValue, type SwarmFlowSpec, type SwarmTaskSpec } from '@galelight/core';
 
 /**
  * Tenant isolation for shared infrastructure. Repos, flows, worktrees, and memory namespaces live in global
@@ -13,7 +13,7 @@ const MAX_CLIENT_ID_LENGTH = 80;
 
 export function scopeId(orgId: string, id: unknown, field = 'id'): string {
   if (typeof id !== 'string' || !ID_PATTERN.test(id) || id.length > MAX_CLIENT_ID_LENGTH) {
-    throw new GitViseError('INVALID_REQUEST', `${field} must be an identifier of at most ${MAX_CLIENT_ID_LENGTH} characters`);
+    throw new GalelightError('INVALID_REQUEST', `${field} must be an identifier of at most ${MAX_CLIENT_ID_LENGTH} characters`);
   }
   return `${orgId}:${id}`;
 }
@@ -29,16 +29,16 @@ export function unscopeId(orgId: string, stored: string): string {
  * Any `orgId` or `repoId` the caller sent is discarded, because the handlers bill and act on these fields.
  */
 export function scopeFlowSpec(orgId: string, body: unknown): SwarmFlowSpec {
-  if (typeof body !== 'object' || body === null) throw new GitViseError('INVALID_REQUEST', 'body must be a JSON object');
+  if (typeof body !== 'object' || body === null) throw new GalelightError('INVALID_REQUEST', 'body must be a JSON object');
   const spec = body as { flowId?: unknown; repoId?: unknown; tasks?: unknown; specHash?: unknown };
-  if (!Array.isArray(spec.tasks)) throw new GitViseError('INVALID_REQUEST', 'tasks must be an array');
+  if (!Array.isArray(spec.tasks)) throw new GalelightError('INVALID_REQUEST', 'tasks must be an array');
   const repoId = scopeId(orgId, spec.repoId, 'repoId');
 
   const tasks: SwarmTaskSpec[] = spec.tasks.map((entry: unknown) => {
-    if (typeof entry !== 'object' || entry === null) throw new GitViseError('INVALID_REQUEST', 'each task must be an object');
+    if (typeof entry !== 'object' || entry === null) throw new GalelightError('INVALID_REQUEST', 'each task must be an object');
     const task = entry as { taskId?: unknown; queue?: unknown; dependsOn?: unknown; input?: unknown };
     if (typeof task.input !== 'object' || task.input === null || Array.isArray(task.input)) {
-      throw new GitViseError('INVALID_REQUEST', 'task input must be an object');
+      throw new GalelightError('INVALID_REQUEST', 'task input must be an object');
     }
     const input: Record<string, JsonValue> = {
       ...(task.input as Record<string, JsonValue>),
@@ -72,7 +72,7 @@ export async function assertLeaseOwner(db: D1Database, leaseId: string, orgId: s
     .prepare('SELECT org_id FROM sandbox_leases WHERE lease_id = ?1')
     .bind(leaseId)
     .first<{ org_id: string }>();
-  if (row === null || row.org_id !== orgId) throw new GitViseError('NOT_FOUND', 'sandbox lease not found');
+  if (row === null || row.org_id !== orgId) throw new GalelightError('NOT_FOUND', 'sandbox lease not found');
 }
 
 export async function forgetLease(db: D1Database, leaseId: string): Promise<void> {

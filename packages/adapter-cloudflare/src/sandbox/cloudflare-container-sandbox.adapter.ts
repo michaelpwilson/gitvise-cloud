@@ -1,5 +1,6 @@
 import {
-  GitViseError,
+  GalelightError,
+  SandboxArchiveUnsupportedError,
   type BlobRef,
   type BlobStoragePort,
   type SandboxExecRequest,
@@ -8,7 +9,7 @@ import {
   type SandboxLeaseRequest,
   type SandboxPort,
   type SandboxSource,
-} from '@gitvise/core';
+} from '@galelight/core';
 import type { GitViseSandbox, StoredLease } from './sandbox-container';
 import { errorMessage, invalid, upstreamError } from '../shared/errors';
 import { isGitCommitHex } from '../shared/bytes';
@@ -31,6 +32,21 @@ const EXIT_TIMED_OUT = 124;
 const EXIT_ABORTED = 130;
 const EXPORT_TIMEOUT_MS = 120_000;
 const LEASE_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+
+/** The largest installed-dependency archive a run may unpack. Matches the API's cap on the archive it sends. */
+export const MAX_ARCHIVE_BYTES = 64 * 1024 * 1024;
+
+/**
+ * A reference to an installed-dependency archive already stored in R2 under the `sandbox-archive` kind. The API uploads
+ * the bytes with a blob PUT, then names them here, so the gateway never holds the archive in memory.
+ */
+export interface SandboxArchiveRef {
+  readonly sha256: string;
+  readonly byteLength: number;
+}
+
+/** A run's request without its archive. The archive is passed separately, as a reference. */
+export type StagedExecRequest = Omit<SandboxExecRequest, 'archive'>;
 
 /** Resolves a commit to the packfile holding its tree. Implemented by the gateway over D1. */
 export interface CommitSnapshotLocator {
@@ -75,19 +91,39 @@ export interface LeaseDescriptor {
 export class CloudflareContainerSandboxAdapter implements SandboxPort {
   constructor(private readonly options: ContainerSandboxOptions) {}
 
+  /**
+   * The `SandboxPort` entry point. An inline base64 archive is refused, because it would have to sit in the Worker's
+   * memory. The gateway route passes an archive reference instead, through `runStaged`.
+   */
   async runInSandbox(request: SandboxExecRequest): Promise<SandboxExecResult> {
+    if (request.archive !== undefined) {
+      throw new SandboxArchiveUnsupportedError(
+        'the Cloudflare container runtime takes installed packages as a stored archive reference, not inline base64',
+      );
+    }
+    return this.runStaged(request, undefined);
+  }
+
+  /**
+   * One command in a fresh sandbox against a commit. With `archive`, the stored archive is unpacked into the workspace
+   * after the commit is hydrated and before the command starts. A missing or mismatched archive fails the run.
+   */
+  async runStaged(request: StagedExecRequest, archive: SandboxArchiveRef | undefined): Promise<SandboxExecResult> {
     this.assertSpec(request.sandbox.image, request.sandbox.vcpus, request.sandbox.memoryMiB);
     this.assertArgv(request.command);
     this.assertEnv(request.env);
-    const lease = await this.provision({
-      image: request.sandbox.image,
-      vcpus: request.sandbox.vcpus,
-      memoryMiB: request.sandbox.memoryMiB,
-      network: 'none',
-      timeoutMs: request.timeoutMs,
-      env: request.env,
-      source: { repoId: request.repoId, commitHash: request.commitHash },
-    });
+    const lease = await this.provision(
+      {
+        image: request.sandbox.image,
+        vcpus: request.sandbox.vcpus,
+        memoryMiB: request.sandbox.memoryMiB,
+        network: 'none',
+        timeoutMs: request.timeoutMs,
+        env: request.env,
+        source: { repoId: request.repoId, commitHash: request.commitHash },
+      },
+      archive,
+    );
     try {
       return await lease.execute(request.command, request.timeoutMs, undefined, undefined);
     } finally {
@@ -108,7 +144,7 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
     return new ContainerLease(this, leaseId, stub, descriptor.source ?? undefined);
   }
 
-  private async provision(request: SandboxLeaseRequest): Promise<ContainerLease> {
+  private async provision(request: SandboxLeaseRequest, archive?: SandboxArchiveRef): Promise<ContainerLease> {
     const source = request.source;
     if (source !== undefined && !isGitCommitHex(source.commitHash)) {
       throw invalid('source.commitHash must be a git object id');
@@ -130,10 +166,11 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
       throw upstreamError(`sandbox ${leaseId} failed to start (${configured.status})`, new Error(await configured.text()));
     }
 
-    const lease = new ContainerLease(this, leaseId, stub, source);
+    const lease = new ContainerLease(this, leaseId, stub, source, archive);
     if (source !== undefined) {
       try {
         await this.hydrate(stub, source);
+        if (archive !== undefined) await this.unpack(stub, archive);
       } catch (error) {
         await lease.release();
         throw error;
@@ -142,15 +179,40 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
     return lease;
   }
 
+  /**
+   * Streams a stored installed-dependency archive from R2 into the container's workspace. The bytes are read as a
+   * stream and never buffered. The reference's size must match the stored blob, so a stale or swapped reference fails.
+   */
+  async unpack(stub: DurableObjectStub<GitViseSandbox>, archive: SandboxArchiveRef): Promise<void> {
+    const blob = await this.options.blobs.getBlob({ kind: 'sandbox-archive', sha256: archive.sha256 });
+    if (blob === undefined) {
+      throw new GalelightError('NOT_FOUND', `archive ${archive.sha256} is missing from storage`);
+    }
+    if (blob.info.byteLength !== archive.byteLength || blob.info.encoding !== 'identity') {
+      throw new GalelightError('INVALID_STATE', `archive ${archive.sha256} does not match its stored size`);
+    }
+    const response = await stub.fetch('https://sandbox.internal/unpack', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/octet-stream',
+        'x-gitvise-archive-sha256': archive.sha256,
+      },
+      body: blob.body,
+    });
+    if (!response.ok) {
+      throw upstreamError(`unpacking archive ${archive.sha256} failed (${response.status})`, new Error(await response.text()));
+    }
+  }
+
   /** Streams the commit's packfile from R2 into the container's repository. */
   async hydrate(stub: DurableObjectStub<GitViseSandbox>, source: SandboxSource): Promise<void> {
     const ref = await this.options.snapshots.locate(source.repoId, source.commitHash);
     if (ref === undefined) {
-      throw new GitViseError('NOT_FOUND', `no snapshot for ${source.repoId}@${source.commitHash}`);
+      throw new GalelightError('NOT_FOUND', `no snapshot for ${source.repoId}@${source.commitHash}`);
     }
     const blob = await this.options.blobs.getBlob(ref);
     if (blob === undefined) {
-      throw new GitViseError('NOT_FOUND', `snapshot blob ${ref.sha256} is missing from storage`);
+      throw new GalelightError('NOT_FOUND', `snapshot blob ${ref.sha256} is missing from storage`);
     }
     const response = await stub.fetch('https://sandbox.internal/hydrate', {
       method: 'POST',
@@ -168,7 +230,7 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
 
   async describe(stub: DurableObjectStub<GitViseSandbox>): Promise<LeaseDescriptor> {
     const response = await stub.fetch('https://sandbox.internal/lease', { method: 'GET' });
-    if (response.status === 404) throw new GitViseError('NOT_FOUND', 'sandbox lease not found');
+    if (response.status === 404) throw new GalelightError('NOT_FOUND', 'sandbox lease not found');
     if (!response.ok) throw upstreamError(`reading sandbox lease failed (${response.status})`);
     return (await response.json()) as LeaseDescriptor;
   }
@@ -215,6 +277,7 @@ class ContainerLease implements ContainerSandboxLease {
     readonly id: string,
     private readonly stub: DurableObjectStub<GitViseSandbox>,
     private readonly source: SandboxSource | undefined,
+    private readonly archive: SandboxArchiveRef | undefined = undefined,
   ) {}
 
   /** A run in a multi-command lease. The lease's own expiry bounds it. */
@@ -244,7 +307,7 @@ class ContainerLease implements ContainerSandboxLease {
     let response = await this.postExport(commitHash, guard);
     if (response.status === 409 && (await isNotHydrated(response))) {
       if (this.source === undefined) {
-        throw new GitViseError('INVALID_STATE', 'sandbox lost its workspace and has no source to restore');
+        throw new GalelightError('INVALID_STATE', 'sandbox lost its workspace and has no source to restore');
       }
       // A re-hydrated workspace holds only the source commit. Commits made earlier in this lease are gone, so the
       // export below fails for them, and the caller must redo the work.
@@ -291,9 +354,11 @@ class ContainerLease implements ContainerSandboxLease {
       let response = await this.post(argv, timeoutMs, signal, stdin);
       if (response.status === 409 && (await isNotHydrated(response))) {
         if (this.source === undefined) {
-          throw new GitViseError('INVALID_STATE', 'sandbox lost its workspace and has no source to restore');
+          throw new GalelightError('INVALID_STATE', 'sandbox lost its workspace and has no source to restore');
         }
         await this.adapter.hydrate(this.stub, this.source);
+        // The wipe removed the unpacked packages too, so the archive goes back in before the command runs again.
+        if (this.archive !== undefined) await this.adapter.unpack(this.stub, this.archive);
         response = await this.post(argv, timeoutMs, signal, stdin);
       }
       if (!response.ok) {
@@ -311,7 +376,7 @@ class ContainerLease implements ContainerSandboxLease {
           durationMs: Date.now() - started,
         };
       }
-      throw error instanceof GitViseError ? error : upstreamError('sandbox run failed', error);
+      throw error instanceof GalelightError ? error : upstreamError('sandbox run failed', error);
     }
   }
 
@@ -341,7 +406,7 @@ async function readBounded(body: ReadableStream<Uint8Array> | null, maxBytes: nu
     total += next.value.byteLength;
     if (total > maxBytes) {
       await reader.cancel('export too large');
-      throw new GitViseError('INVALID_STATE', `packfile exceeds ${maxBytes} bytes`);
+      throw new GalelightError('INVALID_STATE', `packfile exceeds ${maxBytes} bytes`);
     }
     chunks.push(next.value);
   }

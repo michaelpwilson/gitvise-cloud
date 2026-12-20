@@ -1,4 +1,4 @@
-import type { InferenceTier } from '@gitvise/core';
+import type { InferenceTier } from '@galelight/core';
 
 /**
  * Commercial catalogue. All money is integer pence (GBP).

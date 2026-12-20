@@ -1,5 +1,5 @@
-import type { BlobStoragePort, SandboxLeaseRequest } from '@gitvise/core';
-import { NonRetryableTaskError, type ContainerSandboxLease } from '@gitvise/adapter-cloudflare';
+import type { BlobStoragePort, SandboxLeaseRequest } from '@galelight/core';
+import { NonRetryableTaskError, type ContainerSandboxLease } from '@galelight/adapter-cloudflare';
 import { sha256Hex } from '../crypto';
 
 /**

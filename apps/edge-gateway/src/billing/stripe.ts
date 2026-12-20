@@ -1,8 +1,8 @@
-import { GitViseError } from '@gitvise/core';
+import { GalelightError } from '@galelight/core';
 
-function upstreamError(message: string, cause?: unknown): GitViseError {
+function upstreamError(message: string, cause?: unknown): GalelightError {
   const suffix = cause instanceof Error ? `: ${cause.message}` : '';
-  return new GitViseError('UPSTREAM_FAILURE', `${message}${suffix}`);
+  return new GalelightError('UPSTREAM_FAILURE', `${message}${suffix}`);
 }
 
 /** Stripe's REST API over `fetch`. No SDK, so the Worker bundle stays small and the calls are explicit. */

@@ -1,4 +1,4 @@
-import { GitViseError, type JsonValue, type SwarmQueuePort } from '@gitvise/core';
+import { GalelightError, type JsonValue, type SwarmQueuePort } from '@galelight/core';
 import { errorMessage } from '../shared/errors';
 import type { SwarmTaskMessage } from './swarm-types';
 
@@ -22,6 +22,11 @@ export interface SwarmTaskConsumerOptions {
   readonly swarm: SwarmQueuePort;
   /** Persists a handler's return value before the step is marked succeeded. */
   readonly recordResult?: (task: SwarmTaskMessage, result: JsonValue) => Promise<void>;
+  /**
+   * Told when a message has no handler, so the failure is visible to the flow's readers before the step is marked
+   * failed. Best effort: a throw here does not change the step's outcome.
+   */
+  readonly onUnhandled?: (task: SwarmTaskMessage, reason: string) => Promise<void>;
   /** Attempts before a step is marked failed. Matches the queue's `max_retries` plus the first try. */
   readonly maxAttempts?: number;
   readonly retryDelaySeconds?: number;
@@ -43,6 +48,8 @@ export function createSwarmTaskConsumer(options: SwarmTaskConsumerOptions) {
 
       if (handler === undefined) {
         // No executor is registered for this queue. Retrying cannot help, so fail the step now.
+        const reason = `no executor is registered for queue ${task.queue}`;
+        await notifyUnhandled(options.onUnhandled, task, reason);
         await options.swarm.compareAndSetStepStatus(task.flowId, task.taskId, 'running', 'failed');
         message.ack();
         continue;
@@ -68,9 +75,22 @@ export function createSwarmTaskConsumer(options: SwarmTaskConsumerOptions) {
   };
 }
 
+async function notifyUnhandled(
+  onUnhandled: SwarmTaskConsumerOptions['onUnhandled'],
+  task: SwarmTaskMessage,
+  reason: string,
+): Promise<void> {
+  if (onUnhandled === undefined) return;
+  try {
+    await onUnhandled(task, reason);
+  } catch (error) {
+    console.error(`swarm task ${task.flowId}/${task.taskId} could not record ${reason}: ${errorMessage(error)}`);
+  }
+}
+
 /** Validation and policy errors are final. Everything else (transient upstream, lock contention) may retry. */
 function isRetryable(error: unknown): boolean {
   if (error instanceof NonRetryableTaskError) return false;
-  if (error instanceof GitViseError && error.code === 'INVALID_REQUEST') return false;
+  if (error instanceof GalelightError && error.code === 'INVALID_REQUEST') return false;
   return true;
 }

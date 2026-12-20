@@ -1,0 +1,10 @@
+{
+  "workersSubdomain": "michaelpaulwilson96",
+  "d1DatabaseId": "df0dfcff-9dcf-4678-94e1-2c1006a201c6",
+  "kvNamespaceId": "0a171ce1a178486aa34b06e420bc6e9d",
+  "selfHost": {
+    "workspaceId": "org-96a8b9f67f9f63b1",
+    "repositoryId": "9bc6530f-3f3a-4e44-a142-6c9eea33e2f7",
+    "dailyTokenCeiling": 500000
+  }
+}

@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
-import { NonRetryableTaskError, type SwarmTaskMessage } from '@gitvise/adapter-cloudflare';
+import { NonRetryableTaskError, type SwarmTaskMessage } from '@galelight/adapter-cloudflare';
 import { API_CONTAINER_INSTANCE } from '../src/api-container';
 import type { GatewayEnv } from '../src/env';
 import { API_BUILD_QUEUES, BUILD_STEP_PATH, createApiBuildHandlers, forwardBuildStep } from '../src/swarm/api-build-handler';
@@ -29,6 +29,14 @@ describe('build-step forwarder', () => {
     const { env } = envWith(() => new Response('{}'));
     const handlers = createApiBuildHandlers(env);
     expect(Object.keys(handlers).sort()).toEqual([...API_BUILD_QUEUES].sort());
+  });
+
+  it('forwards the QA and review queues, so a handoff to Elena reaches apps/api', () => {
+    const { env } = envWith(() => new Response('', { status: 200 }));
+    const handlers = createApiBuildHandlers(env);
+
+    expect(handlers['agent-qa']).toBeTypeOf('function');
+    expect(handlers['agent-review']).toBeTypeOf('function');
   });
 
   it('posts a signed step to the container and returns the result it reports', async () => {

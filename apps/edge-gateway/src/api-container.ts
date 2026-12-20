@@ -1,3 +1,4 @@
+import { selfHostContainerEnv, type SelfHostContainerEnv } from './self-host/settings';
 import { Container } from '@cloudflare/containers';
 import type { GatewayEnv } from './env';
 
@@ -11,7 +12,10 @@ export const API_CONTAINER_PORT = 3000;
  * The single apps/api instance. Every request and queue delivery addresses this name, so one container serves
  * them all. The container sleeps after five minutes without traffic, and wakes on the next request or delivery.
  */
-export const API_CONTAINER_INSTANCE = 'api-2';
+// Bumped from api-2. A Durable Object keeps the constructor output (its envVars) it started with, so a new name is
+// the only way to make the container pick up new environment settings such as the Stripe keys.
+// Bumped from api-3 so the container picks up the self-hosting loop's settings.
+export const API_CONTAINER_INSTANCE = 'api-4';
 
 /** Where the health daemon in the apps/api container serves its metrics. Keep it in step with start-container.sh. */
 export const API_CONTAINER_HEALTH_METRICS_URL = 'http://127.0.0.1:9464/metrics';
@@ -70,10 +74,16 @@ export type ApiContainerEnv = {
   readonly WEBAUTHN_RP_ID: string;
   readonly WEBAUTHN_RP_NAME: string;
   readonly WEBAUTHN_ORIGINS: string;
-};
+  /** Omitted when unset. apps/api treats an empty key as configured, so a blank value must never be sent. */
+  readonly STRIPE_SECRET_KEY?: string;
+  readonly STRIPE_PRICE_PRO?: string;
+  readonly BILLING_RETURN_URL?: string;
+} & SelfHostContainerEnv;
 
 export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
   return {
+    ...stripeContainerEnv(env),
+    ...selfHostContainerEnv(env),
     PORT: String(API_CONTAINER_PORT),
     GITVISE_RUNTIME: 'cloudflare',
     CLOUDFLARE_GATEWAY_URL: env.CLOUDFLARE_GATEWAY_URL ?? '',
@@ -86,6 +96,24 @@ export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
     WEBAUTHN_RP_NAME: env.WEBAUTHN_RP_NAME ?? '',
     WEBAUTHN_ORIGINS: env.WEBAUTHN_ORIGINS ?? '',
   };
+}
+
+/**
+ * The Stripe settings apps/api needs to start a Pro trial Checkout session. apps/api reports billing as not
+ * configured when these are absent, so unset or blank values are left out entirely. The trial's webhook
+ * (intent=pro_trial) is handled by this gateway, so the trial completes end to end.
+ */
+function stripeContainerEnv(env: GatewayEnv): Pick<ApiContainerEnv, 'STRIPE_SECRET_KEY' | 'STRIPE_PRICE_PRO' | 'BILLING_RETURN_URL'> {
+  const present = (value: string | undefined): string | undefined => (value === undefined || value.trim() === '' ? undefined : value.trim());
+  const values = {
+    STRIPE_SECRET_KEY: present(env.STRIPE_SECRET_KEY),
+    STRIPE_PRICE_PRO: present(env.STRIPE_PRICE_PRO),
+    BILLING_RETURN_URL: present(env.BILLING_RETURN_URL),
+  };
+  return Object.fromEntries(Object.entries(values).filter(([, value]) => value !== undefined)) as Pick<
+    ApiContainerEnv,
+    'STRIPE_SECRET_KEY' | 'STRIPE_PRICE_PRO' | 'BILLING_RETURN_URL'
+  >;
 }
 
 /**

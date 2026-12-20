@@ -25,6 +25,7 @@ export interface StoredLease {
  *   PUT    /lease     configure env, expiry, and optional source; starts the container
  *   DELETE /lease     destroy the container and clear state
  *   POST   /hydrate   stream a packfile into the container (forwarded to the agent)
+ *   POST   /unpack    stream an installed-packages archive into the workspace (forwarded to the agent)
  *   POST   /exec      run one argv (forwarded to the agent, limited by lease expiry)
  *   GET    /lease     read the lease descriptor (used to re-attach to an existing lease)
  *
@@ -50,6 +51,7 @@ export class GitViseSandbox extends Container {
       if (url.pathname === '/lease' && request.method === 'GET') return await this.describeLease();
       if (url.pathname === '/lease' && request.method === 'DELETE') return await this.teardown();
       if (url.pathname === '/hydrate' && request.method === 'POST') return await this.hydrate(request);
+      if (url.pathname === '/unpack' && request.method === 'POST') return await this.unpack(request);
       if (url.pathname === '/exec' && request.method === 'POST') return await this.exec(request);
       if (url.pathname === '/export' && request.method === 'POST') return await this.export(request);
       return jsonResponse({ error: 'not found' }, 404);
@@ -132,6 +134,28 @@ export class GitViseSandbox extends Container {
       await this.ctx.storage.put(HYDRATED_KEY, true);
     }
     return response;
+  }
+
+  /**
+   * Streams an installed-packages archive into the workspace. Same lease and hydration gate as `exec`, so the archive
+   * can only land on a checked-out commit.
+   */
+  private async unpack(request: Request): Promise<Response> {
+    const gate = await this.leaseGate();
+    if (gate instanceof Response) return gate;
+
+    const headers = new Headers();
+    for (const name of ['content-type', 'x-gitvise-archive-sha256']) {
+      const value = request.headers.get(name);
+      if (value !== null) headers.set(name, value);
+    }
+    this.renewActivityTimeout();
+    const forwarded = new Request('http://container/unpack', {
+      method: 'POST',
+      headers,
+      body: request.body,
+    });
+    return this.containerFetch(forwarded, SANDBOX_AGENT_PORT);
   }
 
   private async exec(request: Request): Promise<Response> {

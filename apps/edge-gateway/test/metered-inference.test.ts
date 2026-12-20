@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import type { InferenceEvent, InferencePort, InferenceRequest } from '@gitvise/core';
+import type { InferenceEvent, InferencePort, InferenceRequest } from '@galelight/core';
 import { CreditExhaustedError } from '../src/billing/errors';
 import { DirectInferenceDisabled, MeteredInferenceDecorator, type UsageRecord } from '../src/billing/metered-inference';
 import { testEnv, uniqueId } from './support/bindings';

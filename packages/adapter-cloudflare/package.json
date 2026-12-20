@@ -1,5 +1,5 @@
 {
-  "name": "@gitvise/adapter-cloudflare",
+  "name": "@galelight/adapter-cloudflare",
   "version": "0.0.1",
   "private": true,
   "license": "UNLICENSED",
@@ -17,7 +17,7 @@
   },
   "dependencies": {
     "@cloudflare/containers": "^0.3.7",
-    "@gitvise/core": "file:../../../gitvise/packages/core",
+    "@galelight/core": "file:../../../gitvise/packages/core",
     "yjs": "^13.6.33"
   }
 }

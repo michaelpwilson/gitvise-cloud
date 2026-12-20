@@ -1,4 +1,4 @@
-import { GitViseEngine, type BlobRef, type BlobKind, type InferenceTier } from '@gitvise/core';
+import { GalelightEngine, type BlobRef, type BlobKind, type InferenceTier } from '@galelight/core';
 import {
   CloudflareContainerSandboxAdapter,
   CloudflareDurableRealtimeAdapter,
@@ -8,10 +8,11 @@ import {
   CloudflareWorkflowQueueAdapter,
   type CommitSnapshotLocator,
   type ExternalFallback,
-} from '@gitvise/adapter-cloudflare';
+} from '@galelight/adapter-cloudflare';
 import type { GatewayEnv } from './env';
 import { DirectInferenceDisabled, MeteredInferenceDecorator } from './billing/metered-inference';
 import { recordUsage } from './billing/ledger';
+import { CHECK_IMAGE } from './checks/check-image';
 
 /**
  * The one sandbox image this deployment builds (see ./Dockerfile). The name matches the image the API asks for in its
@@ -27,8 +28,10 @@ export const SANDBOX_CAPACITY = { vcpus: 1, memoryMiB: 6144 } as const;
 
 export interface EdgeServices {
   /** The engine for every port except inference. Its inference port refuses direct calls. */
-  readonly engine: GitViseEngine;
+  readonly engine: GalelightEngine;
   readonly sandbox: CloudflareContainerSandboxAdapter;
+  /** The check container's adapter. Undefined on a deployment that has no check container bound. */
+  readonly checks: CloudflareContainerSandboxAdapter | undefined;
   readonly swarmQueue: CloudflareWorkflowQueueAdapter;
   readonly snapshots: D1CommitSnapshots;
   readonly blobs: CloudflareR2BlobStorageAdapter;
@@ -40,7 +43,7 @@ export interface EdgeServices {
 
 /**
  * Composition root for the gateway. Every core port is built from Cloudflare bindings here, so the
- * routes below only ever talk to `GitViseEngine` or the metered decorator. Cheap enough to build per request.
+ * routes below only ever talk to `GalelightEngine` or the metered decorator. Cheap enough to build per request.
  */
 export function createEdgeServices(env: GatewayEnv): EdgeServices {
   const blobs = new CloudflareR2BlobStorageAdapter(env.R2);
@@ -52,6 +55,16 @@ export function createEdgeServices(env: GatewayEnv): EdgeServices {
     snapshots,
     blobs,
   });
+  const checks =
+    env.CHECK_CONTAINERS === undefined
+      ? undefined
+      : new CloudflareContainerSandboxAdapter({
+          containers: env.CHECK_CONTAINERS,
+          image: CHECK_IMAGE,
+          capacity: SANDBOX_CAPACITY,
+          snapshots,
+          blobs,
+        });
   const swarmQueue = new CloudflareWorkflowQueueAdapter(env);
 
   const fallback = externalFallback(env);
@@ -79,7 +92,7 @@ export function createEdgeServices(env: GatewayEnv): EdgeServices {
   });
 
   const realtime = new CloudflareDurableRealtimeAdapter(env.REALTIME_ROOMS);
-  const engine = new GitViseEngine({
+  const engine = new GalelightEngine({
     sandbox,
     swarmQueue,
     realtime,
@@ -88,7 +101,7 @@ export function createEdgeServices(env: GatewayEnv): EdgeServices {
     inference: new DirectInferenceDisabled(rawInference),
   });
 
-  return { engine, sandbox, swarmQueue, snapshots, blobs, metered, realtime };
+  return { engine, sandbox, checks, swarmQueue, snapshots, blobs, metered, realtime };
 }
 
 function externalFallback(env: GatewayEnv): ExternalFallback | undefined {

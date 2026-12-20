@@ -11,9 +11,9 @@ interface __BaseEnv_Env {
 	QUEUES: Queue;
 	API_JOBS: Queue;
 	AI: Ai;
-	AI_MODEL_FAST_3B: "@cf/meta/llama-3.2-3b-instruct";
-	AI_MODEL_WORKER_7B: "@cf/meta/llama-3.1-8b-instruct-fast";
-	AI_MODEL_ARCHITECT_30B: "@cf/qwen/qwen2.5-coder-32b-instruct";
+	AI_MODEL_FAST_3B: "@cf/deepseek-ai/deepseek-v4.1-flash-1214";
+	AI_MODEL_WORKER_7B: "@cf/openai/gpt-oss-120b";
+	AI_MODEL_ARCHITECT_30B: "@cf/zai-org/glm-5.3";
 	AI_MODEL_EMBED: "@cf/baai/bge-large-en-v1.5";
 	CLOUDFLARE_GATEWAY_URL: "https://api.gitvise.com";
 	ARCHITECT_FALLBACK_URL: "";

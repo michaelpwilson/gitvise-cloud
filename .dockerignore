@@ -1,0 +1,9 @@
+**/node_modules
+**/.next
+**/.wrangler
+**/.open-next
+**/dist
+**/.turbo
+**/.git
+**/coverage
+**/target

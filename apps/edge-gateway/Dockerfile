@@ -1,7 +1,7 @@
 # syntax=docker/dockerfile:1
 #
 # GitVise sandbox image: the in-container agent (Node.js), the git-engine N-API addon from
-# @gitvise/core-native (Rust, libgit2), and the build toolchain sandboxed commands need.
+# @galelight/core-native (Rust, libgit2), and the build toolchain sandboxed commands need.
 #
 # Build context is apps/edge-gateway. Run `npm run sync:native` first, so ./native/git-engine holds
 # the Rust source. Wrangler builds this image on `wrangler deploy` (containers.image in wrangler.jsonc).

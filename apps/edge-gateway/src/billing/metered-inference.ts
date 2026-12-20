@@ -1,12 +1,12 @@
 import {
-  GitViseError,
+  GalelightError,
   type InferenceEmbeddingRequest,
   type InferenceEvent,
   type InferencePort,
   type InferenceRequest,
   type InferenceTier,
-} from '@gitvise/core';
-import { DEFAULT_FALLBACK_ABOVE_TOKENS, estimateTokens } from '@gitvise/adapter-cloudflare';
+} from '@galelight/core';
+import { DEFAULT_FALLBACK_ABOVE_TOKENS, estimateTokens } from '@galelight/adapter-cloudflare';
 import type { BillingGuardDurableObject } from './billing-guard';
 import { CreditExhaustedError } from './errors';
 import { costPence, EXTERNAL_FALLBACK_RATE_PENCE_PER_MILLION_TOKENS, MODEL_RATE_PENCE_PER_MILLION_TOKENS } from './plans';
@@ -79,7 +79,7 @@ export class MeteredInferenceDecorator {
     // The caller's `requestId` is the idempotency key for the hold and the settlement.
     const requestId = request.requestId;
     if (!this.options.inner.availableTiers().includes(request.tier)) {
-      throw new GitViseError('TIER_UNAVAILABLE', `tier ${request.tier} is not configured in this deployment`);
+      throw new GalelightError('TIER_UNAVAILABLE', `tier ${request.tier} is not configured in this deployment`);
     }
 
     const promptTokens = estimateTokens(request.messages.map((message) => message.content).join('\n'));
@@ -270,7 +270,7 @@ export class MeteredInferenceDecorator {
 }
 
 /**
- * Stands in for the raw inference port on `GitViseEngine`, so unmetered `stream` calls fail loudly instead of
+ * Stands in for the raw inference port on `GalelightEngine`, so unmetered `stream` calls fail loudly instead of
  * silently bypassing billing.
  */
 export class DirectInferenceDisabled implements InferencePort {
@@ -281,12 +281,12 @@ export class DirectInferenceDisabled implements InferencePort {
   }
 
   stream(): ReadableStream<InferenceEvent> {
-    throw new GitViseError('INVALID_STATE', 'direct inference is disabled; route calls through MeteredInferenceDecorator.open');
+    throw new GalelightError('INVALID_STATE', 'direct inference is disabled; route calls through MeteredInferenceDecorator.open');
   }
 
   embed(): Promise<readonly (readonly number[])[]> {
     return Promise.reject(
-      new GitViseError('INVALID_STATE', 'direct embedding is disabled; route calls through MeteredInferenceDecorator.embed'),
+      new GalelightError('INVALID_STATE', 'direct embedding is disabled; route calls through MeteredInferenceDecorator.embed'),
     );
   }
 }

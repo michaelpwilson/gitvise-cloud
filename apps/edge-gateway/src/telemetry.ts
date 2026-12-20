@@ -6,7 +6,7 @@ import {
   SERVER_TIMING_HEADER,
   shouldLogTiming,
   TRACE_ID_HEADER,
-} from '@gitvise/core';
+} from '@galelight/core';
 
 /**
  * The gateway's timer for one request. The trace ID is the caller's when it is well formed, so a browser request can be

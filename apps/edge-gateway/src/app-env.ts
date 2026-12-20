@@ -1,4 +1,4 @@
-import type { RequestTimer } from '@gitvise/core';
+import type { RequestTimer } from '@galelight/core';
 import type { GatewayEnv } from './env';
 import type { Principal } from './auth/types';
 

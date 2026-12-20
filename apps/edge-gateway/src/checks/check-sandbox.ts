@@ -1,4 +1,4 @@
-import { GitViseSandbox } from '@gitvise/adapter-cloudflare';
+import { GitViseSandbox } from '@galelight/adapter-cloudflare';
 
 /**
  * The check container. It behaves exactly as the sandbox does: a lease, a commit hydrated into /workspace, one

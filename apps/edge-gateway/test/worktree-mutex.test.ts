@@ -1,6 +1,6 @@
 import { runDurableObjectAlarm, runInDurableObject } from 'cloudflare:test';
 import { describe, expect, it } from 'vitest';
-import type { WorktreeMutexLease } from '@gitvise/core';
+import type { WorktreeMutexLease } from '@galelight/core';
 import { testEnv, uniqueId } from './support/bindings';
 
 const LEASE_KEY = 'lease';

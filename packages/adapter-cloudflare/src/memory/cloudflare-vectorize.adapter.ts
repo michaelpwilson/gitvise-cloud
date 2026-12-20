@@ -1,5 +1,5 @@
 import {
-  GitViseError,
+  GalelightError,
   VECTOR_RECORD_KINDS,
   type JsonPrimitive,
   type VectorDeleteFilter,
@@ -9,7 +9,7 @@ import {
   type VectorQuery,
   type VectorRecord,
   type VectorRecordKind,
-} from '@gitvise/core';
+} from '@galelight/core';
 import { chunk } from '../shared/bytes';
 import { invalid, upstreamError } from '../shared/errors';
 

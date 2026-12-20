@@ -1,4 +1,4 @@
-import { GitViseError } from '@gitvise/core';
+import { GalelightError } from '@galelight/core';
 
 /**
  * The minimal send surface the gateway needs. Cloudflare Email Service's `SendEmail` binding satisfies it. Tests pass
@@ -42,11 +42,11 @@ export async function sendConfirmationEmail(
   input: ConfirmationEmail,
 ): Promise<void> {
   if (mailer === undefined) {
-    throw new GitViseError('UPSTREAM_FAILURE', 'email sending is not configured');
+    throw new GalelightError('UPSTREAM_FAILURE', 'email sending is not configured');
   }
   const message = confirmationMessage(input);
   await mailer.send({ to: input.to, from, ...message }).catch((error: unknown) => {
-    throw new GitViseError(
+    throw new GalelightError(
       'UPSTREAM_FAILURE',
       `confirmation email could not be sent: ${error instanceof Error ? error.message : String(error)}`,
     );

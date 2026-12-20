@@ -1,4 +1,4 @@
-import type { InferenceTier } from '@gitvise/core';
+import type { InferenceTier } from '@galelight/core';
 
 /** What a call consumed and who made it. The guard records these in its outbox at the moment it debits. */
 export interface UsageFacts {

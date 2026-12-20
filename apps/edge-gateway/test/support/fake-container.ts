@@ -1,5 +1,5 @@
-import type { GitViseSandbox } from '@gitvise/adapter-cloudflare';
-import type { BlobRef, BlobStoragePort } from '@gitvise/core';
+import type { GitViseSandbox } from '@galelight/adapter-cloudflare';
+import type { BlobRef, BlobStoragePort } from '@galelight/core';
 
 /**
  * Stands in for the container boundary: the `GitViseSandbox` Durable Object and the container behind it.
@@ -32,6 +32,8 @@ export interface FakeExecResult {
 export interface FakeScript {
   exec?(argv: readonly string[], stdin: string | undefined): FakeExecResult | undefined;
   exportPack?(commitHash: string): Uint8Array | { readonly status: number; readonly error: string };
+  /** Runs right after an archive lands, so a test can simulate the container sleeping mid-run. */
+  onUnpack?(): void;
 }
 
 export class FakeContainerInstance {
@@ -39,6 +41,8 @@ export class FakeContainerInstance {
   running = false;
   hydrated = false;
   hydrations = 0;
+  /** The archive bytes the last `/unpack` received, so a test can check they arrived unchanged. */
+  unpacked: string | undefined;
   readonly log: string[] = [];
 
   constructor(
@@ -92,6 +96,20 @@ export class FakeContainerInstance {
       this.running = true;
       this.log.push(`hydrate:${commit.slice(0, 7)}`);
       return json({ ok: true });
+    }
+
+    if (url.pathname === '/unpack' && method === 'POST') {
+      if (this.lease === undefined) return json({ error: 'lease expired' }, 410);
+      if (this.lease.source !== undefined && (!this.hydrated || !this.running)) {
+        this.log.push('unpack:409');
+        return json({ error: 'not-hydrated' }, 409);
+      }
+      const digest = new Headers(init.headers).get('x-gitvise-archive-sha256') ?? '';
+      const bytes = await new Response(init.body as ReadableStream).text();
+      this.unpacked = bytes;
+      this.log.push(`unpack:${digest.slice(0, 7)}`);
+      this.script?.onUnpack?.();
+      return json({ unpacked: true, sha256: digest });
     }
 
     if (url.pathname === '/exec' && method === 'POST') {
@@ -158,14 +176,16 @@ export class FakeContainerNamespace {
   }
 }
 
-/** Minimal R2 double: packs live in a map keyed by sha256. Set `available` to simulate a missing object. */
+/** Minimal R2 double: packs and archives live in maps keyed by sha256. An absent key simulates a missing object. */
 export class FakeBlobs {
   readonly packs = new Map<string, string>();
+  readonly archives = new Map<string, string>();
 
   asPort(): BlobStoragePort {
     const port = {
       getBlob: async (ref: BlobRef) => {
-        const bytes = this.packs.get(ref.sha256);
+        const store = ref.kind === 'sandbox-archive' ? this.archives : this.packs;
+        const bytes = store.get(ref.sha256);
         if (bytes === undefined) return undefined;
         return { info: { kind: ref.kind, sha256: ref.sha256, encoding: 'identity', byteLength: bytes.length }, body: new Response(bytes).body };
       },

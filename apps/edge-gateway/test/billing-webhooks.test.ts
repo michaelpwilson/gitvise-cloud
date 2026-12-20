@@ -170,7 +170,7 @@ describe('Stripe event handlers', () => {
 describe('HTTP routes', () => {
   const env: GatewayEnv = httpEnv({
     // Declared so the tier is available and the call reaches the metering check, rather than failing on config.
-    AI_MODEL_FAST_3B: '@cf/meta/llama-3.2-3b-instruct',
+    AI_MODEL_FAST_3B: '@cf/deepseek-ai/deepseek-v4.1-flash-1214',
   });
 
   it('GET /api/health answers without a token', async () => {

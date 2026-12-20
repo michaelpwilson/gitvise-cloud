@@ -1,4 +1,4 @@
-import type { JsonValue } from '@gitvise/core';
+import type { JsonValue } from '@galelight/core';
 
 /** Workflow params. One Workflow instance drives one flow. */
 export interface SwarmFlowParams {

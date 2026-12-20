@@ -5,8 +5,8 @@ import {
   type InferenceTier,
   type JsonValue,
   type SwarmQueuePort,
-} from '@gitvise/core';
-import { NonRetryableTaskError, type SwarmTaskHandler, type SwarmTaskMessage } from '@gitvise/adapter-cloudflare';
+} from '@galelight/core';
+import { NonRetryableTaskError, type SwarmTaskHandler, type SwarmTaskMessage } from '@galelight/adapter-cloudflare';
 import { SANDBOX_CAPACITY, SANDBOX_IMAGE, type EdgeServices } from '../composition';
 import type { MeteredInferenceDecorator } from '../billing/metered-inference';
 import { CreditExhaustedError } from '../billing/errors';

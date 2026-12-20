@@ -1,7 +1,10 @@
-import type { GitViseBindings } from '@gitvise/adapter-cloudflare';
+import type { GitViseSandbox } from '@galelight/adapter-cloudflare';
+import type { GitViseBindings } from '@galelight/adapter-cloudflare';
 import type { BillingGuardDurableObject } from './billing/billing-guard';
 import type { GitViseApiContainer } from './api-container';
 import type { PreviewContainer } from './previews/preview-container';
+import type { UserNotificationDO } from './realtime/user-notification.do';
+import type { ChatRoomDO } from './realtime/chat-room.do';
 import type { GatewayKvEntry } from './kv/gateway-kv-entry';
 import type { ApiJobMessage } from './queues/api-job-message';
 
@@ -33,6 +36,12 @@ export interface GatewayEnv extends GitViseBindings {
   readonly GitViseApiContainer: DurableObjectNamespace<GitViseApiContainer>;
   /** One preview container per repository's default-branch preview, named by preview id (src/previews). */
   readonly PREVIEW_CONTAINER: DurableObjectNamespace<PreviewContainer>;
+  /** The check container: the sandbox with the gitvise repository's dependencies installed. Optional, so a deployment without it still starts. */
+  readonly CHECK_CONTAINERS?: DurableObjectNamespace<GitViseSandbox>;
+  /** One Durable Object per user, holding that user's open notification sockets. See ./realtime. */
+  readonly USER_NOTIFICATIONS: DurableObjectNamespace<UserNotificationDO>;
+  /** One Durable Object per chat, holding that chat's open sockets. See ./realtime. */
+  readonly CHAT_ROOMS: DurableObjectNamespace<ChatRoomDO>;
   /** Edge rate limit for requests forwarded to apps/api. Optional so tests and local runs without the binding still work. */
   readonly API_RATE_LIMIT?: RateLimit | undefined;
   /**

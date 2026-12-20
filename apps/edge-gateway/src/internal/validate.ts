@@ -1,5 +1,5 @@
 import {
-  GitViseError,
+  GalelightError,
   INFERENCE_TIERS,
   type AgentRealtimeEvent,
   type AgentCursorPresence,
@@ -11,7 +11,7 @@ import {
   type InferenceToolSpec,
   type JsonValue,
   type RealtimeRoomRef,
-} from '@gitvise/core';
+} from '@galelight/core';
 
 /**
  * Hand-written validation for the `/internal/*` bodies. The gateway has no schema library, so every field the
@@ -36,8 +36,8 @@ function finiteNumber(value: unknown, label: string): number {
   return value;
 }
 
-export function invalid(message: string): GitViseError {
-  return new GitViseError('INVALID_REQUEST', message);
+export function invalid(message: string): GalelightError {
+  return new GalelightError('INVALID_REQUEST', message);
 }
 
 export function objectBody(value: unknown, label = 'body'): Json {

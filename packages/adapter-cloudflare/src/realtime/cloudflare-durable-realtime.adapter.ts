@@ -1,11 +1,11 @@
 import {
-  GitViseError,
+  GalelightError,
   type AgentCursorPresence,
   type AgentRealtimeEvent,
   type RealtimeEvent,
   type RealtimeRoomRef,
   type RealtimeSyncPort,
-} from '@gitvise/core';
+} from '@galelight/core';
 import type { RealtimeRoom, RoomFrame } from './realtime-room';
 import { fromBase64, toBase64 } from '../shared/bytes';
 import { upstreamError } from '../shared/errors';
@@ -21,7 +21,7 @@ export class CloudflareDurableRealtimeAdapter implements RealtimeSyncPort {
   constructor(private readonly rooms: DurableObjectNamespace<RealtimeRoom>) {}
 
   async publishUpdate(room: RealtimeRoomRef, update: Uint8Array, origin: string): Promise<void> {
-    if (update.byteLength === 0) throw new GitViseError('INVALID_REQUEST', 'update is empty');
+    if (update.byteLength === 0) throw new GalelightError('INVALID_REQUEST', 'update is empty');
     await this.post(room, '/update', { origin, update: toBase64(update) });
   }
 
@@ -91,7 +91,7 @@ export class CloudflareDurableRealtimeAdapter implements RealtimeSyncPort {
       body: JSON.stringify(body),
     });
     if (response.status === 400 || response.status === 413) {
-      throw new GitViseError('INVALID_REQUEST', await response.text());
+      throw new GalelightError('INVALID_REQUEST', await response.text());
     }
     if (!response.ok) {
       throw upstreamError(`realtime publish failed (${response.status})`);

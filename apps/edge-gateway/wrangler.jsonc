@@ -16,23 +16,66 @@
 	// Exact paths (no trailing `*`) so apps/web's /api/auth/login/options is not captured.
 	// `/api/admin/*` is deliberately absent: operator jobs run on the workers.dev URL, not the public origin.
 	"routes": [
-		{ "pattern": "gitvise.com/v1/*", "zone_name": "gitvise.com" },
-		{ "pattern": "gitvise.com/api/health", "zone_name": "gitvise.com" },
-		{ "pattern": "gitvise.com/api/auth/me", "zone_name": "gitvise.com" },
-		{ "pattern": "gitvise.com/api/auth/login", "zone_name": "gitvise.com" },
-		{ "pattern": "gitvise.com/api/auth/register", "zone_name": "gitvise.com" },
-		{ "pattern": "gitvise.com/api/auth/logout", "zone_name": "gitvise.com" },
-		{ "pattern": "gitvise.com/api/keys", "zone_name": "gitvise.com" },
-		{ "pattern": "gitvise.com/api/keys/*", "zone_name": "gitvise.com" },
-		{ "pattern": "gitvise.com/api/billing/*", "zone_name": "gitvise.com" },
-		{ "pattern": "gitvise.com/api/webhooks/stripe", "zone_name": "gitvise.com" },
+		{
+			"pattern": "gitvise.com/v1/*",
+			"zone_name": "gitvise.com"
+		},
+		{
+			"pattern": "gitvise.com/api/health",
+			"zone_name": "gitvise.com"
+		},
+		{
+			"pattern": "gitvise.com/api/auth/me",
+			"zone_name": "gitvise.com"
+		},
+		{
+			"pattern": "gitvise.com/api/auth/login",
+			"zone_name": "gitvise.com"
+		},
+		{
+			"pattern": "gitvise.com/api/auth/register",
+			"zone_name": "gitvise.com"
+		},
+		{
+			"pattern": "gitvise.com/api/auth/logout",
+			"zone_name": "gitvise.com"
+		},
+		{
+			"pattern": "gitvise.com/api/keys",
+			"zone_name": "gitvise.com"
+		},
+		{
+			"pattern": "gitvise.com/api/keys/*",
+			"zone_name": "gitvise.com"
+		},
+		{
+			"pattern": "gitvise.com/api/billing/*",
+			"zone_name": "gitvise.com"
+		},
+		{
+			"pattern": "gitvise.com/api/webhooks/stripe",
+			"zone_name": "gitvise.com"
+		},
 		// Signup wizard: the confirmation link, the pending-signup status, and the onboarding steps after sign-in.
-		{ "pattern": "gitvise.com/api/auth/signup/*", "zone_name": "gitvise.com" },
-		{ "pattern": "gitvise.com/api/auth/onboarding", "zone_name": "gitvise.com" },
-		{ "pattern": "gitvise.com/api/auth/onboarding/*", "zone_name": "gitvise.com" },
+		{
+			"pattern": "gitvise.com/api/auth/signup/*",
+			"zone_name": "gitvise.com"
+		},
+		{
+			"pattern": "gitvise.com/api/auth/onboarding",
+			"zone_name": "gitvise.com"
+		},
+		{
+			"pattern": "gitvise.com/api/auth/onboarding/*",
+			"zone_name": "gitvise.com"
+		},
 		// Custom hostname for gitvise-web's GITSTRAND_API_URL. Worker-to-Worker fetches to the workers.dev URL do
 		// not reach this Worker from gitvise-web, so the web proxy calls this hostname instead.
-		{ "pattern": "api.gitvise.com", "custom_domain": true, "zone_name": "gitvise.com" }
+		{
+			"pattern": "api.gitvise.com",
+			"custom_domain": true,
+			"zone_name": "gitvise.com"
+		}
 	],
 	"observability": {
 		"enabled": true,
@@ -52,7 +95,10 @@
 		{
 			"name": "API_RATE_LIMIT",
 			"namespace_id": "1001",
-			"simple": { "limit": 300, "period": 60 }
+			"simple": {
+				"limit": 300,
+				"period": 60
+			}
 		}
 	],
 	// Workers AI: the `AI` binding serves all three inference tiers and bills the account's Workers AI
@@ -81,6 +127,9 @@
 		}
 	],
 	// D1: commit-to-packfile index and billing. Schema lives in ./migrations (applied in filename order).
+	// The API's tables are defined by gitvise/apps/api/drizzle-d1. `npm run deploy` runs scripts/d1-deploy.mjs, which copies
+	// any Drizzle file the database lacks into ./migrations, applies it through Wrangler's d1_migrations ledger, verifies every
+	// API object, and only then runs `wrangler deploy`. Run `npm run db:check` for a read-only drift report.
 	"d1_databases": [
 		{
 			"binding": "D1",
@@ -158,6 +207,16 @@
 			"image_build_context": "../../../gitvise",
 			"max_instances": 2,
 			"instance_type": "standard-2"
+		},
+		// The check container: the sandbox with the gitvise repository's dependencies installed, so a commit of that
+		// repository can be typechecked and tested with no network. Build context is this app; run sync:native and
+		// sync:check-deps first. Rebuild when gitvise's package-lock.json changes.
+		{
+			"class_name": "GitViseCheckSandbox",
+			"image": "./check/Dockerfile",
+			"image_build_context": ".",
+			"max_instances": 10,
+			"instance_type": "standard-2"
 		}
 	],
 	// Durable Objects. CONTAINERS is the sandbox namespace. BILLING_GUARD is the single writer for credit balances.
@@ -197,6 +256,20 @@
 			{
 				"name": "GitViseApiContainer",
 				"class_name": "GitViseApiContainer"
+			},
+			{
+				"name": "CHECK_CONTAINERS",
+				"class_name": "GitViseCheckSandbox"
+			},
+			// Realtime sockets. One object per user holds that user's notification sockets; one per chat holds the chat's.
+			// apps/api pushes through /internal/*, and the browser connects on a ticket. Both are reached only through this Worker.
+			{
+				"name": "USER_NOTIFICATIONS",
+				"class_name": "UserNotificationDO"
+			},
+			{
+				"name": "CHAT_ROOMS",
+				"class_name": "ChatRoomDO"
 			}
 		]
 	},
@@ -233,12 +306,28 @@
 			"new_sqlite_classes": [
 				"PreviewContainer"
 			]
+		},
+		// Hibernatable socket rooms. SQLite-backed, as the hibernation API requires on the free plan.
+		{
+			"tag": "v6",
+			"new_sqlite_classes": [
+				"UserNotificationDO",
+				"ChatRoomDO"
+			]
+		},
+		{
+			"tag": "v7",
+			"new_sqlite_classes": [
+				"GitViseCheckSandbox"
+			]
 		}
 	],
 	// Cron: billing reconciliation (see src/billing/reconcile.ts). Every 15 minutes. Idempotent, so overlap is harmless.
+	// Cron: the weekly digest email (see src/notifications/weekly-digest.ts). Monday 08:00 UTC. apps/api dedupes by organization and week.
 	"triggers": {
 		"crons": [
-			"*/15 * * * *"
+			"*/15 * * * *",
+			"0 8 * * MON"
 		]
 	},
 	// Non-secret config. Secrets are set with `wrangler secret put <NAME>`, never here:
@@ -250,9 +339,9 @@
 		// Gateway that logs binding calls. `default` is the account's default gateway. Node REST calls
 		// use a secret API token (`wrangler secret put CLOUDFLARE_API_TOKEN`), never Unified Billing.
 		"CF_AI_GATEWAY_ID": "default",
-		"AI_MODEL_FAST_3B": "@cf/meta/llama-3.2-3b-instruct",
-		"AI_MODEL_WORKER_7B": "@cf/meta/llama-3.1-8b-instruct-fast",
-		"AI_MODEL_ARCHITECT_30B": "@cf/qwen/qwen2.5-coder-32b-instruct",
+		"AI_MODEL_FAST_3B": "@cf/deepseek-ai/deepseek-v4.1-flash-1214",
+		"AI_MODEL_WORKER_7B": "@cf/openai/gpt-oss-120b",
+		"AI_MODEL_ARCHITECT_30B": "@cf/zai-org/glm-5.3",
 		// 1024 dimensions, matching the gitvise-memory Vectorize index.
 		"AI_MODEL_EMBED": "@cf/baai/bge-large-en-v1.5",
 		// Public origin of this gateway, no trailing slash. The apps/api container calls its /internal/* routes here.

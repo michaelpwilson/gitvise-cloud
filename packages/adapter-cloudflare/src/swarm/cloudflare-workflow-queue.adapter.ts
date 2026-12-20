@@ -1,12 +1,12 @@
 import {
-  GitViseError,
+  GalelightError,
   type JsonValue,
   type SwarmEnqueueResult,
   type SwarmFlowSpec,
   type SwarmQueuePort,
   type SwarmStepStatus,
   type WorktreeMutexLease,
-} from '@gitvise/core';
+} from '@galelight/core';
 import type { GitViseBindings } from '../bindings';
 import { sha256Hex } from '../shared/bytes';
 import { errorMessage, upstreamError } from '../shared/errors';
@@ -33,7 +33,7 @@ export class CloudflareWorkflowQueueAdapter implements SwarmQueuePort {
   async enqueueFlow(flow: SwarmFlowSpec): Promise<SwarmEnqueueResult> {
     validateFlow(flow);
     const outcome = await this.env.SWARM_FLOWS.getByName(flow.flowId).enqueue(flow);
-    if (!outcome.ok) throw new GitViseError('CONFLICT', outcome.message);
+    if (!outcome.ok) throw new GalelightError('CONFLICT', outcome.message);
     // Re-submitting is idempotent. Make sure the instance exists even if an earlier attempt failed to start it.
     await this.ensureWorkflow(flow.flowId, flow.repoId);
     return { created: outcome.created };
@@ -60,10 +60,10 @@ export class CloudflareWorkflowQueueAdapter implements SwarmQueuePort {
   async recordStepResult(flowId: string, taskId: string, result: JsonValue): Promise<void> {
     const encoded = JSON.stringify(result);
     if (new TextEncoder().encode(encoded).byteLength > MAX_RESULT_BYTES) {
-      throw new GitViseError('INVALID_REQUEST', `step result exceeds ${MAX_RESULT_BYTES} bytes`);
+      throw new GalelightError('INVALID_REQUEST', `step result exceeds ${MAX_RESULT_BYTES} bytes`);
     }
     const stored = this.env.SWARM_FLOWS.getByName(flowId).setResult(taskId, encoded);
-    if (!stored) throw new GitViseError('NOT_FOUND', `step ${flowId}/${taskId} does not exist`);
+    if (!stored) throw new GalelightError('NOT_FOUND', `step ${flowId}/${taskId} does not exist`);
   }
 
   /** Reads a step's stored result. `undefined` means the step is unknown; `null` means it has no result yet. */
@@ -77,17 +77,17 @@ export class CloudflareWorkflowQueueAdapter implements SwarmQueuePort {
    * sent: apps/api validates it on read, so the gateway only bounds its size and the flow's list length.
    */
   async appendProgress(flowId: string, event: Record<string, unknown>): Promise<void> {
-    if (!FLOW_ID_PATTERN.test(flowId)) throw new GitViseError('INVALID_REQUEST', 'flowId is not a valid identifier');
+    if (!FLOW_ID_PATTERN.test(flowId)) throw new GalelightError('INVALID_REQUEST', 'flowId is not a valid identifier');
     const encoded = JSON.stringify(event);
     if (new TextEncoder().encode(encoded).byteLength > MAX_PROGRESS_EVENT_BYTES) {
-      throw new GitViseError('INVALID_REQUEST', `progress event exceeds ${MAX_PROGRESS_EVENT_BYTES} bytes`);
+      throw new GalelightError('INVALID_REQUEST', `progress event exceeds ${MAX_PROGRESS_EVENT_BYTES} bytes`);
     }
     await this.env.SWARM_FLOWS.getByName(flowId).appendProgress(encoded, PROGRESS_KEEP);
   }
 
   /** The newest progress events for a flow, oldest first. Empty for a flow that has not reported yet. */
   async readProgress(flowId: string): Promise<Record<string, unknown>[]> {
-    if (!FLOW_ID_PATTERN.test(flowId)) throw new GitViseError('INVALID_REQUEST', 'flowId is not a valid identifier');
+    if (!FLOW_ID_PATTERN.test(flowId)) throw new GalelightError('INVALID_REQUEST', 'flowId is not a valid identifier');
     const rows = await this.env.SWARM_FLOWS.getByName(flowId).readProgress(PROGRESS_KEEP);
     return rows.map((row) => JSON.parse(row) as Record<string, unknown>);
   }
@@ -136,22 +136,22 @@ export function workflowInstanceId(flowId: string): Promise<string> {
 }
 
 function validateFlow(flow: SwarmFlowSpec): void {
-  if (!FLOW_ID_PATTERN.test(flow.flowId)) throw new GitViseError('INVALID_REQUEST', 'flowId is malformed');
+  if (!FLOW_ID_PATTERN.test(flow.flowId)) throw new GalelightError('INVALID_REQUEST', 'flowId is malformed');
   if (flow.tasks.length === 0 || flow.tasks.length > MAX_TASKS_PER_FLOW) {
-    throw new GitViseError('INVALID_REQUEST', `a flow needs 1-${MAX_TASKS_PER_FLOW} tasks`);
+    throw new GalelightError('INVALID_REQUEST', `a flow needs 1-${MAX_TASKS_PER_FLOW} tasks`);
   }
   const ids = new Set<string>();
   for (const task of flow.tasks) {
-    if (!TASK_ID_PATTERN.test(task.taskId)) throw new GitViseError('INVALID_REQUEST', 'taskId is malformed');
-    if (ids.has(task.taskId)) throw new GitViseError('INVALID_REQUEST', `duplicate taskId ${task.taskId}`);
+    if (!TASK_ID_PATTERN.test(task.taskId)) throw new GalelightError('INVALID_REQUEST', 'taskId is malformed');
+    if (ids.has(task.taskId)) throw new GalelightError('INVALID_REQUEST', `duplicate taskId ${task.taskId}`);
     ids.add(task.taskId);
     if (JSON.stringify(task.input).length > MAX_TASK_MESSAGE_BYTES) {
-      throw new GitViseError('INVALID_REQUEST', `task ${task.taskId} input exceeds the queue message limit`);
+      throw new GalelightError('INVALID_REQUEST', `task ${task.taskId} input exceeds the queue message limit`);
     }
   }
   for (const task of flow.tasks) {
     for (const dep of task.dependsOn) {
-      if (!ids.has(dep)) throw new GitViseError('INVALID_REQUEST', `task ${task.taskId} depends on unknown ${dep}`);
+      if (!ids.has(dep)) throw new GalelightError('INVALID_REQUEST', `task ${task.taskId} depends on unknown ${dep}`);
     }
   }
   assertAcyclic(flow);
@@ -163,7 +163,7 @@ function assertAcyclic(flow: SwarmFlowSpec): void {
   const visit = (taskId: string): void => {
     const current = state.get(taskId);
     if (current === 'done') return;
-    if (current === 'visiting') throw new GitViseError('INVALID_REQUEST', `dependency cycle through ${taskId}`);
+    if (current === 'visiting') throw new GalelightError('INVALID_REQUEST', `dependency cycle through ${taskId}`);
     state.set(taskId, 'visiting');
     for (const dep of deps.get(taskId) ?? []) visit(dep);
     state.set(taskId, 'done');

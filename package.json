@@ -3,7 +3,7 @@
   "version": "0.0.0",
   "private": true,
   "license": "UNLICENSED",
-  "description": "Proprietary Cloudflare-native GitVise SaaS. Workers, Durable Objects, Containers, Workflows, Queues, Vectorize, R2, and Workers AI adapters for @gitvise/core.",
+  "description": "Proprietary Cloudflare-native GitVise SaaS. Workers, Durable Objects, Containers, Workflows, Queues, Vectorize, R2, and Workers AI adapters for @galelight/core.",
   "workspaces": [
     "packages/*",
     "apps/*"
@@ -13,12 +13,12 @@
   },
   "packageManager": "npm@11.3.0",
   "scripts": {
-    "sync:native": "npm run sync:native -w @gitvise/edge-gateway",
+    "sync:native": "npm run sync:native -w @galelight/edge-gateway",
     "typecheck": "npm run typecheck --workspaces --if-present",
     "test": "npm run test --workspaces --if-present",
-    "dev": "npm run dev -w @gitvise/edge-gateway",
-    "deploy": "npm run deploy -w @gitvise/edge-gateway",
-    "dry-run": "npm run dry-run -w @gitvise/edge-gateway"
+    "dev": "npm run dev -w @galelight/edge-gateway",
+    "deploy": "npm run deploy -w @galelight/edge-gateway",
+    "dry-run": "npm run dry-run -w @galelight/edge-gateway"
   },
   "devDependencies": {
     "@cloudflare/workers-types": "^5.20261119.1",

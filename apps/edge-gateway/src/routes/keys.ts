@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { GitViseError } from '@gitvise/core';
+import { GalelightError } from '@galelight/core';
 import type { AppEnv } from '../app-env';
 import { base64url, randomBytes, randomHex, sha256Hex } from '../crypto';
 import { readJson } from '../http';
@@ -79,7 +79,7 @@ keyRoutes.delete('/:id', requirePrincipal, async (c) => {
   )
     .bind(id, principal.userId)
     .run();
-  if (result.meta.changes === 0) throw new GitViseError('NOT_FOUND', 'no active key with that id');
+  if (result.meta.changes === 0) throw new GalelightError('NOT_FOUND', 'no active key with that id');
   return c.body(null, 204);
 });
 
@@ -108,7 +108,7 @@ function isoFromUnix(seconds: number): string {
 function nameValue(value: unknown): string {
   if (value === undefined) return 'cli';
   if (typeof value !== 'string' || value.trim() === '' || value.length > 64) {
-    throw new GitViseError('INVALID_REQUEST', 'name must be 1-64 characters');
+    throw new GalelightError('INVALID_REQUEST', 'name must be 1-64 characters');
   }
   return value.trim();
 }

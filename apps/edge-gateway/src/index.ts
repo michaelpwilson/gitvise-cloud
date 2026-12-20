@@ -2,7 +2,7 @@ import {
   createSwarmTaskConsumer,
   type SwarmTaskHandler,
   type SwarmTaskMessage,
-} from '@gitvise/adapter-cloudflare';
+} from '@galelight/adapter-cloudflare';
 import { app } from './app';
 import { createEdgeServices } from './composition';
 import type { GatewayEnv } from './env';
@@ -13,6 +13,7 @@ import { pruneExpiredSessions } from './auth/sessions';
 import { deliverApiJobs } from './queues/api-jobs';
 import { isApiJobsQueue, type ApiJobMessage } from './queues/api-job-message';
 import { wakeSelfHostLoop } from './self-host/loop';
+import { WEEKLY_DIGEST_CRON, sendWeeklyDigest } from './notifications/weekly-digest';
 
 // Classes wrangler binds by name. They must be exported from the entry module.
 export {
@@ -21,11 +22,14 @@ export {
   SwarmFlowState,
   SwarmFlowWorkflow,
   WorktreeMutex,
-} from '@gitvise/adapter-cloudflare';
+} from '@galelight/adapter-cloudflare';
 export { BillingGuardDurableObject } from './billing/billing-guard';
 export { GatewayKvEntry } from './kv/gateway-kv-entry';
 export { GitViseApiContainer } from './api-container';
 export { PreviewContainer } from './previews/preview-container';
+export { GitViseCheckSandbox } from './checks/check-sandbox';
+export { UserNotificationDO } from './realtime/user-notification.do';
+export { ChatRoomDO } from './realtime/chat-room.do';
 
 export default {
   fetch: app.fetch,
@@ -46,6 +50,14 @@ export default {
       swarm: services.swarmQueue,
       recordResult: (task: SwarmTaskMessage, result) =>
         services.swarmQueue.recordStepResult(task.flowId, task.taskId, result),
+      onUnhandled: (task: SwarmTaskMessage, reason) =>
+        services.swarmQueue.appendProgress(task.flowId, {
+          taskId: task.taskId,
+          attempt: 1,
+          phase: 'failed',
+          detail: reason.slice(0, 500),
+          at: Date.now(),
+        }),
     })(batch as MessageBatch<SwarmTaskMessage>);
   },
 
@@ -53,7 +65,21 @@ export default {
    * Cron: reconciles every org's live balance with its D1 ledger, and writes usage records that the inline path
    * failed to write. The run is idempotent, so an overlapping or retried invocation is harmless.
    */
-  scheduled(_controller: ScheduledController, env: GatewayEnv, ctx: ExecutionContext): void {
+  scheduled(controller: ScheduledController, env: GatewayEnv, ctx: ExecutionContext): void {
+    // The weekly timer has one job. The quarter-hour jobs below keep their own timer and do not run on it.
+    if (controller.cron === WEEKLY_DIGEST_CRON) {
+      ctx.waitUntil(
+        sendWeeklyDigest(env).then(
+          (outcome) => {
+            console.log(JSON.stringify(outcome === 'off' ? { event: 'weekly_digest', outcome } : { event: 'weekly_digest', ...outcome }));
+          },
+          (error: unknown) => {
+            console.error(`weekly digest failed: ${error instanceof Error ? error.message : String(error)}`);
+          },
+        ),
+      );
+      return;
+    }
     ctx.waitUntil(
       wakeSelfHostLoop(env).then(
         (outcome) => {

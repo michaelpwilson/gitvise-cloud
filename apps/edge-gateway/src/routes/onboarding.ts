@@ -1,5 +1,5 @@
 import { Hono } from 'hono';
-import { GitViseError } from '@gitvise/core';
+import { GalelightError } from '@galelight/core';
 import type { AppEnv } from '../app-env';
 import { readJson } from '../http';
 import { requireOwner, requirePrincipal, requireSession } from '../auth/principal';
@@ -25,7 +25,7 @@ interface StatusRow {
 onboardingRoutes.get('/', requirePrincipal, async (c) => {
   const { orgId, userId } = c.get('principal');
   const row = await loadStatus(c.env.D1, userId, orgId);
-  if (row === null) throw new GitViseError('NOT_FOUND', 'no account for this session');
+  if (row === null) throw new GalelightError('NOT_FOUND', 'no account for this session');
   c.header('cache-control', 'no-store');
   return c.json(toResponse(row));
 });
@@ -37,8 +37,8 @@ onboardingRoutes.post('/plan', requireSession, requireOwner, async (c) => {
   const seats = seatsFor(plan, body.seats);
 
   const current = await loadStatus(c.env.D1, userId, orgId);
-  if (current === null) throw new GitViseError('NOT_FOUND', 'no account for this session');
-  if (current.tier !== 'none') throw new GitViseError('CONFLICT', 'this organisation already has a plan');
+  if (current === null) throw new GalelightError('NOT_FOUND', 'no account for this session');
+  if (current.tier !== 'none') throw new GalelightError('CONFLICT', 'this organisation already has a plan');
 
   // Choosing again clears the abandoned-Checkout marker, so the next step is Checkout for the new choice.
   await c.env.D1.prepare(
@@ -48,7 +48,7 @@ onboardingRoutes.post('/plan', requireSession, requireOwner, async (c) => {
     .run();
 
   const next = await loadStatus(c.env.D1, userId, orgId);
-  if (next === null) throw new GitViseError('NOT_FOUND', 'no account for this session');
+  if (next === null) throw new GalelightError('NOT_FOUND', 'no account for this session');
   c.header('cache-control', 'no-store');
   return c.json(toResponse(next));
 });

@@ -1,5 +1,5 @@
-import { GitViseError, type JsonValue, type SwarmFlowSpec } from '@gitvise/core';
-import { NonRetryableTaskError } from '@gitvise/adapter-cloudflare';
+import { GalelightError, type JsonValue, type SwarmFlowSpec } from '@galelight/core';
+import { NonRetryableTaskError } from '@galelight/adapter-cloudflare';
 import { sha256Hex } from '../crypto';
 
 /**
@@ -177,7 +177,7 @@ export async function childFlowFor(context: ChildFlowContext, plan: PlanDocument
 
 /** Maps core's validation errors into non-retryable task failures, so a rejected plan fails once and says why. */
 export function rejectInvalidFlow(error: unknown): never {
-  if (error instanceof GitViseError && (error.code === 'INVALID_REQUEST' || error.code === 'CONFLICT')) {
+  if (error instanceof GalelightError && (error.code === 'INVALID_REQUEST' || error.code === 'CONFLICT')) {
     throw new NonRetryableTaskError(`plan rejected: ${error.message}`);
   }
   throw error;

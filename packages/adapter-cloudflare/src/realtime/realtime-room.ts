@@ -1,6 +1,6 @@
 import { DurableObject } from 'cloudflare:workers';
 import * as Y from 'yjs';
-import type { AgentCursorPresence, AgentRealtimeEvent } from '@gitvise/core';
+import type { AgentCursorPresence, AgentRealtimeEvent } from '@galelight/core';
 import { fromBase64, toArrayBuffer, toBase64 } from '../shared/bytes';
 
 /** Compact the update log once it grows past this many rows. Keeps replay cheap for late joiners. */

@@ -1,7 +1,7 @@
 import { env } from 'cloudflare:workers';
 import type { BillingGuardDurableObject } from '../../src/billing/billing-guard';
 import type { GatewayEnv } from '../../src/env';
-import type { RealtimeRoom, SwarmFlowState, WorktreeMutex } from '@gitvise/adapter-cloudflare';
+import type { RealtimeRoom, SwarmFlowState, WorktreeMutex } from '@galelight/adapter-cloudflare';
 import type { GatewayKvEntry } from '../../src/kv/gateway-kv-entry';
 
 /** The subset of bindings the test Worker provides. Typed locally so tests do not depend on generated wrangler types. */
@@ -34,7 +34,7 @@ export function httpEnv(overrides: Partial<GatewayEnv> = {}): GatewayEnv {
   return {
     ...testEnv,
     ...TEST_SECRETS,
-    AI_MODEL_FAST_3B: '@cf/meta/llama-3.2-3b-instruct',
+    AI_MODEL_FAST_3B: '@cf/deepseek-ai/deepseek-v4.1-flash-1214',
     ...overrides,
   } as unknown as GatewayEnv;
 }

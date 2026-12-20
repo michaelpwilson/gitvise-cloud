@@ -1,6 +1,6 @@
 import { Hono, type Context } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
-import { GitViseError } from '@gitvise/core';
+import { GalelightError } from '@galelight/core';
 import type { AppEnv } from '../app-env';
 import { base64url, hashPassword, randomBytes, randomHex, sha256Hex } from '../crypto';
 import { emailValue, isUniqueViolation, passwordValue, readJson } from '../http';
@@ -80,7 +80,7 @@ signupRoutes.post('/start', async (c) => {
       .bind(id, email, username, firstName, lastName, passwordHash, plan, seats, await sha256Hex(token), now + TOKEN_TTL_MS, now)
       .run();
   } catch (error) {
-    if (isUniqueViolation(error)) throw new GitViseError('CONFLICT', 'that username is already being registered');
+    if (isUniqueViolation(error)) throw new GalelightError('CONFLICT', 'that username is already being registered');
     throw error;
   }
 
@@ -118,7 +118,7 @@ signupRoutes.get('/status', async (c) => {
 signupRoutes.post('/resend', async (c) => {
   requireJsonBody(c);
   const pending = await pendingFromCookie(c);
-  if (pending === undefined) throw new GitViseError('NOT_FOUND', 'no registration is waiting for confirmation');
+  if (pending === undefined) throw new GalelightError('NOT_FOUND', 'no registration is waiting for confirmation');
 
   const now = Date.now();
   const readyAt = pending.last_sent_at + RESEND_COOLDOWN_MS;
@@ -229,8 +229,8 @@ async function pendingFromCookie(c: Context<AppEnv>): Promise<PendingRow | undef
 /** Refuses an email or username that already belongs to an account, or to another registration in progress. */
 async function assertAvailable(c: Context<AppEnv>, email: string, username: string): Promise<void> {
   const taken = await findTaken(c, email, username);
-  if (taken === 'email') throw new GitViseError('CONFLICT', 'an account already exists for this email');
-  if (taken === 'username') throw new GitViseError('CONFLICT', 'that username is already taken');
+  if (taken === 'email') throw new GalelightError('CONFLICT', 'an account already exists for this email');
+  if (taken === 'username') throw new GalelightError('CONFLICT', 'that username is already taken');
 }
 
 async function findTaken(c: Context<AppEnv>, email: string, username: string): Promise<'email' | 'username' | undefined> {
@@ -244,7 +244,7 @@ async function findTaken(c: Context<AppEnv>, email: string, username: string): P
 function requireJsonBody(c: Context<AppEnv>): void {
   const type = c.req.header('content-type') ?? '';
   if (!type.toLowerCase().startsWith('application/json')) {
-    throw new GitViseError('INVALID_REQUEST', 'this request must be JSON');
+    throw new GalelightError('INVALID_REQUEST', 'this request must be JSON');
   }
 }
 

@@ -1,5 +1,5 @@
 import { DurableObject } from 'cloudflare:workers';
-import type { WorktreeMutexLease } from '@gitvise/core';
+import type { WorktreeMutexLease } from '@galelight/core';
 
 const LEASE_KEY = 'lease';
 const MIN_TTL_MS = 1_000;

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { CloudflareR2BlobStorageAdapter } from '@gitvise/adapter-cloudflare';
+import { CloudflareR2BlobStorageAdapter } from '@galelight/adapter-cloudflare';
 import { D1CommitSnapshots, SANDBOX_CAPACITY, SANDBOX_IMAGE } from '../src/composition';
 import { sha256Hex } from '../src/crypto';
 import type { GatewayEnv } from '../src/env';

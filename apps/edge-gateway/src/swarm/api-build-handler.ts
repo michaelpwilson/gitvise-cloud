@@ -1,15 +1,22 @@
-import { NonRetryableTaskError, type SwarmTaskHandler, type SwarmTaskMessage } from '@gitvise/adapter-cloudflare';
-import type { JsonValue } from '@gitvise/core';
+import { NonRetryableTaskError, type SwarmTaskHandler, type SwarmTaskMessage } from '@galelight/adapter-cloudflare';
+import type { JsonValue } from '@galelight/core';
 import { API_CONTAINER_INSTANCE } from '../api-container';
 import type { GatewayEnv } from '../env';
 import { signedInternalHeaders } from '../internal/outbound';
 import { createEdgeServices } from '../composition';
 
 /**
- * The build queues whose steps write files in apps/api. A step has no executor on the gateway: the gateway signs it,
- * forwards it to the apps/api container, and records the result the container returns.
+ * The build queues whose steps run in apps/api. A step has no executor on the gateway: the gateway signs it,
+ * forwards it to the apps/api container, and records the result the container returns. `agent-qa` and
+ * `agent-review` are the QA and review steps Elena runs; without them a handoff to Elena fails with no chat line.
  */
-export const API_BUILD_QUEUES = ['agent-react-frontend', 'agent-db-schema', 'agent-rust-backend'] as const;
+export const API_BUILD_QUEUES = [
+  'agent-react-frontend',
+  'agent-db-schema',
+  'agent-rust-backend',
+  'agent-qa',
+  'agent-review',
+] as const;
 
 /** The container route that runs a build step. It must match `BUILD_STEP_PATH` in apps/api. */
 export const BUILD_STEP_PATH = '/internal/swarm/tasks';

@@ -1,4 +1,4 @@
-import { GitViseError } from '@gitvise/core';
+import { GalelightError } from '@galelight/core';
 
 /**
  * D1 passthrough for the apps/api Drizzle transport (`apps/api/src/database/d1/gateway-d1.transport.ts` in the gitvise
@@ -21,24 +21,24 @@ export interface D1QueryResponse {
 /** Validates one wire statement. Booleans are bound as 0 and 1, since D1 has no boolean type. */
 export function parseStatement(value: unknown): D1WireStatement {
   if (typeof value !== 'object' || value === null) {
-    throw new GitViseError('INVALID_REQUEST', 'each statement must be an object');
+    throw new GalelightError('INVALID_REQUEST', 'each statement must be an object');
   }
   const statement = value as { sql?: unknown; params?: unknown; method?: unknown };
   if (typeof statement.sql !== 'string' || statement.sql.trim() === '') {
-    throw new GitViseError('INVALID_REQUEST', 'statement sql must be a non-empty string');
+    throw new GalelightError('INVALID_REQUEST', 'statement sql must be a non-empty string');
   }
   if (!(D1_METHODS as readonly unknown[]).includes(statement.method)) {
-    throw new GitViseError('INVALID_REQUEST', 'statement method must be run, all, values, or get');
+    throw new GalelightError('INVALID_REQUEST', 'statement method must be run, all, values, or get');
   }
   if (!Array.isArray(statement.params)) {
-    throw new GitViseError('INVALID_REQUEST', 'statement params must be an array');
+    throw new GalelightError('INVALID_REQUEST', 'statement params must be an array');
   }
   const params = statement.params.map((param: unknown): string | number | null => {
     if (param === null) return null;
     if (typeof param === 'string') return param;
     if (typeof param === 'boolean') return param ? 1 : 0;
     if (typeof param === 'number' && Number.isFinite(param)) return param;
-    throw new GitViseError('INVALID_REQUEST', 'statement params must be strings, finite numbers, booleans, or null');
+    throw new GalelightError('INVALID_REQUEST', 'statement params must be strings, finite numbers, booleans, or null');
   });
   return { sql: statement.sql, params, method: statement.method as D1Method };
 }

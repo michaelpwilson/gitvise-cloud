@@ -48,6 +48,25 @@ describe('apiContainerEnv', () => {
   it('sends a blank audit key when the secret is unset, so apps/api reports it as missing', () => {
     expect(apiContainerEnv(base).AUDIT_SIGNING_KEY).toBe('');
   });
+
+  it('forwards the Stripe key, Pro price, and billing return URL that apps/api needs to start a Pro trial', () => {
+    const env = apiContainerEnv({
+      ...base,
+      STRIPE_SECRET_KEY: 'sk_test_example',
+      STRIPE_PRICE_PRO: 'price_pro_example',
+      BILLING_RETURN_URL: 'https://web.gitvise.com/billing',
+    } as GatewayEnv);
+    expect(env.STRIPE_SECRET_KEY).toBe('sk_test_example');
+    expect(env.STRIPE_PRICE_PRO).toBe('price_pro_example');
+    expect(env.BILLING_RETURN_URL).toBe('https://web.gitvise.com/billing');
+  });
+
+  it('omits Stripe values when unset or blank, so apps/api reports billing as not configured instead of using an empty key', () => {
+    const env = apiContainerEnv({ ...base, STRIPE_SECRET_KEY: '  ', STRIPE_PRICE_PRO: '' } as GatewayEnv);
+    expect('STRIPE_SECRET_KEY' in env).toBe(false);
+    expect('STRIPE_PRICE_PRO' in env).toBe(false);
+    expect('BILLING_RETURN_URL' in env).toBe(false);
+  });
 });
 
 describe('auditSigningConfigured', () => {

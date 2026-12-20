@@ -1,10 +1,13 @@
-// Adapters: one per @gitvise/core port.
+// Adapters: one per @galelight/core port.
 export {
   CloudflareContainerSandboxAdapter,
+  MAX_ARCHIVE_BYTES,
   type CommitSnapshotLocator,
   type ContainerSandboxLease,
   type ContainerSandboxOptions,
   type LeaseDescriptor,
+  type SandboxArchiveRef,
+  type StagedExecRequest,
 } from './sandbox/cloudflare-container-sandbox.adapter';
 export { CloudflareWorkflowQueueAdapter, workflowInstanceId, type SwarmQueueBindings } from './swarm/cloudflare-workflow-queue.adapter';
 export { CloudflareDurableRealtimeAdapter } from './realtime/cloudflare-durable-realtime.adapter';

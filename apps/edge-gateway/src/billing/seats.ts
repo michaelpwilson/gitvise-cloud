@@ -1,4 +1,4 @@
-import { GitViseError } from '@gitvise/core';
+import { GalelightError } from '@galelight/core';
 import { isPaidTier, PLANS } from './plans';
 import { setSubscriptionQuantity, subscriptionItemId } from './stripe';
 
@@ -21,9 +21,9 @@ export async function changeSeats(
     )
     .bind(input.orgId)
     .first<{ id: string; tier: string }>();
-  if (subscription === null) throw new GitViseError('INVALID_STATE', 'there is no active subscription to change');
+  if (subscription === null) throw new GalelightError('INVALID_STATE', 'there is no active subscription to change');
   if (!isPaidTier(subscription.tier) || !PLANS[subscription.tier].perSeat) {
-    throw new GitViseError('INVALID_REQUEST', 'this plan has a fixed single seat');
+    throw new GalelightError('INVALID_REQUEST', 'this plan has a fixed single seat');
   }
 
   const itemId = await subscriptionItemId(input.secretKey, subscription.id, fetchImpl);

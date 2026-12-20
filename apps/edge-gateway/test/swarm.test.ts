@@ -1,11 +1,11 @@
 import { describe, expect, it, vi } from 'vitest';
-import type { SwarmFlowSpec, SwarmQueuePort, SwarmStepStatus } from '@gitvise/core';
+import type { SwarmFlowSpec, SwarmQueuePort, SwarmStepStatus } from '@galelight/core';
 import {
   createSwarmTaskConsumer,
   NonRetryableTaskError,
   type SwarmTaskMessage,
-} from '@gitvise/adapter-cloudflare';
-import { GitViseError } from '@gitvise/core';
+} from '@galelight/adapter-cloudflare';
+import { GalelightError } from '@galelight/core';
 import { testEnv, uniqueId } from './support/bindings';
 
 function message(task: Partial<SwarmTaskMessage>, attempts: number) {
@@ -103,7 +103,7 @@ describe('swarm task consumer', () => {
   it('does not retry an INVALID_REQUEST, because the same input will fail again', async () => {
     const swarm = fakeSwarm();
     const consume = createSwarmTaskConsumer({
-      handlers: { 'sandbox-exec': async () => { throw new GitViseError('INVALID_REQUEST', 'bad env'); } },
+      handlers: { 'sandbox-exec': async () => { throw new GalelightError('INVALID_REQUEST', 'bad env'); } },
       swarm: swarm.port,
     });
     const msg = message({}, 1);
@@ -123,6 +123,44 @@ describe('swarm task consumer', () => {
 
     expect(swarm.transitions).toEqual([['running', 'failed']]);
     expect(msg.retry).not.toHaveBeenCalled();
+  });
+
+  it('tells onUnhandled why a queue has no handler, before the step is failed', async () => {
+    const swarm = fakeSwarm();
+    const order: string[] = [];
+    const onUnhandled = vi.fn(async () => {
+      order.push('unhandled');
+    });
+    const consume = createSwarmTaskConsumer({ handlers: {}, swarm: swarm.port, onUnhandled });
+    const msg = message({ queue: 'agent-qa' }, 1);
+    const compareAndSet = swarm.port.compareAndSetStepStatus;
+    swarm.port.compareAndSetStepStatus = async (...args) => {
+      order.push('failed');
+      return compareAndSet.apply(swarm.port, args);
+    };
+
+    await consume({ messages: [msg] } as unknown as MessageBatch<SwarmTaskMessage>);
+
+    expect(onUnhandled).toHaveBeenCalledWith(expect.objectContaining({ queue: 'agent-qa' }), expect.stringContaining('agent-qa'));
+    expect(order).toEqual(['unhandled', 'failed']);
+    expect(msg.ack).toHaveBeenCalledOnce();
+  });
+
+  it('still fails the step when onUnhandled itself throws', async () => {
+    const swarm = fakeSwarm();
+    const consume = createSwarmTaskConsumer({
+      handlers: {},
+      swarm: swarm.port,
+      onUnhandled: async () => {
+        throw new Error('progress write failed');
+      },
+    });
+    const msg = message({ queue: 'unknown-queue' }, 1);
+
+    await consume({ messages: [msg] } as unknown as MessageBatch<SwarmTaskMessage>);
+
+    expect(swarm.transitions).toEqual([['running', 'failed']]);
+    expect(msg.ack).toHaveBeenCalledOnce();
   });
 });
 

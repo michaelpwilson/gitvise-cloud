@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
-import type { InferenceEvent, InferencePort, SwarmFlowSpec, SwarmQueuePort } from '@gitvise/core';
-import { NonRetryableTaskError, type SwarmTaskMessage } from '@gitvise/adapter-cloudflare';
+import type { InferenceEvent, InferencePort, SwarmFlowSpec, SwarmQueuePort } from '@galelight/core';
+import { NonRetryableTaskError, type SwarmTaskMessage } from '@galelight/adapter-cloudflare';
 import { MeteredInferenceDecorator } from '../src/billing/metered-inference';
 import { createBaselineHandlers, type HandlerServices } from '../src/swarm/handlers';
 import { testEnv, uniqueId } from './support/bindings';

@@ -7,7 +7,7 @@ test('copies the root manifest, the lockfile, and the manifest of each linked pa
     packages: {
       '': {},
       'node_modules/left-pad': { version: '1.0.0' },
-      'node_modules/@gitvise/git-engine': { resolved: 'packages/core-native/git-engine', link: true },
+      'node_modules/@galelight/git-engine': { resolved: 'packages/core-native/git-engine', link: true },
       'packages/core-native/git-engine': { version: '0.0.0' },
     },
   };

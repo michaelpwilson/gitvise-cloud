@@ -1,6 +1,6 @@
 import { Hono } from 'hono';
 import { deleteCookie, getCookie } from 'hono/cookie';
-import { GitViseError } from '@gitvise/core';
+import { GalelightError } from '@galelight/core';
 import type { AppEnv } from '../app-env';
 import { hashPassword, randomHex, verifyPassword } from '../crypto';
 import { emailValue, isUniqueViolation, passwordValue, readJson } from '../http';
@@ -35,7 +35,7 @@ authRoutes.post('/register', async (c) => {
   const password = passwordValue(body.password);
 
   const existing = await c.env.D1.prepare('SELECT id FROM users WHERE email = ?1').bind(email).first();
-  if (existing !== null) throw new GitViseError('CONFLICT', 'an account already exists for this email');
+  if (existing !== null) throw new GalelightError('CONFLICT', 'an account already exists for this email');
 
   // Org and user ids are random and gateway-generated, so a caller can never pick a tenant id.
   const orgId = `org-${randomHex(8)}`;
@@ -60,7 +60,7 @@ authRoutes.post('/register', async (c) => {
       ),
     ]);
   } catch (error) {
-    if (isUniqueViolation(error)) throw new GitViseError('CONFLICT', 'an account already exists for this email');
+    if (isUniqueViolation(error)) throw new GalelightError('CONFLICT', 'an account already exists for this email');
     throw error;
   }
 

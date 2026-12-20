@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { INFERENCE_TIERS } from '@gitvise/core';
+import { INFERENCE_TIERS } from '@galelight/core';
 import { MODEL_RATE_PENCE_PER_MILLION_TOKENS } from '../src/billing/plans';
 import { httpEnv, testEnv, uniqueId } from './support/bindings';
 import { callInternalWith } from './support/internal';
@@ -9,8 +9,8 @@ import { callInternalWith } from './support/internal';
  * Workers AI model, be billed under its own tier, and refuse cleanly when it is not configured.
  */
 
-const WORKER_7B_MODEL = '@cf/meta/llama-3.1-8b-instruct-fast';
-const ARCHITECT_30B_MODEL = '@cf/qwen/qwen2.5-coder-32b-instruct';
+const WORKER_7B_MODEL = '@cf/openai/gpt-oss-120b';
+const ARCHITECT_30B_MODEL = '@cf/zai-org/glm-5.3';
 
 /** A Workers AI binding double that records the model each call used. */
 function recordingAi(calls: string[]): Ai {

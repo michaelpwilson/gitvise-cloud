@@ -1,5 +1,5 @@
 {
-  "name": "@gitvise/edge-gateway",
+  "name": "@galelight/edge-gateway",
   "version": "0.0.1",
   "private": true,
   "license": "UNLICENSED",
@@ -7,19 +7,21 @@
   "main": "src/index.ts",
   "scripts": {
     "dev": "wrangler dev",
-    "deploy": "wrangler deploy",
+    "deploy": "node scripts/d1-deploy.mjs",
     "dry-run": "wrangler deploy --dry-run --outdir dist",
     "types": "wrangler types",
     "typecheck": "tsc -p tsconfig.json",
     "sync:native": "node scripts/sync-native.mjs",
+    "sync:check-deps": "node scripts/sync-check-deps.mjs",
     "db:migrate:local": "wrangler d1 migrations apply gitvise --local",
-    "db:migrate:remote": "wrangler d1 migrations apply gitvise --remote",
+    "db:migrate:remote": "node scripts/d1-deploy.mjs --migrate-only",
+    "db:check": "node scripts/d1-deploy.mjs --check-only",
     "test": "vitest run"
   },
   "dependencies": {
     "@cloudflare/containers": "^0.3.7",
-    "@gitvise/adapter-cloudflare": "*",
-    "@gitvise/core": "file:../../../gitvise/packages/core",
+    "@galelight/adapter-cloudflare": "*",
+    "@galelight/core": "file:../../../gitvise/packages/core",
     "hono": "^4.13.19"
   },
   "devDependencies": {
