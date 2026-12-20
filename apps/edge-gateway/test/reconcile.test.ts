@@ -115,8 +115,8 @@ describe('billing reconciliation', () => {
     worker.scheduled(controller, httpEnv(), ctx);
     await Promise.all(pending);
 
-    // Two background jobs: session pruning, then reconciliation.
-    expect(pending).toHaveLength(2);
+    // Three background jobs: the self-hosting loop wake-up, session pruning, then reconciliation.
+    expect(pending).toHaveLength(3);
     expect(await usageRows(orgId)).toBe(1);
     expect((await testEnv.BILLING_GUARD.getByName(orgId).status()).outboxDepth).toBe(0);
   });
