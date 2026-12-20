@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { app } from '../src/app';
 import type { GatewayEnv } from '../src/env';
 import { hashRecoveryToken, MAX_REDEEMS_PER_IP, MAX_REQUESTS_PER_ADDRESS, MAX_REQUESTS_PER_IP } from '../src/routes/recovery';
-import { registerAccount, sessionCookie, TEST_PASSWORD, type Account } from './support/auth';
+import { mintKey, registerAccount, sessionCookie, TEST_PASSWORD, type Account } from './support/auth';
 import { httpEnv, testEnv, uniqueId } from './support/bindings';
 
 const APP_URL = 'https://gitvise.test';
@@ -239,12 +239,12 @@ describe('account recovery: using a link', () => {
   it('signs the person in, and works only once', async () => {
     const { env, account, token } = await accountWithLink();
 
-    const first = await redeem(env, { token });
+    const first = await redeem(env, { token, password: NEW_PASSWORD });
     expect(first.status).toBe(200);
-    expect(await first.json()).toMatchObject({ userId: account.userId, orgId: account.orgId, role: 'owner', passwordChanged: false });
+    expect(await first.json()).toMatchObject({ userId: account.userId, orgId: account.orgId, role: 'owner' });
     expect(await whoAmI(env, sessionCookie(first))).toBe(200);
 
-    const second = await redeem(env, { token });
+    const second = await redeem(env, { token, password: NEW_PASSWORD });
     expect(second.status).toBe(400);
     expect(second.headers.get('set-cookie')).toBeNull();
     expect(await second.json()).toMatchObject({ detail: expect.stringContaining('invalid or has expired') });
@@ -252,7 +252,7 @@ describe('account recovery: using a link', () => {
 
   it('gives a link to one of two callers who use it at the same moment', async () => {
     const { env, token } = await accountWithLink();
-    const outcomes = await Promise.all([redeem(env, { token }), redeem(env, { token }), redeem(env, { token })]);
+    const outcomes = await Promise.all([redeem(env, { token, password: NEW_PASSWORD }), redeem(env, { token, password: NEW_PASSWORD }), redeem(env, { token, password: NEW_PASSWORD })]);
     expect(outcomes.map((response) => response.status).sort()).toEqual([200, 400, 400]);
   });
 
@@ -263,7 +263,7 @@ describe('account recovery: using a link', () => {
       .bind(Date.now() - 1_000, account.userId)
       .run();
 
-    const response = await redeem(env, { token });
+    const response = await redeem(env, { token, password: NEW_PASSWORD });
     expect(response.status).toBe(400);
     expect(response.headers.get('set-cookie')).toBeNull();
     // The session from before is untouched, because nothing was recovered.
@@ -276,8 +276,8 @@ describe('account recovery: using a link', () => {
     const newer = mailer.lastToken();
     expect(newer).not.toBe(older);
 
-    expect((await redeem(env, { token: older })).status).toBe(400);
-    expect((await redeem(env, { token: newer })).status).toBe(200);
+    expect((await redeem(env, { token: older, password: NEW_PASSWORD })).status).toBe(400);
+    expect((await redeem(env, { token: newer, password: NEW_PASSWORD })).status).toBe(200);
   });
 
   it('ends every session the account had, on every device, and leaves other accounts alone', async () => {
@@ -288,7 +288,7 @@ describe('account recovery: using a link', () => {
     expect(await whoAmI(env, account.cookie)).toBe(200);
     expect(await whoAmI(env, secondCookie)).toBe(200);
 
-    const response = await redeem(env, { token });
+    const response = await redeem(env, { token, password: NEW_PASSWORD });
     expect(response.status).toBe(200);
 
     expect(await whoAmI(env, account.cookie)).toBe(401);
@@ -312,7 +312,6 @@ describe('account recovery: using a link', () => {
 
     const strong = await redeem(env, { token, password: NEW_PASSWORD });
     expect(strong.status).toBe(200);
-    expect(await strong.json()).toMatchObject({ passwordChanged: true });
     expect(await signIn(env, account.email, NEW_PASSWORD)).toBe(200);
     expect(await signIn(env, account.email, TEST_PASSWORD)).toBe(401);
 
@@ -321,18 +320,61 @@ describe('account recovery: using a link', () => {
     expect(stored?.password_hash).not.toContain(NEW_PASSWORD);
   });
 
-  it('keeps the password when the link is used without one', async () => {
+  it('refuses a link sent without a new password, and does not spend it', async () => {
     const { env, account, token } = await accountWithLink();
-    expect((await redeem(env, { token })).status).toBe(200);
+
+    const bare = await redeem(env, { token });
+    expect(bare.status).toBe(400);
+    expect(bare.headers.get('set-cookie')).toBeNull();
+    expect(await bare.json()).toMatchObject({ detail: expect.stringContaining('password must be between 12 characters') });
+    expect((await redeem(env, { token, password: null })).status).toBe(400);
+    expect((await tokenRows(account.userId))[0]?.used_at).toBeNull();
+    expect(await whoAmI(env, account.cookie)).toBe(200);
     expect(await signIn(env, account.email, TEST_PASSWORD)).toBe(200);
+
+    expect((await redeem(env, { token, password: NEW_PASSWORD })).status).toBe(200);
+  });
+
+  it('gives an account that has no password its first one', async () => {
+    const { env, account, token } = await accountWithLink();
+    await testEnv.D1.prepare('UPDATE users SET password_hash = NULL WHERE id = ?1').bind(account.userId).run();
+    expect(await signIn(env, account.email, NEW_PASSWORD)).toBe(401);
+
+    expect((await redeem(env, { token, password: NEW_PASSWORD })).status).toBe(200);
+    expect(await signIn(env, account.email, NEW_PASSWORD)).toBe(200);
+  });
+
+  it('leaves the account\'s API keys working, since recovery ends browser sessions only', async () => {
+    const { env, account, token } = await accountWithLink();
+    const { key } = await mintKey(env, account);
+    expect((await redeem(env, { token, password: NEW_PASSWORD })).status).toBe(200);
+
+    const withKey = await app.fetch(new Request(`${APP_URL}/api/auth/me`, { headers: { authorization: `Bearer ${key}` } }), env);
+    expect(withKey.status).toBe(200);
+    expect(await whoAmI(env, account.cookie)).toBe(401);
+  });
+
+  it('does not count requests from the shared Worker address against one client, and still limits each address', async () => {
+    const mailer = new RecordingMailer();
+    const env = recoveryEnv(mailer);
+    const shared = '2a06:98c0:3600::103';
+    for (let attempt = 0; attempt < MAX_REQUESTS_PER_IP + 5; attempt += 1) {
+      expect((await requestLink(env, `${uniqueId('proxied')}@example.test`, shared)).status).toBe(202);
+    }
+    const account = await registerAccount(env);
+    const statuses: number[] = [];
+    for (let attempt = 0; attempt <= MAX_REQUESTS_PER_ADDRESS; attempt += 1) {
+      statuses.push((await requestLink(env, account.email, shared)).status);
+    }
+    expect(statuses).toEqual([...Array.from({ length: MAX_REQUESTS_PER_ADDRESS }, () => 202), 429]);
   });
 
   it('refuses a token that is malformed, unknown, or sent as a form', async () => {
     const { env } = await accountWithLink();
     for (const token of ['', 'short', 'x'.repeat(200), 'has spaces in it and is long enough to pass', 42, null]) {
-      expect((await redeem(env, { token })).status).toBe(400);
+      expect((await redeem(env, { token, password: NEW_PASSWORD })).status).toBe(400);
     }
-    expect((await redeem(env, { token: 'A'.repeat(43) })).status).toBe(400);
+    expect((await redeem(env, { token: 'A'.repeat(43), password: NEW_PASSWORD })).status).toBe(400);
     const form = await app.fetch(
       new Request(`${APP_URL}/api/auth/recovery/redeem`, {
         method: 'POST',
@@ -348,13 +390,13 @@ describe('account recovery: using a link', () => {
     const { env, token } = await accountWithLink();
     const ip = freshIp();
     for (let attempt = 0; attempt < MAX_REDEEMS_PER_IP; attempt += 1) {
-      expect((await redeem(env, { token: 'B'.repeat(43) }, ip)).status).toBe(400);
+      expect((await redeem(env, { token: 'B'.repeat(43), password: NEW_PASSWORD }, ip)).status).toBe(400);
     }
-    const refused = await redeem(env, { token }, ip);
+    const refused = await redeem(env, { token, password: NEW_PASSWORD }, ip);
     expect(refused.status).toBe(429);
     expect(refused.headers.get('set-cookie')).toBeNull();
     // The refusal did not spend the link.
-    expect((await redeem(env, { token })).status).toBe(200);
+    expect((await redeem(env, { token, password: NEW_PASSWORD })).status).toBe(200);
   });
 
   it('is served by the gateway itself and never forwarded to the API container', async () => {
@@ -369,7 +411,7 @@ describe('account recovery: using a link', () => {
     };
     const env = recoveryEnv(new RecordingMailer(), { GitViseApiContainer: container as unknown as GatewayEnv['GitViseApiContainer'] });
     expect((await requestLink(env, `${uniqueId('nobody')}@example.test`)).status).toBe(202);
-    expect((await redeem(env, { token: 'A'.repeat(43) })).status).toBe(400);
+    expect((await redeem(env, { token: 'A'.repeat(43), password: NEW_PASSWORD })).status).toBe(400);
     expect(forwarded).toEqual([]);
   });
 });

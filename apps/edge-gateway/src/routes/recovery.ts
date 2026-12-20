@@ -15,8 +15,10 @@ import { fromAddress, mailer } from './signup';
  * every address, and the account lookup, the token and the email all happen after the answer is built, so neither the
  * body nor the timing says whether an account exists.
  *
- * `POST /redeem` spends the link. It ends every session of the account and signs the caller in, as `/login` does. A
- * `password` in the body, checked by the sign-up policy, becomes the account's password in the same step.
+ * `POST /redeem` spends the link and sets the new password it must carry, checked by the sign-up policy. It ends every
+ * browser session of the account and signs the caller in, as `/login` does, so a recovery always ends with a password
+ * the person knows. The account's API keys are not revoked: recovery ends browser sessions only. An account that has
+ * no password yet can be recovered too, and gets its first one here.
  *
  * Tokens live in `account_recovery_tokens`, the table apps/api's migration 0055 created in the shared database and
  * that apps/api never touches on the hosted runtime. The link carries 256 random bits. Only a SHA-256 of it is
@@ -54,7 +56,7 @@ recoveryRoutes.post('/request', async (c) => {
   }
 
   // Both counters are taken before any refusal, and neither depends on whether the address has an account.
-  const perIp = await count(c, `ip:${clientIp(c)}`);
+  const perIp = await countForClient(c, 'ip');
   const perAddress = await count(c, `address:${(await sha256Hex(email)).slice(0, 40)}`);
   if (perIp > MAX_REQUESTS_PER_IP || perAddress > MAX_REQUESTS_PER_ADDRESS) return tooMany(c);
 
@@ -80,23 +82,20 @@ recoveryRoutes.post('/redeem', async (c) => {
   const secret = sessionSecret(c);
   if (secret === undefined) return refuse(c, 503, 'UNCONFIGURED', 'SESSION_SECRET is not set');
 
-  if ((await count(c, `redeem-ip:${clientIp(c)}`)) > MAX_REDEEMS_PER_IP) return tooMany(c);
+  if ((await countForClient(c, 'redeem-ip')) > MAX_REDEEMS_PER_IP) return tooMany(c);
 
   const body = await jsonBody(c);
   const token = typeof body.token === 'string' && TOKEN_PATTERN.test(body.token) ? body.token : undefined;
   if (token === undefined) return refuse(c, 400, 'INVALID_REQUEST', INVALID_LINK);
 
-  // A password that fails the policy is refused before the link is spent, so the person can try again with it.
-  let passwordHash: string | undefined;
-  if (body.password !== undefined) {
-    let password: string;
-    try {
-      password = passwordValue(body.password);
-    } catch (error) {
-      return refuse(c, 400, 'INVALID_REQUEST', error instanceof Error ? error.message : 'password is not valid');
-    }
-    passwordHash = await hashPassword(password);
+  // A missing password, or one that fails the policy, is refused before the link is spent, so the person can try again.
+  let password: string;
+  try {
+    password = passwordValue(body.password);
+  } catch (error) {
+    return refuse(c, 400, 'INVALID_REQUEST', error instanceof Error ? error.message : 'password is not valid');
   }
+  const passwordHash = await hashPassword(password);
 
   // One statement, so of two callers racing with the same link exactly one gets a row back.
   const now = Date.now();
@@ -116,17 +115,15 @@ recoveryRoutes.post('/redeem', async (c) => {
 
   // The old sessions end, and the password changes, before the new session exists. A failure here leaves nobody
   // signed in on a stale credential, and the spent link cannot be replayed.
-  const endSessions = c.env.D1.prepare('UPDATE sessions SET revoked_at = unixepoch() WHERE user_id = ?1 AND revoked_at IS NULL').bind(user.id);
-  await c.env.D1.batch(
-    passwordHash === undefined
-      ? [endSessions]
-      : [c.env.D1.prepare('UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3').bind(passwordHash, now, user.id), endSessions],
-  );
+  await c.env.D1.batch([
+    c.env.D1.prepare('UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3').bind(passwordHash, now, user.id),
+    c.env.D1.prepare('UPDATE sessions SET revoked_at = unixepoch() WHERE user_id = ?1 AND revoked_at IS NULL').bind(user.id),
+  ]);
 
   const role = roleFor(user.role ?? '');
   await startSession(c, secret, { userId: user.id, orgId: user.org_id, role });
   c.header('cache-control', 'no-store');
-  return c.json({ orgId: user.org_id, userId: user.id, role, passwordChanged: passwordHash !== undefined });
+  return c.json({ orgId: user.org_id, userId: user.id, role });
 });
 
 /** Looks the address up, and for an account, voids its earlier links, stores the new one and emails it. */
@@ -172,9 +169,25 @@ function configuredAppUrl(c: Context<AppEnv>): string | undefined {
   return /^https?:\/\/[^/]+$/.test(configured) ? configured : undefined;
 }
 
-/** Cloudflare sets this header at the edge and a caller cannot override it. Callers without one share a bucket. */
-function clientIp(c: Context<AppEnv>): string {
-  return c.req.header('cf-connecting-ip') ?? 'unknown';
+/**
+ * The address Cloudflare reports for a request one Worker makes to another zone's Worker. It is the same for every
+ * such request, so it names no client.
+ */
+const WORKER_SUBREQUEST_ADDRESS = '2a06:98c0:3600::103';
+
+/**
+ * Counts a request against its client address, read from `cf-connecting-ip` as ./rate-limit.ts reads it. Cloudflare
+ * sets that header at the edge and a caller cannot override it. Callers without one share a bucket.
+ *
+ * The web app reaches these routes through its own Worker, and nothing signed tells this gateway which browser a
+ * proxied request came from. When Cloudflare reports the shared Worker address, a per-client limit would be one limit
+ * for everybody, and ten requests would stop recovery for every account. Those requests are not counted here. They
+ * are still held by the per-address limit, which is the protection that does not depend on the client address.
+ */
+async function countForClient(c: Context<AppEnv>, bucket: 'ip' | 'redeem-ip'): Promise<number> {
+  const address = c.req.header('cf-connecting-ip') ?? 'unknown';
+  if (address === WORKER_SUBREQUEST_ADDRESS) return 0;
+  return count(c, `${bucket}:${address}`);
 }
 
 /** Adds one to a counter that starts a 15-minute window on its first use. Atomic: see GatewayKvEntry. */
