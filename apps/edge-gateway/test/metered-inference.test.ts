@@ -100,7 +100,11 @@ describe('MeteredInferenceDecorator', () => {
     const events = await drain(stream);
 
     expect(events.map((event) => event.type)).toEqual(['token', 'token', 'usage']);
-    expect(records).toEqual([expect.objectContaining({ requestId: 'call-meter', costPence: 1, duplicate: false })]);
+    expect(records).toEqual([
+      expect.objectContaining({ requestId: 'call-meter', costPence: 1, topupDebitPence: 0, overagePence: 1, duplicate: false }),
+    ]);
+    // The meter path still runs the call, but the hard cap keeps the wallet from going below zero.
+    expect(await testEnv.BILLING_GUARD.getByName(orgId).status()).toMatchObject({ monthlyPence: 0, topupPence: 0 });
   });
 
   it('still refuses an external fallback when the wallet is empty', async () => {

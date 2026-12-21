@@ -16,6 +16,8 @@ export interface UsageRecord extends UsageFacts {
   readonly costPence: number;
   readonly monthlyDebitPence: number;
   readonly topupDebitPence: number;
+  /** Cost the wallet could not cover because the hard cap clamped the debit. Absent when nothing was uncollected. */
+  readonly overagePence?: number;
   /** Balances after this settlement, from the Durable Object. */
   readonly monthlyPenceAfter: number;
   readonly topupPenceAfter: number;

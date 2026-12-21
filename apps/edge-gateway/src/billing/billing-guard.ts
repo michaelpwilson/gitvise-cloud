@@ -183,7 +183,11 @@ export class BillingGuardDurableObject extends DurableObject<unknown> {
       state.carryMicroPence = owed % MICRO_PENCE;
     }
     const monthlyDebitPence = Math.min(Math.max(state.monthlyPence, 0), costPence);
-    const topupDebitPence = costPence - monthlyDebitPence;
+    const wanted = costPence - monthlyDebitPence;
+    // With the hard cap on, the top-up bucket never goes below zero from a settlement: the part the balance cannot
+    // cover is recorded as overage (cost stays recorded in full). With the cap off the bucket overdraws as before.
+    const topupDebitPence = state.hardCap ? Math.min(wanted, Math.max(state.topupPence, 0)) : wanted;
+    const overagePence = wanted - topupDebitPence;
     state.monthlyPence -= monthlyDebitPence;
     state.topupPence -= topupDebitPence;
 
@@ -193,6 +197,7 @@ export class BillingGuardDurableObject extends DurableObject<unknown> {
       costPence,
       monthlyDebitPence,
       topupDebitPence,
+      ...(overagePence > 0 ? { overagePence } : {}),
       monthlyPenceAfter: state.monthlyPence,
       topupPenceAfter: state.topupPence,
       duplicate: false,

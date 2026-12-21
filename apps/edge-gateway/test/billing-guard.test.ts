@@ -92,6 +92,45 @@ describe('BillingGuardDurableObject', () => {
     expect(settled.topupPenceAfter).toBe(-25);
   });
 
+  it('with the hard cap on, settle never takes the top-up below zero and records the uncollected overage', async () => {
+    const stub = testEnv.BILLING_GUARD.getByName(uniqueId('org'));
+    await stub.grant({ ref: 'g', bucket: 'topup', amountPence: 3 });
+
+    const first = await stub.settle({ requestId: 'big-1', actualPence: 10, usage: USAGE });
+    expect(first).toMatchObject({ costPence: 10, topupDebitPence: 3, overagePence: 7, topupPenceAfter: 0 });
+    const second = await stub.settle({ requestId: 'big-2', actualPence: 4, usage: USAGE });
+    expect(second).toMatchObject({ costPence: 4, topupDebitPence: 0, overagePence: 4, topupPenceAfter: 0 });
+    expect((await stub.status()).topupPence).toBe(0);
+  });
+
+  it('with the hard cap on, a settle that exactly matches the balance records no overage', async () => {
+    const stub = testEnv.BILLING_GUARD.getByName(uniqueId('org'));
+    await stub.grant({ ref: 'g', bucket: 'topup', amountPence: 10 });
+    const record = await stub.settle({ requestId: 'exact', actualPence: 10, usage: USAGE });
+    expect(record).toMatchObject({ topupDebitPence: 10, topupPenceAfter: 0 });
+    expect(record.overagePence).toBeUndefined();
+  });
+
+  it('with the hard cap off, settle still overdraws the top-up and records no overage', async () => {
+    const stub = testEnv.BILLING_GUARD.getByName(uniqueId('org'));
+    await stub.setHardCap(false);
+    await stub.grant({ ref: 'g', bucket: 'topup', amountPence: 3 });
+    const record = await stub.settle({ requestId: 'off-1', actualPence: 10, usage: USAGE });
+    expect(record).toMatchObject({ topupDebitPence: 10, topupPenceAfter: -7 });
+    expect(record.overagePence).toBeUndefined();
+  });
+
+  it('concurrent settles with the hard cap on never overdraw the top-up', async () => {
+    const stub = testEnv.BILLING_GUARD.getByName(uniqueId('org'));
+    await stub.grant({ ref: 'g', bucket: 'topup', amountPence: 25 });
+    const records = await Promise.all(
+      Array.from({ length: 20 }, (_, index) => stub.settle({ requestId: `conc-${index}`, actualPence: 3, usage: USAGE })),
+    );
+    expect((await stub.status()).topupPence).toBe(0);
+    expect(records.reduce((sum, r) => sum + r.topupDebitPence, 0)).toBe(25);
+    expect(records.reduce((sum, r) => sum + (r.overagePence ?? 0), 0)).toBe(60 - 25);
+  });
+
   it('grants are idempotent on their ref, so a redelivered webhook cannot credit twice', async () => {
     const stub = testEnv.BILLING_GUARD.getByName(uniqueId('org'));
 
