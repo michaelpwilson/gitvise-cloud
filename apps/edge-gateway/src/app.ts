@@ -24,7 +24,7 @@ import type { AppEnv } from './app-env';
 import { gatewayTimerFor, withGatewayTiming } from './telemetry';
 import { createEdgeServices, CommitSnapshotConflict } from './composition';
 import { CreditExhaustedError, RetryableWebhookError } from './billing/errors';
-import { findOrganization, markStripeEvent, hasSeenStripeEvent } from './billing/ledger';
+import { findOrganization, markStripeEvent, hasSeenStripeEvent, recordGrant } from './billing/ledger';
 import { applyStripeEvent, HANDLED_STRIPE_EVENTS } from './billing/webhooks';
 import { reconcileBilling } from './billing/reconcile';
 import { createCheckoutSession, verifyStripeSignature, type StripeEvent } from './billing/stripe';
@@ -58,6 +58,8 @@ const STATUS_BY_CODE: Record<GalelightErrorCode, ErrorStatus> = {
 
 const TASK_ACTIONS = ['start', 'finish', 'fail'] as const;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+/** An organisation id as the admin routes accept it: a UUID, or org- followed by hex. */
+const ORG_ID_PATTERN = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|org-[0-9a-f]+)$/i;
 const MAX_MESSAGE_CHARS = 200_000;
 const MAX_SEATS = 10_000;
 const MAX_RECONCILE_ORGS = 500;
@@ -557,6 +559,24 @@ app.post('/api/admin/reconcile', async (c) => {
     orgIds = body.orgIds as string[];
   }
   return c.json(await reconcileBilling(c.env, orgIds === undefined ? {} : { orgIds }));
+});
+
+/**
+ * Operator: raises a negative top-up balance to zero and records the change in the ledger as an adjustment, so
+ * reconciliation stays balanced. Idempotent on `ref`; a non-negative balance is left alone. Never lowers a balance.
+ */
+app.post('/api/admin/billing/repair-negative', async (c) => {
+  const body = await readJson<{ ref?: unknown; orgId?: unknown }>(c.req.raw).catch(() => ({}) as { ref?: unknown; orgId?: unknown });
+  if (typeof body.ref !== 'string' || !isIdentifier(body.ref)) {
+    throw new GalelightError('INVALID_REQUEST', 'ref must be an identifier');
+  }
+  if (typeof body.orgId !== 'string' || !ORG_ID_PATTERN.test(body.orgId)) {
+    throw new GalelightError('INVALID_REQUEST', 'orgId must be a UUID or org-<hex>');
+  }
+  const guard = c.env.BILLING_GUARD.getByName(body.orgId);
+  const result = await guard.repairNegative({ ref: body.ref });
+  await recordGrant(c.env.D1, body.orgId, 'adjustment', body.ref, result);
+  return c.json({ delta: result.deltaPence, before: result.topupPence - result.deltaPence, after: result.topupPence });
 });
 
 // apps/api owns everything this Worker does not: repositories, issues, pull requests, projects, Git smart HTTP,

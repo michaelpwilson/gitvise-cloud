@@ -222,4 +222,35 @@ describe('BillingGuardDurableObject', () => {
     const record = await stub.settle({ requestId: 'gen-1', actualPence: 1, usage: USAGE });
     expect(record.costPence).toBe(1);
   });
+
+  describe('repairNegative', () => {
+    it('repairs a negative top-up to zero once, idempotently, and reports the delta', async () => {
+      const stub = testEnv.BILLING_GUARD.getByName(uniqueId('org'));
+      await stub.setHardCap(false);
+      await stub.grant({ ref: 'g', bucket: 'topup', amountPence: 3 });
+      await stub.settle({ requestId: 'r1', actualPence: 10, usage: USAGE }); // topup -7
+      await stub.setHardCap(true);
+      const r = await stub.repairNegative({ ref: 'fix-1' });
+      expect(r).toMatchObject({ applied: true, bucket: 'topup', deltaPence: 7, topupPence: 0 });
+      expect((await stub.repairNegative({ ref: 'fix-1' })).applied).toBe(false);
+      expect((await stub.status()).topupPence).toBe(0);
+    });
+
+    it('is a no-op with delta 0 on a non-negative balance, and never touches monthly or holds', async () => {
+      const stub = testEnv.BILLING_GUARD.getByName(uniqueId('org'));
+      await stub.grant({ ref: 'm', bucket: 'monthly', amountPence: 50 });
+      await stub.grant({ ref: 't', bucket: 'topup', amountPence: 9 });
+      await stub.reserve({ requestId: 'h', estimatePence: 5 });
+      expect(await stub.repairNegative({ ref: 'fix-2' })).toMatchObject({ applied: false, deltaPence: 0, topupPence: 9 });
+      expect(await stub.status()).toMatchObject({ monthlyPence: 50, topupPence: 9, heldPence: 5 });
+    });
+
+    it('a later repair with a fresh ref does nothing once the balance is zero or higher', async () => {
+      const stub = testEnv.BILLING_GUARD.getByName(uniqueId('org'));
+      await stub.setHardCap(false);
+      await stub.settle({ requestId: 'r1', actualPence: 4, usage: USAGE }); // topup -4
+      expect((await stub.repairNegative({ ref: 'a' })).deltaPence).toBe(4);
+      expect(await stub.repairNegative({ ref: 'b' })).toMatchObject({ applied: false, deltaPence: 0, topupPence: 0 });
+    });
+  });
 });

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import worker from '../src/index';
-import { ensureOrganization, findOrganization, recordGrant } from '../src/billing/ledger';
+import { ensureOrganization, findOrganization, recordGrant, recordUsage } from '../src/billing/ledger';
 import { reconcileBilling } from '../src/billing/reconcile';
 import { httpEnv, testEnv, uniqueId } from './support/bindings';
 
@@ -119,5 +119,25 @@ describe('billing reconciliation', () => {
     expect(pending).toHaveLength(3);
     expect(await usageRows(orgId)).toBe(1);
     expect((await testEnv.BILLING_GUARD.getByName(orgId).status()).outboxDepth).toBe(0);
+  });
+
+  it('stays balanced after a negative top-up is repaired and recorded as an adjustment', async () => {
+    const orgId = uniqueId('org');
+    await ensureOrganization(testEnv.D1, orgId, orgId);
+    const guard = testEnv.BILLING_GUARD.getByName(orgId);
+    await guard.setHardCap(false);
+    const usage = { orgId, userId: 'user-1', tier: 'fast-3b', model: 'test-model', promptTokens: 1, completionTokens: 1 } as const;
+    const record = await guard.settle({ requestId: uniqueId('req'), actualPence: 7, usage });
+    await recordUsage(testEnv.D1, record);
+    await guard.setHardCap(true);
+    expect((await reconcileBilling(testEnv, { orgIds: [orgId] })).orgs[0]?.outcome).toBe('balanced');
+
+    const ref = uniqueId('fix');
+    const result = await guard.repairNegative({ ref });
+    expect(result.deltaPence).toBe(7);
+    await recordGrant(testEnv.D1, orgId, 'adjustment', ref, result);
+
+    const report = await reconcileBilling(testEnv, { orgIds: [orgId] });
+    expect(report.orgs[0]).toMatchObject({ outcome: 'balanced', live: { topupPence: 0 }, ledger: { topupPence: 0 } });
   });
 });

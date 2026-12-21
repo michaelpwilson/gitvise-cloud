@@ -112,6 +112,25 @@ export class BillingGuardDurableObject extends DurableObject<unknown> {
   }
 
   /**
+   * Repairs a negative top-up balance by setting it to zero, and reports the change as a grant-shaped result so the
+   * caller can write it to the ledger as an 'adjustment'. It only ever raises a balance: a non-negative top-up is a
+   * no-op with `deltaPence` 0. Monthly credit and holds are never touched. Idempotent on `ref`.
+   */
+  async repairNegative(input: { readonly ref: string }): Promise<GrantResult> {
+    const marker = refKey(input.ref);
+    const state = this.load();
+    if (this.ctx.storage.kv.get(marker) !== undefined || state.topupPence >= 0) {
+      return grantResult(state, false, 'topup', 0);
+    }
+
+    const delta = -state.topupPence;
+    state.topupPence = 0;
+    this.save(state);
+    this.ctx.storage.kv.put(marker, true);
+    return grantResult(state, true, 'topup', delta);
+  }
+
+  /**
    * Replaces the monthly allowance at the start of a billing period. The top-up bucket is left alone,
    * because top-up credit does not expire. Idempotent on `ref`.
    */
