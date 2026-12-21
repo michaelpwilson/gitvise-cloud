@@ -42,6 +42,10 @@ export class GitViseApiContainer extends Container<GatewayEnv> {
    * and start the current image.
    */
   override async fetch(request: Request): Promise<Response> {
+    return fetchWithConnectionRetry(request, (req) => this.fetchRestartingStale(req), (line) => console.warn(line));
+  }
+
+  private async fetchRestartingStale(request: Request): Promise<Response> {
     const response = await super.fetch(request);
     if (response.status !== 500) {
       return response;
@@ -53,6 +57,79 @@ export class GitViseApiContainer extends Container<GatewayEnv> {
     await this.destroy().catch(() => undefined);
     await this.start();
     return super.fetch(request);
+  }
+}
+
+const CONNECTION_CLOSED = 'connection closed unexpectedly';
+/** Largest body buffered so a retry can replay it. Bigger or unsized bodies are sent once and never retried. */
+const MAX_REPLAY_BODY_BYTES = 1024 * 1024;
+const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
+
+function retryableRequest(request: Request): boolean {
+  if (request.headers.get('upgrade') !== null) {
+    return false;
+  }
+  return IDEMPOTENT_METHODS.has(request.method.toUpperCase()) || request.headers.has('idempotency-key');
+}
+
+/** A body can be replayed only when it is absent or small and sized up front. */
+function replayableBody(request: Request): boolean {
+  if (request.body === null) {
+    return true;
+  }
+  const length = Number(request.headers.get('content-length'));
+  return request.headers.has('content-length') && Number.isFinite(length) && length <= MAX_REPLAY_BODY_BYTES;
+}
+
+async function closedByContainer(outcome: Response | unknown): Promise<boolean> {
+  if (outcome instanceof Response) {
+    return outcome.status === 500 && (await outcome.clone().text()).includes(CONNECTION_CLOSED);
+  }
+  return outcome instanceof Error && outcome.message.includes(CONNECTION_CLOSED);
+}
+
+/**
+ * Sends the request, and sends it once more when the container connection closed unexpectedly (the container
+ * restarted or crashed mid-request). Only idempotent requests are retried (GET, HEAD, OPTIONS, or any request
+ * with an Idempotency-Key), never websocket upgrades, and only when the body can be replayed. A second failure
+ * surfaces the original error. The log line carries only the method and path, never headers, tokens or bodies.
+ */
+export async function fetchWithConnectionRetry(
+  request: Request,
+  send: (request: Request) => Promise<Response>,
+  log: (line: string) => void,
+): Promise<Response> {
+  if (!retryableRequest(request) || !replayableBody(request)) {
+    return send(request);
+  }
+  const body = request.body === null ? null : await request.arrayBuffer();
+  const build = () => new Request(request.url, { method: request.method, headers: request.headers, body });
+  let first: Response | unknown;
+  let firstThrew = false;
+  try {
+    first = await send(build());
+  } catch (error) {
+    first = error;
+    firstThrew = true;
+  }
+  if (!(await closedByContainer(first))) {
+    if (firstThrew) {
+      throw first;
+    }
+    return first as Response;
+  }
+  log(JSON.stringify({ event: 'api_container.retry', method: request.method, path: new URL(request.url).pathname }));
+  try {
+    const second = await send(build());
+    if (await closedByContainer(second)) {
+      throw first;
+    }
+    return second;
+  } catch {
+    if (firstThrew) {
+      throw first;
+    }
+    return first as Response;
   }
 }
 
