@@ -77,6 +77,41 @@ app.use('*', async (c, next) => {
   c.res = timed;
 });
 
+const API_SECURITY_HEADERS: ReadonlyArray<readonly [string, string]> = [
+  ['Strict-Transport-Security', 'max-age=31536000; includeSubDomains'],
+  ['X-Content-Type-Options', 'nosniff'],
+  ['Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'"],
+  ['Referrer-Policy', 'no-referrer'],
+];
+
+/**
+ * Adds the API security headers to a response the gateway built or forwarded. A header the upstream already set is kept.
+ * A WebSocket upgrade is returned as it is. The headers are copied into a new response, so a response with immutable
+ * headers (a forwarded `fetch` result) is handled too.
+ */
+export function withApiSecurityHeaders(response: Response): Response {
+  if (response.status === 101 || (response as Response & { webSocket?: unknown }).webSocket) {
+    return response;
+  }
+  const headers = new Headers(response.headers);
+  for (const [name, value] of API_SECURITY_HEADERS) {
+    if (!headers.has(name)) {
+      headers.set(name, value);
+    }
+  }
+  return new Response(response.body, { status: response.status, statusText: response.statusText, headers });
+}
+
+// Runs inside the timing middleware, so it covers the gateway's own refusals, its 404s and everything forwarded.
+app.use('*', async (c, next) => {
+  await next();
+  const secured = withApiSecurityHeaders(c.res);
+  if (secured !== c.res) {
+    c.res = undefined as unknown as Response;
+    c.res = secured;
+  }
+});
+
 app.onError((error, c) => {
   if (error instanceof GalelightError) {
     return c.json({ error: { code: error.code, message: error.message } }, STATUS_BY_CODE[error.code]);
