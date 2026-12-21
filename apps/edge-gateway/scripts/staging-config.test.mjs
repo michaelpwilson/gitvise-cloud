@@ -101,6 +101,14 @@ test('staging runs few containers, so an idle staging costs little', () => {
   assert.equal(staging.containers.find((container) => container.class_name === 'GitViseCheckSandbox').max_instances, 10);
 });
 
+test('staging gives the API container a larger instance type, and no other container changes type', () => {
+  const staging = stagingConfigOf(production, resources);
+  assert.equal(staging.containers.find((c) => c.class_name === 'GitViseApiContainer').instance_type, 'standard-4');
+  for (const c of staging.containers.filter((x) => x.class_name !== 'GitViseApiContainer')) {
+    assert.equal(c.instance_type, production.containers.find((p) => p.class_name === c.class_name).instance_type);
+  }
+});
+
 test('the production config object is not changed', () => {
   const before = JSON.stringify(production);
   stagingConfigOf(production, resources);

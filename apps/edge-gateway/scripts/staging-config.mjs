@@ -86,6 +86,11 @@ function stagingQueue(name) {
 }
 
 // The check container gets ten: a check uses up to eight at once, and each sleeps when it is done.
+/**
+ * Staging-only instance types. The readiness suite drives about eight workers through the single apps/api container, and
+ * the standard-2 one dropped connections under that load. Production keeps the type in wrangler.jsonc.
+ */
+const STAGING_INSTANCE_TYPES = { GitViseApiContainer: 'standard-4' };
 const STAGING_MAX_INSTANCES = { GitViseSandbox: 3, PreviewContainer: 1, GitViseApiContainer: 1, GitViseCheckSandbox: 10 };
 
 export function stagingConfigOf(production, resources) {
@@ -130,6 +135,7 @@ export function stagingConfigOf(production, resources) {
     ...container,
     name: `${config.name}-${container.class_name.toLowerCase()}`,
     max_instances: Math.min(container.max_instances, STAGING_MAX_INSTANCES[container.class_name] ?? 1),
+    instance_type: STAGING_INSTANCE_TYPES[container.class_name] ?? container.instance_type,
   }));
 
   const vars = { ...production.vars };
