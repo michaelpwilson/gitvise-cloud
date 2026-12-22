@@ -17,12 +17,15 @@
  *     "githubSignIn": true           (optional; read by gitvise's scripts/staging-web-config.mjs, which then shows
  *                                     "Continue with GitHub" on the staging sign-in page. Set it only after the
  *                                     three GITHUB_OAUTH_* secrets are on the staging gateway.)
- *     "pullRequestPreviews": true    (optional; absent or false leaves hosted pull request previews off: both
- *                                     PREVIEW_PUBLIC_ORIGIN and SCREENSHOT_WORKER_URL are written empty. Set it only
- *                                     once the previews' security gates are met and SCREENSHOT_SIGNING_SECRET is on
- *                                     the staging gateway and the staging screenshot Worker.)
+ *     "pullRequestPreviews": true    (optional; absent or false leaves hosted previews off: both
+ *                                     PREVIEW_PUBLIC_ORIGIN and SCREENSHOT_WORKER_URL are written empty. True serves
+ *                                     them on the staging preview host Worker, and makes gitvise's deploy script
+ *                                     deploy that Worker and the staging screenshot Worker. Set it only once
+ *                                     SCREENSHOT_SIGNING_SECRET is on the staging gateway and the staging screenshot
+ *                                     Worker, and the gitvise-screenshots-staging bucket exists.)
  *   }
- * Output: wrangler.staging.jsonc, beside wrangler.jsonc so relative paths (images, migrations) still hold.
+ * Output: wrangler.staging.jsonc, beside wrangler.jsonc so relative paths (images, migrations) still hold, and
+ *         ../preview-host/wrangler.staging.jsonc, the staging preview host bound to the staging gateway.
  *
  * Usage (from apps/edge-gateway):  node scripts/staging-config.mjs
  */
@@ -34,6 +37,8 @@ export const STAGING_SUFFIX = '-staging';
 export const STAGING_WEB_WORKER = 'gitvise-web-staging';
 /** The staging screenshot Worker: `env.staging` in gitvise/apps/screenshot-worker/wrangler.jsonc. */
 export const STAGING_SCREENSHOT_WORKER = 'gitvise-screenshot-worker-staging';
+/** The Worker staging previews are served from (apps/preview-host). It has no host in common with the gateway or the web app. */
+export const STAGING_PREVIEW_HOST_WORKER = 'gitvise-preview-host-staging';
 
 /** Parses JSON with comments and trailing commas. Comment markers inside strings are left alone. */
 export function parseJsonc(text) {
@@ -162,13 +167,14 @@ export function stagingConfigOf(production, resources) {
   });
   // Pull request previews are off on staging unless the resources file turns them on. Off is both settings empty,
   // whatever production holds: the gateway then builds, serves and reports nothing (src/previews/pull-request-preview.ts).
-  // On, they are served by this Worker on its own workers.dev host, which nobody signs in on, and their screenshots
-  // come from the staging screenshot Worker (gitvise/apps/screenshot-worker, `--env staging`).
+  // On, they are served by the staging preview host Worker (apps/preview-host) on its own workers.dev host, never on
+  // this Worker's host or the web app's, and their screenshots come from the staging screenshot Worker
+  // (gitvise/apps/screenshot-worker, `--env staging`).
   const pullRequestPreviews = resources.pullRequestPreviews ?? false;
   if (typeof pullRequestPreviews !== 'boolean') {
     throw new Error('staging.resources.json: pullRequestPreviews must be true or false');
   }
-  vars.PREVIEW_PUBLIC_ORIGIN = pullRequestPreviews ? gatewayUrl : '';
+  vars.PREVIEW_PUBLIC_ORIGIN = pullRequestPreviews ? `https://${STAGING_PREVIEW_HOST_WORKER}.${subdomain}.workers.dev` : '';
   vars.SCREENSHOT_WORKER_URL = pullRequestPreviews ? `https://${STAGING_SCREENSHOT_WORKER}.${subdomain}.workers.dev` : '';
   if (resources.selfHost !== undefined) {
     const { workspaceId, repositoryId, dailyTokenCeiling } = resources.selfHost;
@@ -194,6 +200,23 @@ export function stagingConfigOf(production, resources) {
   return config;
 }
 
+/**
+ * The staging preview host's config, from the production one (apps/preview-host/wrangler.jsonc): its own Worker on
+ * workers.dev, with its one binding pointed at the staging gateway's preview entrypoint.
+ */
+export function previewHostStagingConfigOf(productionHost, stagingGateway) {
+  const config = structuredClone(productionHost);
+  delete config.$schema;
+  delete config.routes;
+  config.name = STAGING_PREVIEW_HOST_WORKER;
+  config.workers_dev = true;
+  config.services = productionHost.services.map((service) => ({ ...service, service: stagingGateway.name }));
+  if (config.services.length !== 1 || config.services[0].entrypoint !== 'PreviewHostEntry') {
+    throw new Error('apps/preview-host/wrangler.jsonc: the preview host binds the gateway’s PreviewHostEntry and nothing else');
+  }
+  return config;
+}
+
 function main() {
   const gatewayRoot = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const production = parseJsonc(readFileSync(path.join(gatewayRoot, 'wrangler.jsonc'), 'utf8'));
@@ -208,6 +231,10 @@ function main() {
   const banner = '// GENERATED by scripts/staging-config.mjs from wrangler.jsonc. Do not edit: change wrangler.jsonc or staging.resources.json.\n';
   writeFileSync(path.join(gatewayRoot, 'wrangler.staging.jsonc'), `${banner}${JSON.stringify(staging, null, '\t')}\n`);
   console.log(`[staging-config] wrote wrangler.staging.jsonc for ${staging.name} (${staging.vars.CLOUDFLARE_GATEWAY_URL})`);
+  const hostRoot = path.resolve(gatewayRoot, '..', 'preview-host');
+  const host = previewHostStagingConfigOf(parseJsonc(readFileSync(path.join(hostRoot, 'wrangler.jsonc'), 'utf8')), staging);
+  writeFileSync(path.join(hostRoot, 'wrangler.staging.jsonc'), `${banner}${JSON.stringify(host, null, '\t')}\n`);
+  console.log(`[staging-config] wrote ../preview-host/wrangler.staging.jsonc for ${host.name}`);
 }
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {

@@ -1,9 +1,10 @@
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 import { test } from 'node:test';
-import { parseJsonc, stagingConfigOf } from './staging-config.mjs';
+import { parseJsonc, previewHostStagingConfigOf, stagingConfigOf } from './staging-config.mjs';
 
 const production = parseJsonc(readFileSync(new URL('../wrangler.jsonc', import.meta.url), 'utf8'));
+const previewHost = parseJsonc(readFileSync(new URL('../../preview-host/wrangler.jsonc', import.meta.url), 'utf8'));
 const resources = {
   workersSubdomain: 'example-sub',
   d1DatabaseId: '00000000-0000-4000-8000-000000000001',
@@ -145,10 +146,30 @@ test('staging never copies a production preview host: off is empty whatever prod
   assert.equal(vars.SCREENSHOT_WORKER_URL, '');
 });
 
-test('turned on, staging serves pull request previews on its own gateway host, and captures them with the staging screenshot Worker', () => {
+test('turned on, staging serves previews on the preview host Worker, never on the gateway host, and captures them with the staging screenshot Worker', () => {
   const { vars } = stagingConfigOf(production, { ...resources, pullRequestPreviews: true });
-  assert.equal(vars.PREVIEW_PUBLIC_ORIGIN, 'https://gitvise-edge-gateway-staging.example-sub.workers.dev');
+  assert.equal(vars.PREVIEW_PUBLIC_ORIGIN, 'https://gitvise-preview-host-staging.example-sub.workers.dev');
+  assert.notEqual(new URL(vars.PREVIEW_PUBLIC_ORIGIN).host, new URL(vars.CLOUDFLARE_GATEWAY_URL).host);
+  assert.notEqual(new URL(vars.PREVIEW_PUBLIC_ORIGIN).host, new URL(vars.PUBLIC_APP_URL).host);
   assert.equal(vars.SCREENSHOT_WORKER_URL, 'https://gitvise-screenshot-worker-staging.example-sub.workers.dev');
+});
+
+test('the staging preview host is its own Worker, bound only to the staging gateway’s preview entrypoint', () => {
+  const host = previewHostStagingConfigOf(previewHost, stagingConfigOf(production, { ...resources, pullRequestPreviews: true }));
+  assert.equal(host.name, 'gitvise-preview-host-staging');
+  assert.equal(host.workers_dev, true);
+  assert.equal(host.routes, undefined);
+  assert.deepEqual(host.services, [{ binding: 'PREVIEWS', service: 'gitvise-edge-gateway-staging', entrypoint: 'PreviewHostEntry' }]);
+  // It holds nothing else: no variables, no storage, no secrets to copy.
+  for (const key of ['vars', 'd1_databases', 'kv_namespaces', 'r2_buckets', 'durable_objects', 'queues', 'containers']) {
+    assert.equal(host[key], undefined, key);
+  }
+});
+
+test('the production preview host has no address until the owner gives it one, and binds only the production gateway', () => {
+  assert.equal(previewHost.workers_dev, false);
+  assert.equal(previewHost.routes, undefined);
+  assert.deepEqual(previewHost.services, [{ binding: 'PREVIEWS', service: production.name, entrypoint: 'PreviewHostEntry' }]);
 });
 
 test('the committed staging.resources.json does not turn pull request previews on', () => {
