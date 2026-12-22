@@ -200,7 +200,7 @@
 		},
 		// apps/api, the container behind GitViseApiContainer (src/api-container.ts). Its Dockerfile copies the whole
 		// workspace, so the build context is the gitvise repo root. Paths are relative to this file: the repos sit side by side.
-		// One preview container per repository's default-branch preview. Its image is ./preview (supervisor.mjs).
+		// One preview container per repository's default-branch preview, and one per open pull request's preview. Its image is ./preview (supervisor.mjs).
 		{
 			"class_name": "PreviewContainer",
 			"image": "./preview/Dockerfile",
@@ -254,7 +254,7 @@
 				"class_name": "GatewayKvEntry"
 			},
 			// The apps/api container. Every request the gateway does not own, and every queue delivery, goes to its one instance.
-			// One preview container per repository's default-branch preview (src/previews). Sleeps after ten idle minutes.
+			// One preview container per repository's default-branch preview, and per pull request preview (src/previews). Sleeps after ten idle minutes.
 			{
 				"name": "PREVIEW_CONTAINER",
 				"class_name": "PreviewContainer"
@@ -338,6 +338,7 @@
 	},
 	// Non-secret config. Secrets are set with `wrangler secret put <NAME>`, never here:
 	//   ARCHITECT_FALLBACK_API_KEY, AUDIT_SIGNING_KEY, GATEWAY_API_TOKEN, INTERNAL_GATEWAY_SECRET, SESSION_SECRET, STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET.
+	// Optional, for the screenshot of a pull request preview: SCREENSHOT_SIGNING_SECRET (see PREVIEW_PUBLIC_ORIGIN below).
 	// AUDIT_SIGNING_KEY is forwarded to the apps/api container (see apiContainerEnv). Deploys refuse when it is unset.
 	// Optional, for "Continue with GitHub": GITHUB_OAUTH_CLIENT_ID, GITHUB_OAUTH_CLIENT_SECRET, GITHUB_OAUTH_REDIRECT_URI.
 	// They reach the apps/api container only when all three are set (see githubContainerEnv).
@@ -354,6 +355,15 @@
 		"AI_MODEL_EMBED": "@cf/baai/bge-large-en-v1.5",
 		// Public origin of this gateway, no trailing slash. The apps/api container calls its /internal/* routes here.
 		"CLOUDFLARE_GATEWAY_URL": "https://api.gitvise.com",
+		// Pull request previews. PREVIEW_PUBLIC_ORIGIN is the origin a preview is served on (no trailing slash), under
+		// /pr-preview/<pull request id>/<token>/. It must reach this Worker. What is served there is a tenant's own app,
+		// so do not use a host people sign in on: this Worker's workers.dev URL, or a domain kept only for previews.
+		// Empty turns pull request previews off. SCREENSHOT_WORKER_URL is the deployed gitvise/apps/screenshot-worker,
+		// which holds the Browser Rendering binding and takes each preview's screenshot and console check. It needs the
+		// secret SCREENSHOT_SIGNING_SECRET set to the same value here and on that Worker. Without both, a preview still
+		// runs and simply has no screenshot.
+		"PREVIEW_PUBLIC_ORIGIN": "",
+		"SCREENSHOT_WORKER_URL": "",
 		"ARCHITECT_FALLBACK_URL": "",
 		"ARCHITECT_FALLBACK_MODEL": "",
 		// Galelight Usage Credits. Only the exact text "true" turns enforcement on: every model call then reserves credit

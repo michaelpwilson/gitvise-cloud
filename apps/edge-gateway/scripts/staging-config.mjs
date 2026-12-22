@@ -28,6 +28,8 @@ import { fileURLToPath, pathToFileURL } from 'node:url';
 
 export const STAGING_SUFFIX = '-staging';
 export const STAGING_WEB_WORKER = 'gitvise-web-staging';
+/** The staging screenshot Worker: `env.staging` in gitvise/apps/screenshot-worker/wrangler.jsonc. */
+export const STAGING_SCREENSHOT_WORKER = 'gitvise-screenshot-worker-staging';
 
 /** Parses JSON with comments and trailing commas. Comment markers inside strings are left alone. */
 export function parseJsonc(text) {
@@ -153,6 +155,10 @@ export function stagingConfigOf(production, resources) {
     WEBAUTHN_RP_ID: webHost,
     WEBAUTHN_RP_NAME: `${production.vars.WEBAUTHN_RP_NAME ?? 'GitVise'} (staging)`,
     WEBAUTHN_ORIGINS: webUrl,
+    // Pull request previews are served by this Worker on its own workers.dev host, which nobody signs in on. Their
+    // screenshots come from the staging screenshot Worker (gitvise/apps/screenshot-worker, `--env staging`).
+    PREVIEW_PUBLIC_ORIGIN: gatewayUrl,
+    SCREENSHOT_WORKER_URL: `https://${STAGING_SCREENSHOT_WORKER}.${subdomain}.workers.dev`,
   });
   if (resources.selfHost !== undefined) {
     const { workspaceId, repositoryId, dailyTokenCeiling } = resources.selfHost;
