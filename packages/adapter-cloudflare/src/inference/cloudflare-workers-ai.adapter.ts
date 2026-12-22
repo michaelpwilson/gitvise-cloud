@@ -15,7 +15,7 @@ import {
   INFERENCE_TIERS,
 } from '@galelight/core';
 import { upstreamError } from '../shared/errors';
-import { readChunk, SseDataReader, singleEventBody, type ProviderUsage } from './sse';
+import { readChunk, SseDataReader, singleEventBody, toUsage, type ProviderUsage } from './sse';
 
 /**
  * Prompts estimated above this many tokens go to the external fallback, when one is configured.
@@ -189,7 +189,8 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
           const produced = reply.text + reply.calls.map((call) => call.arguments).join('');
           pending.push({
             type: 'usage',
-            usage: meter(request.tier, undefined, promptTokens, produced),
+            usage: meter(request.tier, reply.usage, promptTokens, produced),
+            ...(reply.finishReason === undefined ? {} : { finishReason: reply.finishReason }),
           });
         }
         const next = pending.shift();
@@ -237,6 +238,7 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
     let reader: ReadableStreamDefaultReader<Uint8Array> | undefined;
     let produced = '';
     let usage: ProviderUsage | undefined;
+    let finishReason: string | undefined;
     let finished = false;
 
     const consume = (payload: string): void => {
@@ -246,6 +248,7 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
         pending.push({ type: 'token', text });
       }
       if (chunk.usage !== undefined) usage = { ...usage, ...chunk.usage };
+      if (chunk.finishReason !== undefined) finishReason = chunk.finishReason;
       if (chunk.done) finished = true;
     };
 
@@ -255,7 +258,11 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
           reader ??= await this.open(request, route, abort.signal);
           while (pending.length === 0) {
             if (finished) {
-              pending.push({ type: 'usage', usage: meter(request.tier, usage, promptTokens, produced) });
+              pending.push({
+                type: 'usage',
+                usage: meter(request.tier, usage, promptTokens, produced),
+                ...(finishReason === undefined ? {} : { finishReason }),
+              });
               break;
             }
             const chunk = await reader.read();
@@ -383,29 +390,42 @@ export function estimateTokens(text: string): number {
 interface WorkersAiToolReply {
   readonly text: string;
   readonly calls: readonly { readonly id: string; readonly name: string; readonly arguments: string }[];
+  /** The provider's token counts, when the reply carried them. */
+  readonly usage: ProviderUsage | undefined;
+  /** Why the model stopped, when the reply says. `length` means it hit the token limit. */
+  readonly finishReason: string | undefined;
 }
 
 /**
- * Reads a complete Workers AI reply. Calls may come as objects or as JSON strings; both become the JSON text the
- * port carries. A call without a name is dropped, because the caller cannot act on it.
+ * Reads a complete Workers AI reply. Two shapes exist. The tier models answer as an OpenAI chat completion:
+ * `choices[0].message` with `content` and `tool_calls[].function.{name, arguments}`. Older models answer with
+ * `response` and top-level `tool_calls[].{name, arguments}`. Arguments may be an object or JSON text; both become the
+ * JSON text the port carries. A call without a name is dropped, because the caller cannot act on it.
  */
 function parseToolReply(result: unknown): WorkersAiToolReply {
-  const body = (typeof result === 'object' && result !== null ? result : {}) as {
-    response?: unknown;
-    tool_calls?: unknown;
-  };
-  const text = typeof body.response === 'string' ? body.response : '';
-  const rawCalls = Array.isArray(body.tool_calls) ? body.tool_calls : [];
+  const body = record(result) ?? {};
+  const choice = Array.isArray(body['choices']) ? record(body['choices'][0]) : undefined;
+  const message = choice === undefined ? undefined : record(choice['message']);
+  const content = message === undefined ? body['response'] : message['content'];
+  const text = typeof content === 'string' ? content : '';
+  const rawCalls = message === undefined ? body['tool_calls'] : message['tool_calls'];
   const calls: { id: string; name: string; arguments: string }[] = [];
-  rawCalls.forEach((raw: unknown, index: number) => {
-    if (typeof raw !== 'object' || raw === null) return;
-    const call = raw as { name?: unknown; arguments?: unknown };
-    if (typeof call.name !== 'string' || call.name === '') return;
-    const args =
-      typeof call.arguments === 'string' ? call.arguments : JSON.stringify(call.arguments ?? {});
-    calls.push({ id: `call-${index}-${calls.length}`, name: call.name, arguments: args });
+  (Array.isArray(rawCalls) ? rawCalls : []).forEach((raw: unknown, index: number) => {
+    const call = record(raw);
+    if (call === undefined) return;
+    const fn = record(call['function']) ?? call;
+    const name = fn['name'];
+    if (typeof name !== 'string' || name === '') return;
+    const args = typeof fn['arguments'] === 'string' ? fn['arguments'] : JSON.stringify(fn['arguments'] ?? {});
+    const id = typeof call['id'] === 'string' && call['id'] !== '' ? call['id'] : `call-${index}-${calls.length}`;
+    calls.push({ id, name, arguments: args });
   });
-  return { text, calls };
+  const finish = choice?.['finish_reason'] ?? body['finish_reason'];
+  return { text, calls, usage: toUsage(body['usage']), finishReason: typeof finish === 'string' ? finish : undefined };
+}
+
+function record(value: unknown): Record<string, unknown> | undefined {
+  return typeof value === 'object' && value !== null && !Array.isArray(value) ? (value as Record<string, unknown>) : undefined;
 }
 
 /** Maps a port message to the chat shape Workers AI reads, keeping tool calls and tool results intact. */

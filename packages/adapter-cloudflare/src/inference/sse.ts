@@ -2,6 +2,8 @@
 export interface ChunkContribution {
   readonly text: readonly string[];
   readonly usage?: ProviderUsage;
+  /** Why the model stopped, when this chunk says. `length` means it hit the token limit. */
+  readonly finishReason?: string;
   readonly done: boolean;
 }
 
@@ -67,6 +69,12 @@ export function readChunk(payload: string): ChunkContribution {
   // Workers AI sends the same token twice in one chunk: as `response` and as `choices[].delta.content`. Read one of
   // them. `response` wins when present, so a token is never emitted twice.
   const text: string[] = [];
+  let finishReason = typeof record['finish_reason'] === 'string' ? record['finish_reason'] : undefined;
+  if (Array.isArray(record['choices'])) {
+    for (const choice of record['choices'] as Array<Record<string, unknown> | null>) {
+      if (typeof choice?.['finish_reason'] === 'string') finishReason = choice['finish_reason'];
+    }
+  }
   if (typeof record['response'] === 'string') {
     if (record['response'].length > 0) text.push(record['response']);
   } else if (Array.isArray(record['choices'])) {
@@ -79,10 +87,15 @@ export function readChunk(payload: string): ChunkContribution {
   }
 
   const usage = toUsage(record['usage']);
-  return usage === undefined ? { text, done: false } : { text, usage, done: false };
+  return {
+    text,
+    ...(usage === undefined ? {} : { usage }),
+    ...(finishReason === undefined || finishReason === '' ? {} : { finishReason }),
+    done: false,
+  };
 }
 
-function toUsage(value: unknown): ProviderUsage | undefined {
+export function toUsage(value: unknown): ProviderUsage | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
   const usage = value as Record<string, unknown>;
   const pick = (key: string): number | undefined => (typeof usage[key] === 'number' ? (usage[key] as number) : undefined);
