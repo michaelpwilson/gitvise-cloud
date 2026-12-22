@@ -12,7 +12,9 @@ import {
   sessionIdFromCookie,
 } from '../auth/principal';
 import { sessionSecret, startSession, unconfigured } from '../auth/session-issue';
-import { signupRoutes } from './signup';
+import { beginPasswordAttempt } from '../auth/password-attempts';
+import { limitSignIn } from '../rate-limit';
+import { limitSignupForClient, signupRoutes } from './signup';
 import { onboardingRoutes } from './onboarding';
 import { recoveryRoutes } from './recovery';
 import { hostedSignInRoutes } from './hosted-sign-in';
@@ -35,6 +37,9 @@ authRoutes.route('/', hostedSignInRoutes);
 authRoutes.post('/register', async (c) => {
   const secret = sessionSecret(c);
   if (secret === undefined) return unconfigured(c);
+  // It creates an account with no confirmation email, so it shares the wizard's allowance for each client address.
+  const limited = await limitSignupForClient(c, 'start');
+  if (limited !== undefined) return limited;
   const body = await readJson<{ email?: unknown; password?: unknown }>(c.req.raw);
   const email = emailValue(body.email);
   const password = passwordValue(body.password);
@@ -81,12 +86,26 @@ function personalOrganizationSlug(email: string, userId: string): string {
   return `${base}-${suffix}`;
 }
 
+/**
+ * Password sign-in. Two limits hold it, and both are taken before the password is hashed:
+ * - ten attempts a minute for each client address (see limitSignIn);
+ * - a growing pause on each email address after five attempts that did not sign in, from any addresses (see
+ *   ../auth/password-attempts.ts).
+ *
+ * An email address with no account gets the same counters, the same hashing work and the same answers as one with an
+ * account, so neither the answer nor its timing says which addresses have accounts.
+ */
 authRoutes.post('/login', async (c) => {
   const secret = sessionSecret(c);
   if (secret === undefined) return unconfigured(c);
+  const limited = await limitSignIn(c, 'password');
+  if (limited !== undefined) return limited;
   const body = await readJson<{ email?: unknown; password?: unknown }>(c.req.raw);
   const email = emailValue(body.email);
   const password = typeof body.password === 'string' ? body.password : '';
+
+  const attempt = await beginPasswordAttempt(c, email);
+  if (attempt.refusal !== undefined) return attempt.refusal;
 
   const user = await c.env.D1.prepare('SELECT id, org_id, role, password_hash FROM users WHERE email = ?1')
     .bind(email)
@@ -99,6 +118,7 @@ authRoutes.post('/login', async (c) => {
     return c.json({ error: { code: 'INVALID_CREDENTIALS', message: 'email or password is incorrect' } }, 401);
   }
 
+  await attempt.succeeded();
   const role = roleFor(user.role);
   await startSession(c, secret, { userId: user.id, orgId: user.org_id, role });
   return c.json({ orgId: user.org_id, userId: user.id, role });

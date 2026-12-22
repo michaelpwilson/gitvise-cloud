@@ -7,6 +7,7 @@ import { emailValue, isUniqueViolation, passwordValue, readJson } from '../http'
 import { sendConfirmationEmail } from '../email/transactional';
 import { sessionSecret, startSession, unconfigured } from '../auth/session-issue';
 import { nameValue, planValue, seatsFor, termsAccepted, usernameValue } from '../signup/validate';
+import { limitPerClient, tooManyRequests } from '../rate-limit';
 
 /**
  * The signup wizard's account creation. A registration is held in `pending_signups` until the emailed link is
@@ -21,6 +22,32 @@ export const SIGNUP_COOKIE = 'gv_signup';
 const SIGNUP_COOKIE_PATH = '/api/auth/signup';
 const TOKEN_TTL_MS = 24 * 60 * 60 * 1000;
 const RESEND_COOLDOWN_MS = 60 * 1000;
+const LIMIT_WINDOW_MS = 15 * 60 * 1000;
+/** Registrations one client address may start in 15 minutes, and, counted apart, times it may ask for the email again. */
+export const MAX_SIGNUP_REQUESTS_PER_IP = 10;
+/** Confirmation emails `/start` sends to one email address in 15 minutes, whoever asks. The count account recovery allows. */
+export const MAX_SIGNUPS_PER_EMAIL = 3;
+const TOO_MANY = 'Too many sign-up attempts. Try again in a few minutes.';
+
+/**
+ * The limit on sign-up for each client address (see ../client-address.ts). `start` is shared with the one-step
+ * `/register` route in ./auth.ts.
+ */
+export function limitSignupForClient(c: Context<AppEnv>, step: 'start' | 'resend'): Promise<Response | undefined> {
+  return limitPerClient(c, { name: `signup:${step}`, max: MAX_SIGNUP_REQUESTS_PER_IP, windowMs: LIMIT_WINDOW_MS, message: TOO_MANY });
+}
+
+/**
+ * The limit on the email address a registration names. Each `/start` sends that address an email, so without it
+ * someone with many client addresses could fill a stranger's inbox. It is counted the same whether or not the
+ * address has an account.
+ */
+async function limitSignupForEmail(c: Context<AppEnv>, email: string): Promise<Response | undefined> {
+  const counter = c.env.KV_ENTRIES.getByName(`gateway:signup:address:${(await sha256Hex(email)).slice(0, 40)}`);
+  if ((await counter.increment(1, LIMIT_WINDOW_MS)) <= MAX_SIGNUPS_PER_EMAIL) return undefined;
+  return tooManyRequests(c, TOO_MANY, Math.min(LIMIT_WINDOW_MS, await counter.remainingMs()));
+}
+
 const DEFAULT_FROM = 'Galelight <no-reply@mail.gitvise.com>';
 
 interface PendingRow {
@@ -52,6 +79,8 @@ signupRoutes.post('/start', async (c) => {
   const secret = sessionSecret(c);
   if (secret === undefined) return unconfigured(c);
   requireJsonBody(c);
+  const limited = await limitSignupForClient(c, 'start');
+  if (limited !== undefined) return limited;
   const body = await readJson<StartBody>(c.req.raw);
   const email = emailValue(body.email);
   const password = passwordValue(body.password);
@@ -61,6 +90,11 @@ signupRoutes.post('/start', async (c) => {
   termsAccepted(body.termsAccepted);
   const plan = planValue(body.plan);
   const seats = seatsFor(plan, body.seats);
+
+  // Counted once the request is one that could send an email, and before the lookup that says whether the address
+  // has an account.
+  const tooManyForEmail = await limitSignupForEmail(c, email);
+  if (tooManyForEmail !== undefined) return tooManyForEmail;
 
   await assertAvailable(c, email, username);
 
@@ -117,6 +151,8 @@ signupRoutes.get('/status', async (c) => {
 
 signupRoutes.post('/resend', async (c) => {
   requireJsonBody(c);
+  const limited = await limitSignupForClient(c, 'resend');
+  if (limited !== undefined) return limited;
   const pending = await pendingFromCookie(c);
   if (pending === undefined) throw new GalelightError('NOT_FOUND', 'no registration is waiting for confirmation');
 
