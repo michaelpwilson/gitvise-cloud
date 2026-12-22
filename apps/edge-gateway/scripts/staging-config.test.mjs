@@ -122,3 +122,12 @@ test('Usage Credits are off in production and on staging unless staging.resource
   assert.equal(stagingConfigOf(production, { ...resources, usageCreditsEnforced: true }).vars.USAGE_CREDITS_ENFORCED, 'true');
   assert.throws(() => stagingConfigOf(production, { ...resources, usageCreditsEnforced: 'true' }), /usageCreditsEnforced/);
 });
+
+test('staging serves pull request previews on its own gateway host, and captures them with the staging screenshot Worker', () => {
+  // Production chooses its preview host by hand, so the feature is off there until someone does.
+  assert.equal(production.vars.PREVIEW_PUBLIC_ORIGIN, '');
+  assert.equal(production.vars.SCREENSHOT_WORKER_URL, '');
+  const { vars } = stagingConfigOf(production, resources);
+  assert.equal(vars.PREVIEW_PUBLIC_ORIGIN, 'https://gitvise-edge-gateway-staging.example-sub.workers.dev');
+  assert.equal(vars.SCREENSHOT_WORKER_URL, 'https://gitvise-screenshot-worker-staging.example-sub.workers.dev');
+});
