@@ -1,4 +1,5 @@
 import { sandboxForImage } from '../checks/check-image';
+import { ciBillingOf, meterCiRun } from '../billing/ci-metering';
 import { Hono, type Context } from 'hono';
 import {
   BLOB_ENCODINGS,
@@ -155,9 +156,15 @@ portRoutes.post('/ports/snapshots', async (c) => {
 portRoutes.post('/ports/sandbox/exec', async (c) => {
   const body = objectBody(await readJson<unknown>(c.req.raw));
   const { request, archive } = sandboxExecOf(body);
+  const ci = ciBillingOf(body['ci']);
   const { sandbox, checks } = createEdgeServices(c.env);
   // A check run goes to the check container, which has the repository's dependencies installed, or is refused.
-  return c.json(await sandboxForImage(request.sandbox.image, sandbox, checks).runStaged(request, archive));
+  const run = () => sandboxForImage(request.sandbox.image, sandbox, checks).runStaged(request, archive);
+  if (ci === undefined) return c.json(await run());
+  // A CI step: its container time counts against the organization's free minutes, then its Usage Credits.
+  const orgId = snapshotIdOf(body['orgId'], 'orgId');
+  const repoId = snapshotIdOf(body['repoId'], 'repoId');
+  return c.json(await meterCiRun(c.env, { ...ci, orgId, repoId, timeoutMs: request.timeoutMs }, run));
 });
 
 portRoutes.post('/ports/sandbox/leases', async (c) => {
