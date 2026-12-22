@@ -15,6 +15,8 @@ const here = path.dirname(fileURLToPath(import.meta.url));
  */
 const API_ONLY_MIGRATIONS = [
   { file: '0003_release_management.sql', after: '0009_ci_repair_attempts.sql' },
+  // The default-branch preview's row, which 0066_preview_hardening.sql adds a column to.
+  { file: '0021_repository_previews.sql', after: '0018_workspace_agent_configs.sql' },
   // Usage Credits: wallets, ledger_entries, wallet_caps and wallet_holds. Skipped once `migrations/` carries the file.
   { file: '0063_usage_credits.sql', after: '0061_comment_and_reply_reactions.sql' },
 ];
