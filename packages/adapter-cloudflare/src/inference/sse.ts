@@ -95,6 +95,7 @@ export function readChunk(payload: string): ChunkContribution {
   };
 }
 
+/** The token counts in a provider's `usage` object, or undefined when it reported none. */
 export function toUsage(value: unknown): ProviderUsage | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
   const usage = value as Record<string, unknown>;

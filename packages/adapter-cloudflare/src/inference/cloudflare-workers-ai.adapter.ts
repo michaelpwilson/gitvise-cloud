@@ -12,6 +12,7 @@ import {
   type InferenceRequest,
   type InferenceTier,
   type InferenceToolSpec,
+  type TokenUsage,
   INFERENCE_TIERS,
 } from '@galelight/core';
 import { upstreamError } from '../shared/errors';
@@ -88,7 +89,8 @@ type Route =
  * than answered without its tools.
  *
  * Every stream ends with exactly one `usage` event. Token counts come from the provider when it reports them,
- * and otherwise from a conservative character-based estimate.
+ * and otherwise from a conservative character-based estimate. An event with an estimated count is marked
+ * `estimated`, so billing can tell a provider's figures from a guess.
  */
 export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
   private readonly fetchImpl: typeof fetch;
@@ -460,18 +462,26 @@ function parseEmbeddings(result: unknown): number[][] {
   });
 }
 
+/**
+ * A usage event's counts. `estimated` is set when the provider did not report both the prompt and the completion
+ * count, so at least one figure is the character estimate. Billing charges only counts that are not estimated.
+ */
+export type MeteredTokenUsage = TokenUsage & { readonly estimated?: true };
+
 function meter(
   tier: InferenceTier,
   usage: ProviderUsage | undefined,
   promptEstimate: number,
   produced: string,
-): { tier: InferenceTier; promptTokens: number; completionTokens: number; totalTokens: number } {
+): MeteredTokenUsage {
   const promptTokens = usage?.promptTokens ?? promptEstimate;
   const completionTokens = usage?.completionTokens ?? estimateTokens(produced);
+  const reported = usage?.promptTokens !== undefined && usage.completionTokens !== undefined;
   return {
     tier,
     promptTokens,
     completionTokens,
     totalTokens: usage?.totalTokens ?? promptTokens + completionTokens,
+    ...(reported ? {} : { estimated: true as const }),
   };
 }
