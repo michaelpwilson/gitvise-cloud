@@ -338,7 +338,7 @@
 	},
 	// Non-secret config. Secrets are set with `wrangler secret put <NAME>`, never here:
 	//   ARCHITECT_FALLBACK_API_KEY, AUDIT_SIGNING_KEY, GATEWAY_API_TOKEN, INTERNAL_GATEWAY_SECRET, SESSION_SECRET, STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET.
-	// Optional, for the screenshot of a pull request preview: SCREENSHOT_SIGNING_SECRET (see PREVIEW_PUBLIC_ORIGIN below).
+	// Optional, and required for pull request previews to be on: SCREENSHOT_SIGNING_SECRET (see PREVIEW_PUBLIC_ORIGIN below).
 	// AUDIT_SIGNING_KEY is forwarded to the apps/api container (see apiContainerEnv). Deploys refuse when it is unset.
 	// Optional, for "Continue with GitHub": GITHUB_OAUTH_CLIENT_ID, GITHUB_OAUTH_CLIENT_SECRET, GITHUB_OAUTH_REDIRECT_URI.
 	// They reach the apps/api container only when all three are set (see githubContainerEnv).
@@ -358,10 +358,12 @@
 		// Pull request previews. PREVIEW_PUBLIC_ORIGIN is the origin a preview is served on (no trailing slash), under
 		// /pr-preview/<pull request id>/<token>/. It must reach this Worker. What is served there is a tenant's own app,
 		// so do not use a host people sign in on: this Worker's workers.dev URL, or a domain kept only for previews.
-		// Empty turns pull request previews off. SCREENSHOT_WORKER_URL is the deployed gitvise/apps/screenshot-worker,
-		// which holds the Browser Rendering binding and takes each preview's screenshot and console check. It needs the
-		// secret SCREENSHOT_SIGNING_SECRET set to the same value here and on that Worker. Without both, a preview still
-		// runs and simply has no screenshot.
+		// SCREENSHOT_WORKER_URL is the deployed gitvise/apps/screenshot-worker, which holds the Browser Rendering binding
+		// and takes each preview's screenshot and console check. It needs the secret SCREENSHOT_SIGNING_SECRET set to the
+		// same value here and on that Worker.
+		// Pull request previews are OFF unless all three are set (pullRequestPreviewSettings in src/api-container.ts).
+		// Off means nothing is queued, built, served or reported, and /pr-preview/* answers 404. Both values stay empty
+		// here until the previews' security gates are met: scripts/staging-config.test.mjs fails if either is filled in.
 		"PREVIEW_PUBLIC_ORIGIN": "",
 		"SCREENSHOT_WORKER_URL": "",
 		"ARCHITECT_FALLBACK_URL": "",
