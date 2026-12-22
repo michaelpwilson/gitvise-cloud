@@ -4,19 +4,9 @@ import { apiContainer } from '../api-container';
 import type { GatewayEnv } from '../env';
 import { signedInternalHeaders } from '../internal/outbound';
 import { createEdgeServices } from '../composition';
+import { API_BUILD_QUEUES } from './api-build-queues';
 
-/**
- * The build queues whose steps run in apps/api. A step has no executor on the gateway: the gateway signs it,
- * forwards it to the apps/api container, and records the result the container returns. `agent-qa` and
- * `agent-review` are the QA and review steps Elena runs; without them a handoff to Elena fails with no chat line.
- */
-export const API_BUILD_QUEUES = [
-  'agent-react-frontend',
-  'agent-db-schema',
-  'agent-rust-backend',
-  'agent-qa',
-  'agent-review',
-] as const;
+export { API_BUILD_QUEUES };
 
 /** The container route that runs a build step. It must match `BUILD_STEP_PATH` in apps/api. */
 export const BUILD_STEP_PATH = '/internal/swarm/tasks';

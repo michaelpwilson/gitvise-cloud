@@ -1,4 +1,5 @@
 import { GalelightError, type JsonValue, type SwarmFlowSpec, type SwarmTaskSpec } from '@galelight/core';
+import { API_BUILD_QUEUES } from './swarm/api-build-queues';
 
 /**
  * Tenant isolation for shared infrastructure. Repos, flows, worktrees, and memory namespaces live in global
@@ -25,8 +26,12 @@ export function unscopeId(orgId: string, stored: string): string {
 }
 
 /**
- * Re-keys a flow for one org. Every task's input is overwritten with the caller's org and the scoped repo.
+ * Re-keys a tenant's flow for one org. Every task's input is overwritten with the caller's org and the scoped repo.
  * Any `orgId` or `repoId` the caller sent is discarded, because the handlers bill and act on these fields.
+ *
+ * A step on a build queue is refused, and any `repositoryId` is discarded: the gateway signs build steps and
+ * apps/api takes `input.repositoryId` as already checked. apps/api submits its own flows on the signed internal
+ * route, which does not come through here.
  */
 export function scopeFlowSpec(orgId: string, body: unknown): SwarmFlowSpec {
   if (typeof body !== 'object' || body === null) throw new GalelightError('INVALID_REQUEST', 'body must be a JSON object');
@@ -40,8 +45,12 @@ export function scopeFlowSpec(orgId: string, body: unknown): SwarmFlowSpec {
     if (typeof task.input !== 'object' || task.input === null || Array.isArray(task.input)) {
       throw new GalelightError('INVALID_REQUEST', 'task input must be an object');
     }
+    if ((API_BUILD_QUEUES as readonly unknown[]).includes(task.queue)) {
+      throw new GalelightError('INVALID_REQUEST', `queue ${String(task.queue)} is not open to submitted flows`);
+    }
+    const { repositoryId: _unchecked, ...sent } = task.input as Record<string, JsonValue>;
     const input: Record<string, JsonValue> = {
-      ...(task.input as Record<string, JsonValue>),
+      ...sent,
       orgId,
       repoId,
     };
