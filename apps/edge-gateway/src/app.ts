@@ -29,6 +29,7 @@ import { changeSeats } from './billing/seats';
 import { refuseCrossSiteWrite, requireOperator, requireOwner, requirePrincipal, resolvePrincipal } from './auth/principal';
 import { limitForwardedRequest, limitSignIn } from './rate-limit';
 import { CLIENT_ADDRESS_HEADER } from './client-address';
+import { PULL_PREVIEW_ROUTE, servePullRequestPreview } from './previews/pull-request-preview';
 import { GATEWAY_IDENTITY_HEADERS, setGatewayIdentity } from './auth/gateway-identity';
 import { authRoutes } from './routes/auth';
 import { keyRoutes } from './routes/keys';
@@ -588,6 +589,10 @@ function startsGithubSignIn(pathname: string): boolean {
     return false;
   }
 }
+
+// A pull request's preview, at the link apps/api stores on the pull request. The link is the credential, so no
+// principal is resolved and nothing of the visitor's identity is forwarded (src/previews/pull-request-preview.ts).
+app.all(PULL_PREVIEW_ROUTE, (c) => servePullRequestPreview(c.req.raw, c.env));
 
 app.all('*', async (c) => {
   const incoming = new URL(c.req.url);
