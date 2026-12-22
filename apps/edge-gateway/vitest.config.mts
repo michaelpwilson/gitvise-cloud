@@ -13,7 +13,23 @@ const here = path.dirname(fileURLToPath(import.meta.url));
  * Tests read these from the API's Drizzle folder, the source of truth. Nothing is added to `migrations/`,
  * because Wrangler would apply any new file there to the hosted database.
  */
-const API_ONLY_MIGRATIONS = [{ file: '0003_release_management.sql', after: '0009_ci_repair_attempts.sql' }];
+const API_ONLY_MIGRATIONS = [
+  { file: '0003_release_management.sql', after: '0009_ci_repair_attempts.sql' },
+  // Usage Credits: wallets, ledger_entries, wallet_caps and wallet_holds. Skipped once `migrations/` carries the file.
+  { file: '0063_usage_credits.sql', after: '0061_comment_and_reply_reactions.sql' },
+];
+
+/**
+ * The Usage Credits library in the gitvise checkout: GITVISE_USAGE_CREDITS_SRC, or the sibling checkout. It is the
+ * same file `paths` names in tsconfig.json, which Wrangler's bundler reads; Vite does not read `paths`.
+ */
+function usageCreditsEntry(): string {
+  const entry = process.env.GITVISE_USAGE_CREDITS_SRC ?? path.resolve(here, '../../../gitvise/libs/billing/src/usage-credits/index.ts');
+  if (!existsSync(entry)) {
+    throw new Error('The Usage Credits library was not found. Set GITVISE_USAGE_CREDITS_SRC to gitvise/libs/billing/src/usage-credits/index.ts.');
+  }
+  return entry;
+}
 
 /** The API's Drizzle folder: GITVISE_API_DRIZZLE_D1 (as in scripts/d1-deploy.mjs), the sibling checkout, or beside the linked core package. */
 function apiDrizzleDir(): string {
@@ -40,15 +56,17 @@ async function testMigrations() {
   const gateway = await readD1Migrations(path.join(here, 'migrations'));
   const api = await readD1Migrations(apiDrizzleDir());
   const ordered = [];
+  // An API file that `migrations/` has since received under the same name is already in `gateway`.
+  const apiOnly = API_ONLY_MIGRATIONS.filter((entry) => !gateway.some((migration) => migration.name === entry.file));
   for (const migration of gateway) {
     ordered.push(migration);
-    for (const extra of API_ONLY_MIGRATIONS.filter((entry) => entry.after === migration.name)) {
+    for (const extra of apiOnly.filter((entry) => entry.after === migration.name)) {
       const found = api.find((candidate) => candidate.name === extra.file);
       if (found === undefined) throw new Error(`${extra.file} is missing from the API's Drizzle folder.`);
       ordered.push(found);
     }
   }
-  if (ordered.length !== gateway.length + API_ONLY_MIGRATIONS.length) {
+  if (ordered.length !== gateway.length + apiOnly.length) {
     throw new Error('An API-only migration names a gateway file that is not in migrations/.');
   }
   return ordered;
@@ -68,6 +86,9 @@ export default defineConfig({
       },
     })),
   ],
+  resolve: {
+    alias: { '@galelight/usage-credits': usageCreditsEntry() },
+  },
   test: {
     include: ['test/**/*.test.ts'],
     setupFiles: ['test/support/apply-migrations.ts'],
