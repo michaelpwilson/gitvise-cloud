@@ -41,10 +41,17 @@ const json = (status: number, body: unknown) => () =>
 
 const ASSERTION = { response: { id: 'cred-1', rawId: 'cred-1', type: 'public-key', response: { clientDataJSON: 'a', authenticatorData: 'b', signature: 'c' } } };
 
+let nextAddress = 0;
+/** A client address no other request in this file has used. Sign-in is limited per address, and these tests are not about that. */
+function freshIp(): string {
+  nextAddress += 1;
+  return `203.0.${Math.floor(nextAddress / 250)}.${(nextAddress % 250) + 1}`;
+}
+
 async function post(path: string, body: unknown, env: GatewayEnv, headers: Record<string, string> = {}): Promise<Response> {
   return await app.request(
     `https://api.gitvise.com${path}`,
-    { method: 'POST', headers: { 'content-type': 'application/json', ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) },
+    { method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': freshIp(), ...headers }, body: typeof body === 'string' ? body : JSON.stringify(body) },
     env,
   );
 }
