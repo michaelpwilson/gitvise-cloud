@@ -10,6 +10,7 @@ import { NonRetryableTaskError, type SwarmTaskHandler, type SwarmTaskMessage } f
 import { SANDBOX_CAPACITY, SANDBOX_IMAGE, type EdgeServices } from '../composition';
 import type { MeteredInferenceDecorator } from '../billing/metered-inference';
 import { CreditExhaustedError } from '../billing/errors';
+import { UsageCreditsRefusal } from '@galelight/usage-credits';
 import { commitPatch } from './commit-patch';
 import { childFlowFor, MAX_PATCH_CHARS, parsePlanText, PLAN_SCHEMA, rejectInvalidFlow, validatePlan } from './plan-dag';
 
@@ -150,9 +151,11 @@ export function createBaselineHandlers(services: HandlerServices): Record<string
 /**
  * Runs a metered completion and returns the full text.
  *
- * The request id includes a fresh random part for each attempt. A retry is a new call that consumes tokens, so it
- * must be billed. Reusing the task id would make every retry settle as a duplicate and cost nothing. Duplicate
- * deliveries of one attempt are still bounded: the step only succeeds once.
+ * The request id includes a fresh random part for each attempt, so the pence meter records every attempt's tokens.
+ *
+ * The Usage Credits charge is keyed by the step itself, `flowId:taskId` (the spec's `run_id:step_number`), and not
+ * by the attempt. A step that is delivered or retried again is therefore charged once: our own retries never add a
+ * second fee.
  */
 async function complete(
   metered: MeteredInferenceDecorator,
@@ -174,10 +177,15 @@ async function complete(
   };
   let stream: ReadableStream<InferenceEvent>;
   try {
-    stream = await metered.open(request, { orgId, userId: `swarm:${task.flowId}` }, { wallet: 'meter' });
+    stream = await metered.open(
+      request,
+      { orgId, userId: `swarm:${task.flowId}` },
+      { wallet: 'meter', charge: { key: `${task.flowId}:${task.taskId}`, type: 'swarm_step', part: 0 } },
+    );
   } catch (error) {
     // Out of credit does not clear by retrying, so it fails the step at once rather than burning attempts.
     if (error instanceof CreditExhaustedError) throw new NonRetryableTaskError('organisation has no remaining credit');
+    if (error instanceof UsageCreditsRefusal) throw new NonRetryableTaskError(`${error.code}: ${error.message}`);
     throw error;
   }
   let text = '';

@@ -1,15 +1,10 @@
 import { Hono, type Context } from 'hono';
 import {
   GalelightError,
-  INFERENCE_TIERS,
   type AgentCursorPresence,
   type BlobEncoding,
   type BlobKind,
   type GalelightErrorCode,
-  type InferenceEvent,
-  type InferenceMessage,
-  type InferenceRequest,
-  type InferenceTier,
   type RealtimeEvent,
   type RealtimeRoomRef,
   type SandboxExecRequest,
@@ -24,6 +19,7 @@ import type { AppEnv } from './app-env';
 import { gatewayTimerFor, withGatewayTiming } from './telemetry';
 import { createEdgeServices, CommitSnapshotConflict } from './composition';
 import { CreditExhaustedError, RetryableWebhookError } from './billing/errors';
+import { UsageCreditsRefusal } from '@galelight/usage-credits';
 import { findOrganization, markStripeEvent, hasSeenStripeEvent, recordGrant } from './billing/ledger';
 import { applyStripeEvent, HANDLED_STRIPE_EVENTS } from './billing/webhooks';
 import { reconcileBilling } from './billing/reconcile';
@@ -61,7 +57,6 @@ const TASK_ACTIONS = ['start', 'finish', 'fail'] as const;
 const ID_PATTERN = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
 /** An organisation id as the admin routes accept it: a UUID, or org- followed by hex. */
 const ORG_ID_PATTERN = /^(?:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}|org-[0-9a-f]+)$/i;
-const MAX_MESSAGE_CHARS = 200_000;
 const MAX_SEATS = 10_000;
 const MAX_RECONCILE_ORGS = 500;
 
@@ -134,6 +129,10 @@ app.onError((error, c) => {
       },
       402,
     );
+  }
+  if (error instanceof UsageCreditsRefusal) {
+    // Galelight Usage Credits could not cover the work, a spend cap was reached, or the balance is frozen.
+    return c.json({ error: { code: error.code, message: error.message, details: error.details } }, 402);
   }
   if (error instanceof CommitSnapshotConflict) {
     return c.json({ error: { code: 'CONFLICT', message: error.message } }, 409);
@@ -388,40 +387,11 @@ app.put('/v1/repos/:repoId/commits/:commitHash/snapshot', async (c) => {
   return c.json({ outcome }, outcome === 'created' ? 201 : 200);
 });
 
-// Inference: metered and server-sent. The org and user come from the principal. The body cannot name them.
+// Inference has no public route. A raw model endpoint is never exposed outside Galelight: model calls reach the
+// gateway only from apps/api, signed, under `/internal/ports/inference/*`. The path answers 404 here, so the
+// catch-all below can never forward it to apps/api either.
 
-app.post('/v1/inference/:tier', async (c) => {
-  const principal = c.get('principal');
-  const { metered } = createEdgeServices(c.env);
-  const tier = c.req.param('tier');
-  if (!isInferenceTier(tier)) {
-    throw new GalelightError('INVALID_REQUEST', 'tier must be fast-3b, worker-7b, or architect-30b');
-  }
-  const body = await readJson<InferenceBody>(c.req.raw);
-  const request: InferenceRequest = {
-    // Scoped, because usage rows and ledger ids are global in D1. Two orgs must never share a request id.
-    requestId: scopeId(principal.orgId, body.requestId, 'requestId'),
-    tier,
-    messages: parseMessages(body.messages),
-    ...(body.maxOutputTokens === undefined ? {} : { maxOutputTokens: positiveInt(body.maxOutputTokens, 'maxOutputTokens') }),
-    ...(body.temperature === undefined ? {} : { temperature: temperatureValue(body.temperature) }),
-  };
-
-  // Refusal (402 or 503) happens here, before any bytes are sent.
-  const events = await metered.open(request, { orgId: principal.orgId, userId: principal.userId });
-
-  const encoder = new TextEncoder();
-  const frames = events.pipeThrough(
-    new TransformStream<InferenceEvent, Uint8Array>({
-      transform(event, controller) {
-        controller.enqueue(encoder.encode(`data: ${JSON.stringify(event)}\n\n`));
-      },
-    }),
-  );
-  return new Response(frames, {
-    headers: { 'content-type': 'text/event-stream; charset=utf-8', 'cache-control': 'no-store' },
-  });
-});
+app.all('/v1/inference/*', (c) => c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404));
 
 // Billing: Stripe Checkout, webhook, and status. Checkout is owner-only, and the org comes from the principal.
 
@@ -650,13 +620,6 @@ interface WireQuery {
   readonly minScore?: number;
 }
 
-interface InferenceBody {
-  readonly requestId?: unknown;
-  readonly messages?: unknown;
-  readonly maxOutputTokens?: unknown;
-  readonly temperature?: unknown;
-}
-
 interface CheckoutBody {
   readonly kind?: unknown;
   readonly tier?: unknown;
@@ -677,44 +640,6 @@ function isIdentifier(value: unknown): boolean {
 
 function isTaskAction(value: string): value is (typeof TASK_ACTIONS)[number] {
   return (TASK_ACTIONS as readonly string[]).includes(value);
-}
-
-function isInferenceTier(value: string): value is InferenceTier {
-  return (INFERENCE_TIERS as readonly string[]).includes(value);
-}
-
-function positiveInt(value: unknown, field: string): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1) {
-    throw new GalelightError('INVALID_REQUEST', `${field} must be a positive integer`);
-  }
-  return value;
-}
-
-function temperatureValue(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 2) {
-    throw new GalelightError('INVALID_REQUEST', 'temperature must be from 0 to 2');
-  }
-  return value;
-}
-
-function parseMessages(value: unknown): InferenceMessage[] {
-  if (!Array.isArray(value) || value.length === 0 || value.length > 100) {
-    throw new GalelightError('INVALID_REQUEST', 'messages must be an array of 1-100 entries');
-  }
-  let total = 0;
-  return value.map((entry: unknown) => {
-    const message = entry as Partial<InferenceMessage> | null;
-    if (typeof message !== 'object' || message === null) {
-      throw new GalelightError('INVALID_REQUEST', 'each message must be an object');
-    }
-    if (message.role !== 'system' && message.role !== 'user' && message.role !== 'assistant') {
-      throw new GalelightError('INVALID_REQUEST', 'message role must be system, user, or assistant');
-    }
-    if (typeof message.content !== 'string') throw new GalelightError('INVALID_REQUEST', 'message content must be a string');
-    total += message.content.length;
-    if (total > MAX_MESSAGE_CHARS) throw new GalelightError('INVALID_REQUEST', 'messages exceed the size limit');
-    return { role: message.role, content: message.content };
-  });
 }
 
 function seatCount(value: unknown): number {

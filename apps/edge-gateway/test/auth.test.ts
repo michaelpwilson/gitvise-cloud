@@ -15,35 +15,26 @@ async function grantTopup(orgId: string, amountPence: number): Promise<void> {
   await recordGrant(testEnv.D1, orgId, 'topup_purchase', uniqueId('ref'), result);
 }
 
-async function inference(key: string, body: Record<string, unknown>): Promise<Response> {
-  return app.request(
-    '/v1/inference/fast-3b',
-    {
-      method: 'POST',
-      headers: { ...bearer(key), 'content-type': 'application/json' },
-      body: JSON.stringify({ requestId: uniqueId('req'), messages: [{ role: 'user', content: 'hi' }], ...body }),
-    },
-    env,
-  );
-}
-
 describe('multi-tenant isolation', () => {
-  it('an API key for Org A cannot read or spend Org B credits', async () => {
-    const orgA = await registerAccount(env);
-    const orgB = await registerAccount(env);
-    const keyA = await mintKey(env, orgA);
-    await grantTopup(orgB.orgId, 1_000);
+  it('has no public inference route: a raw model endpoint is never exposed outside Galelight', async () => {
+    const account = await registerAccount(env);
+    const key = await mintKey(env, account);
+    await grantTopup(account.orgId, 1_000);
 
-    // A has no credit of its own. Naming B in the body must not borrow B's balance.
-    const spend = await inference(keyA.key, { orgId: orgB.orgId, userId: 'anyone' });
-    expect(spend.status).toBe(402);
-    const refusal = (await spend.json()) as { error: { code: string } };
-    expect(refusal.error.code).toBe('CREDITS_EXHAUSTED');
-
-    const bAfter = await testEnv.BILLING_GUARD.getByName(orgB.orgId).status();
-    expect(bAfter).toMatchObject({ topupPence: 1_000, heldPence: 0, availablePence: 1_000 });
-    const usage = await testEnv.D1.prepare('SELECT COUNT(*) AS n FROM usage_events WHERE org_id = ?1').bind(orgB.orgId).first<{ n: number }>();
-    expect(usage?.n).toBe(0);
+    for (const tier of ['fast-3b', 'worker-7b', 'architect-30b']) {
+      const response = await app.request(
+        `/v1/inference/${tier}`,
+        {
+          method: 'POST',
+          headers: { ...bearer(key.key), 'content-type': 'application/json' },
+          body: JSON.stringify({ requestId: uniqueId('req'), messages: [{ role: 'user', content: 'hi' }] }),
+        },
+        env,
+      );
+      expect(response.status).toBe(404);
+    }
+    // Nothing was reserved or spent by asking.
+    expect(await testEnv.BILLING_GUARD.getByName(account.orgId).status()).toMatchObject({ topupPence: 1_000, heldPence: 0 });
   });
 
   it('an API key for Org A reads only Org A billing, whatever org it asks for', async () => {

@@ -9,6 +9,7 @@ import type { GatewayEnv } from './env';
 import { createBaselineHandlers } from './swarm/handlers';
 import { createApiBuildHandlers } from './swarm/api-build-handler';
 import { reconcileBilling } from './billing/reconcile';
+import { sweepUsageCredits, usageCreditsEnforced } from './billing/usage-credits';
 import { pruneExpiredSessions } from './auth/sessions';
 import { deliverApiJobs } from './queues/api-jobs';
 import { isApiJobsQueue, type ApiJobMessage } from './queues/api-job-message';
@@ -92,6 +93,21 @@ export default {
         },
       ),
     );
+    // Only while Usage Credits are enforced: no hold exists before then.
+    if (usageCreditsEnforced(env)) {
+      ctx.waitUntil(
+        sweepUsageCredits(env).then(
+          (outcome) => {
+            if (outcome !== 'off' && (outcome.expiredHolds > 0 || outcome.drifted > 0)) {
+              console.log(JSON.stringify({ event: 'usage_credits.sweep', ...outcome }));
+            }
+          },
+          (error: unknown) => {
+            console.error(`usage credits sweep failed: ${error instanceof Error ? error.message : String(error)}`);
+          },
+        ),
+      );
+    }
     ctx.waitUntil(
       pruneExpiredSessions(env.D1).catch((error: unknown) => {
         console.error(`session pruning failed: ${error instanceof Error ? error.message : String(error)}`);
