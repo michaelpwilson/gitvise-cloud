@@ -276,6 +276,12 @@
 			{
 				"name": "CHAT_ROOMS",
 				"class_name": "ChatRoomDO"
+			},
+			// The collaborative editor. One object per document (`<repository id>/<path>`) holds its sockets and its
+			// text while people are in it. The browser connects on a ticket apps/api issued (src/collab).
+			{
+				"name": "COLLAB_DOCUMENTS",
+				"class_name": "CollabDocumentDO"
 			}
 		]
 	},
@@ -325,6 +331,13 @@
 			"tag": "v7",
 			"new_sqlite_classes": [
 				"GitViseCheckSandbox"
+			]
+		},
+		// The collaborative editor's rooms. SQLite-backed: hibernatable sockets, and the document is stored in SQL.
+		{
+			"tag": "v8",
+			"new_sqlite_classes": [
+				"CollabDocumentDO"
 			]
 		}
 	],

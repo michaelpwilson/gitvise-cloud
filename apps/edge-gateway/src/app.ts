@@ -35,6 +35,7 @@ import { authRoutes } from './routes/auth';
 import { keyRoutes } from './routes/keys';
 import { internalRoutes } from './internal/routes';
 import { chatSocket, notificationSocket } from './realtime/routes';
+import { collabSocket } from './collab/routes';
 import { readJson } from './http';
 import { assertLeaseOwner, forgetLease, recordLeaseOwner, scopeFlowSpec, scopeId, unscopeId } from './tenancy';
 import type { GatewayEnv } from './env';
@@ -166,6 +167,8 @@ app.route('/internal', internalRoutes);
 // ticket themselves. They must sit before the catch-all below, which would otherwise forward them to the container.
 app.get('/notifications/socket', notificationSocket);
 app.get('/chats/socket', chatSocket);
+// The collaborative editor's socket, one room per document. See ./collab.
+app.get('/collaboration/socket', collabSocket);
 
 app.use('/v1/*', requirePrincipal);
 app.use('/api/billing/*', requirePrincipal);

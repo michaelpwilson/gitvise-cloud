@@ -3,6 +3,7 @@ import type { BillingGuardDurableObject } from '../../src/billing/billing-guard'
 import type { GatewayEnv } from '../../src/env';
 import type { RealtimeRoom, SwarmFlowState, WorktreeMutex } from '@galelight/adapter-cloudflare';
 import type { GatewayKvEntry } from '../../src/kv/gateway-kv-entry';
+import type { CollabDocumentDO } from '../../src/collab/collab-document.do';
 
 /** The subset of bindings the test Worker provides. Typed locally so tests do not depend on generated wrangler types. */
 export interface TestBindings {
@@ -14,6 +15,7 @@ export interface TestBindings {
   readonly REALTIME_ROOMS: DurableObjectNamespace<RealtimeRoom>;
   readonly BILLING_GUARD: DurableObjectNamespace<BillingGuardDurableObject>;
   readonly KV_ENTRIES: DurableObjectNamespace<GatewayKvEntry>;
+  readonly COLLAB_DOCUMENTS: DurableObjectNamespace<CollabDocumentDO>;
 }
 
 export const testEnv = env as unknown as TestBindings;

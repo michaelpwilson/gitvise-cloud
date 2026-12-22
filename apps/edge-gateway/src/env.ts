@@ -5,6 +5,7 @@ import type { GitViseApiContainer } from './api-container';
 import type { PreviewContainer } from './previews/preview-container';
 import type { UserNotificationDO } from './realtime/user-notification.do';
 import type { ChatRoomDO } from './realtime/chat-room.do';
+import type { CollabDocumentDO } from './collab/collab-document.do';
 import type { GatewayKvEntry } from './kv/gateway-kv-entry';
 import type { ApiJobMessage } from './queues/api-job-message';
 
@@ -42,6 +43,8 @@ export interface GatewayEnv extends GitViseBindings {
   readonly USER_NOTIFICATIONS: DurableObjectNamespace<UserNotificationDO>;
   /** One Durable Object per chat, holding that chat's open sockets. See ./realtime. */
   readonly CHAT_ROOMS: DurableObjectNamespace<ChatRoomDO>;
+  /** One Durable Object per document of the collaborative editor, named `<repository id>/<path>`. See ./collab. */
+  readonly COLLAB_DOCUMENTS: DurableObjectNamespace<CollabDocumentDO>;
   /** Edge rate limit for requests forwarded to apps/api. Optional so tests and local runs without the binding still work. */
   readonly API_RATE_LIMIT?: RateLimit | undefined;
   /**

@@ -3,6 +3,7 @@
 export { WorktreeMutex, SwarmFlowState, RealtimeRoom } from '@galelight/adapter-cloudflare';
 export { BillingGuardDurableObject } from '../src/billing/billing-guard';
 export { GatewayKvEntry } from '../src/kv/gateway-kv-entry';
+export { CollabDocumentDO } from '../src/collab/collab-document.do';
 
 export default {
   fetch(): Response {
