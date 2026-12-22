@@ -15,6 +15,7 @@ import { sessionSecret, startSession, unconfigured } from '../auth/session-issue
 import { signupRoutes } from './signup';
 import { onboardingRoutes } from './onboarding';
 import { recoveryRoutes } from './recovery';
+import { hostedSignInRoutes } from './hosted-sign-in';
 
 /**
  * Dashboard sign-up and sign-in. Both are public, since they are how a caller gets a session. Sign-up provisions
@@ -28,6 +29,8 @@ export const authRoutes = new Hono<AppEnv>();
 authRoutes.route('/signup', signupRoutes);
 authRoutes.route('/onboarding', onboardingRoutes);
 authRoutes.route('/recovery', recoveryRoutes);
+// Passkey and GitHub sign-in: `/passkey/verify` and `/github/exchange`. See ./hosted-sign-in.ts.
+authRoutes.route('/', hostedSignInRoutes);
 
 authRoutes.post('/register', async (c) => {
   const secret = sessionSecret(c);
