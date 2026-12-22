@@ -556,16 +556,37 @@ app.post('/api/admin/billing/repair-negative', async (c) => {
 // and MCP. Those requests are forwarded, unchanged, to the one apps/api container instance. `/internal` is the
 // gateway's own container-facing surface, and `/api/admin` is operator-only. Neither is ever forwarded.
 const NEVER_FORWARDED = /^\/+(?:internal|api\/admin)(?:\/|$)/i;
+/** The prefix of the `gitvise-internal-v1` signature headers. Only the gateway's own calls to the container carry them. */
+const INTERNAL_HEADER_PREFIX = 'x-gitvise-internal-';
+
+/**
+ * True when a path must not reach apps/api through the fallback. apps/api decodes the path before it matches a
+ * route, so `/%69nternal/...` names the same route as `/internal/...`. The path is therefore tested as sent and as
+ * decoded. A path that does not decode is refused, because the gateway cannot tell what apps/api would make of it.
+ */
+function neverForwarded(pathname: string): boolean {
+  if (NEVER_FORWARDED.test(pathname)) return true;
+  try {
+    return NEVER_FORWARDED.test(decodeURIComponent(pathname));
+  } catch {
+    return true;
+  }
+}
 
 app.all('*', async (c) => {
   const incoming = new URL(c.req.url);
-  if (NEVER_FORWARDED.test(incoming.pathname)) {
+  if (neverForwarded(incoming.pathname)) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404);
   }
   if (c.env.GitViseApiContainer === undefined) return unconfigured(c, 'the apps/api container is not bound');
 
   const headers = new Headers(c.req.raw.headers);
   headers.delete('host');
+  // An internal signature is the gateway's word to the container. The gateway signs those calls itself and sends
+  // them straight to the container, never through this fallback, so nothing a caller sends under that prefix is kept.
+  for (const name of [...headers.keys()]) {
+    if (name.toLowerCase().startsWith(INTERNAL_HEADER_PREFIX)) headers.delete(name);
+  }
   headers.set('x-forwarded-host', incoming.host);
   headers.set('x-forwarded-proto', incoming.protocol.replace(':', ''));
   // The timer has validated the caller's trace ID (or made a new one). apps/api gets that exact value, so its logs and

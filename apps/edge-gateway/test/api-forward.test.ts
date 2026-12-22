@@ -81,6 +81,86 @@ describe('apps/api is the fallback for paths the gateway does not own', () => {
     expect(seen).toHaveLength(0);
   });
 
+  // apps/api decodes the path and matches it without regard to case, so each of these names a route there.
+  it.each([
+    '/%69nternal/auth/passkey/verify',
+    '/%49NTERNAL/auth/passkey/verify',
+    '/intern%61l/auth/passkey/verify',
+    '/internal%2Fauth/passkey/verify',
+    '/%2Finternal/auth/passkey/verify',
+    '//%69nternal/auth/passkey/verify',
+    '/%69nternal',
+    '/INTERNAL/auth/passkey/verify',
+    '/Internal/auth/passkey/verify',
+    '/%61pi/admin/reconcile',
+    '/api/%61dmin/reconcile',
+    '/api%2fadmin/reconcile',
+    '/API/Admin/reconcile',
+  ])('never forwards %s, however the path is spelled', async (path) => {
+    const seen: Forwarded[] = [];
+    const response = await app.request(
+      `${ORIGIN}${path}`,
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{}' },
+      httpEnv({ GitViseApiContainer: namespaceRecording(seen) }),
+    );
+    expect(response.status).toBeGreaterThanOrEqual(400);
+    expect(response.status).toBeLessThan(500);
+    expect(seen).toHaveLength(0);
+  });
+
+  it.each(['/api/v1/%zz/issues', '/owner/%E0%A4%A.git/info/refs', '/100%'])(
+    'refuses %s, a path that does not decode, rather than guess what apps/api would make of it',
+    async (path) => {
+      const seen: Forwarded[] = [];
+      const response = await app.request(`${ORIGIN}${path}`, {}, httpEnv({ GitViseApiContainer: namespaceRecording(seen) }));
+      expect(response.status).toBe(404);
+      expect(seen).toHaveLength(0);
+    },
+  );
+
+  it('still forwards a path that only mentions internal or admin further in, or has encoded characters', async () => {
+    const seen: Forwarded[] = [];
+    for (const path of ['/api/v1/internal', '/internals/x', '/owner/internal.git/info/refs', '/api/administrators', '/api/v1/search/a%20b%2Fc']) {
+      const response = await app.request(`${ORIGIN}${path}`, {}, httpEnv({ GitViseApiContainer: namespaceRecording(seen) }));
+      expect(response.status).toBe(201);
+    }
+    expect(seen.map((call) => new URL(call.url).pathname)).toEqual([
+      '/api/v1/internal',
+      '/internals/x',
+      '/owner/internal.git/info/refs',
+      '/api/administrators',
+      '/api/v1/search/a%20b%2Fc',
+    ]);
+  });
+
+  it('removes every x-gitvise-internal-* header a caller sends, so only the gateway can sign an internal call', async () => {
+    const seen: Forwarded[] = [];
+    const response = await app.request(
+      `${ORIGIN}/api/v1/repositories/r1/issues`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          'x-gitvise-internal-signature': 'a'.repeat(64),
+          'x-gitvise-internal-timestamp': String(Date.now()),
+          'x-gitvise-internal-nonce': 'gw-00000000-0000-4000-8000-000000000000',
+          'x-gitvise-internal-content-sha256': 'b'.repeat(64),
+          'X-GitVise-Internal-Anything-Else': '1',
+          'x-request-note': 'kept',
+        },
+        body: '{"title":"bug"}',
+      },
+      httpEnv({ GitViseApiContainer: namespaceRecording(seen) }),
+    );
+
+    expect(response.status).toBe(201);
+    expect(seen).toHaveLength(1);
+    const names = [...seen[0]!.headers.keys()];
+    expect(names.filter((name) => name.startsWith('x-gitvise-internal-'))).toEqual([]);
+    expect(seen[0]?.headers.get('x-request-note')).toBe('kept');
+    expect(seen[0]?.headers.get('content-type')).toBe('application/json');
+  });
+
   it('answers 503 rather than failing when the container binding is absent', async () => {
     const response = await app.request(`${ORIGIN}/api/v1/repositories`, {}, httpEnv());
     expect(response.status).toBe(503);
