@@ -92,7 +92,7 @@ export function agentRouter(options: AgentRouterOptions) {
     return {
       request: {
         ...request,
-        messages: instructed(request.messages, agentPromptSuffix(config)),
+        messages: instructed(request.messages, agentPromptSuffix(config, { spoken: request.spoken === true })),
         // A saved setting decides. With none saved, what the caller asked for stands.
         temperature: row === null ? (request.temperature ?? config.temperature) : config.temperature,
         maxOutputTokens: row === null ? (request.maxOutputTokens ?? config.maxTokens) : config.maxTokens,
@@ -127,6 +127,7 @@ function stored(row: ConfigRow): StoredAgentConfig {
 }
 
 function instructed(messages: readonly InferenceMessage[], suffix: string): InferenceMessage[] {
+  if (suffix === '') return [...messages];
   const at = messages.findIndex((message) => message.role === 'system');
   if (at === -1) return [{ role: 'system', content: suffix }, ...messages];
   return messages.map((message, index) => (index === at ? { ...message, content: `${message.content}\n\n${suffix}` } : message));

@@ -98,8 +98,9 @@ function harness(options: { fail?: string; reply?: () => Response; enforced?: bo
   return { metered, workers, outbound, recorded, tierCalls: () => tierCalls };
 }
 
-function call(memberId?: string): InferenceRequest {
+function call(memberId?: string, extra: { spoken?: boolean } = {}): InferenceRequest {
   return inferenceRequestOf({
+    ...extra,
     requestId: uniqueId('req'),
     tier: 'worker-7b',
     messages: [
@@ -123,6 +124,21 @@ async function text(stream: ReadableStream<InferenceEvent>): Promise<string> {
 }
 
 describe('the model and instructions saved for a teammate', () => {
+  it('keeps the chat voice out of a call that writes files or JSON', async () => {
+    const orgId = await workspace();
+    await saveAgent(orgId, 'devon', OSS);
+    const { metered, workers } = harness();
+    const principal = { orgId, userId: 'user-1' };
+
+    await text(await metered.open(call('devon'), principal));
+    await text(await metered.open(call('devon', { spoken: true }), principal));
+
+    const [written, spoken] = workers.map((w) => w.request.messages[0]?.content);
+    expect(written).toBe('You are building.\n\nAlways answer in French.');
+    expect(spoken).toContain('sprint channel');
+    expect(spoken).toContain('Always answer in French.');
+  });
+
   it('answer that teammate’s call, and not another’s', async () => {
     const orgId = await workspace();
     await saveAgent(orgId, 'devon', OSS);

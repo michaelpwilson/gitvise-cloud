@@ -142,6 +142,7 @@ export function inferenceRequestOf(value: unknown, readCharge = false): MeteredI
     billing,
     // Whose saved model and instructions the call runs on. The model itself is never taken from the caller.
     ...(body['memberId'] === undefined ? {} : { memberId: memberOf(body['memberId']) }),
+    ...(body['spoken'] === true ? { spoken: true } : {}),
     ...(body['maxOutputTokens'] === undefined
       ? {}
       : { maxOutputTokens: intField(body['maxOutputTokens'], 'maxOutputTokens', 1, 1_000_000) }),
