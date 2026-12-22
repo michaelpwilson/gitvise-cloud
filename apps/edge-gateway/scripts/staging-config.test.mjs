@@ -172,7 +172,14 @@ test('the production preview host has no address until the owner gives it one, a
   assert.deepEqual(previewHost.services, [{ binding: 'PREVIEWS', service: production.name, entrypoint: 'PreviewHostEntry' }]);
 });
 
-test('the committed staging.resources.json does not turn pull request previews on', () => {
+// Previews ship in v0.1.0 and run on staging. Production stays off: its settings are held empty by their own test.
+test('the committed staging.resources.json turns pull request previews on for staging only', () => {
   const committed = JSON.parse(readFileSync(new URL('../staging.resources.json', import.meta.url), 'utf8'));
-  assert.notEqual(committed.pullRequestPreviews, true);
+  assert.equal(committed.pullRequestPreviews, true);
+});
+
+test('the API container has room for a replacement while the one it replaces is still running', () => {
+  // With one slot, a container left over from before a rename or a rollout can hold it, and every request answers 503.
+  const api = stagingConfigOf(production, resources).containers.find((container) => container.class_name === 'GitViseApiContainer');
+  assert.equal(api.max_instances, 2);
 });
