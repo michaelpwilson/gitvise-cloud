@@ -47,7 +47,6 @@ async function fundedOrg(amountPence = 10_000): Promise<string> {
 function harness(reply: string, queue: RecordingQueue) {
   const metered = new MeteredInferenceDecorator({
     inner: modelReplying(reply),
-    guards: testEnv.BILLING_GUARD,
     externalFallbackConfigured: false,
     describeModel: () => 'test-model',
   });

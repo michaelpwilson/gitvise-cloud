@@ -1,0 +1,268 @@
+import { GalelightError } from '@galelight/core';
+import {
+  MAX_TEAM_SEATS,
+  MICRO_USD_PER_USD,
+  TEAM_SEAT_MICRO_PER_MONTH,
+  USAGE_CREDITS_NAME,
+  teamEntitled,
+  topUpAmountMicro,
+  type UsageCreditsStore,
+} from '@galelight/usage-credits';
+import { stringField, stripeRequest, type StripeObject } from './stripe';
+import type { StripeAccess } from './stripe-access';
+
+/**
+ * Buying Galelight Usage Credits and Team seats through Stripe Checkout.
+ *
+ * A top-up writes our own order first, then asks Stripe for a Checkout Session for exactly that amount, with no
+ * surcharge. Nothing here adds credit: only the verified webhook does (./credit-events.ts), and it checks the payment
+ * against the order written here. A Team is a Stripe Billing subscription of $15 a seat a month; its state is also
+ * written only from webhooks.
+ *
+ * Prices are sent inline (`price_data`), so no Stripe product or price has to exist before the first checkout.
+ */
+
+type ReadyStripe = Extract<StripeAccess, { ok: true }>;
+type Params = [string, string][];
+
+const MICRO_PER_CENT = MICRO_USD_PER_USD / 100;
+
+export interface CheckoutStarted {
+  readonly sessionId: string;
+  readonly url: string;
+}
+
+function sessionOf(object: StripeObject): CheckoutStarted {
+  const sessionId = stringField(object, 'id');
+  const url = stringField(object, 'url');
+  if (sessionId === undefined || url === undefined) {
+    throw new GalelightError('UPSTREAM_FAILURE', 'Stripe returned a checkout session without an id or url');
+  }
+  return { sessionId, url };
+}
+
+function returnUrls(stripe: ReadyStripe, outcome: string): Params {
+  const base = stripe.returnUrl.replace(/\/+$/, '');
+  return [
+    ['success_url', `${base}/settings/billing?billing=${outcome}`],
+    ['cancel_url', `${base}/settings/billing?billing=cancelled`],
+  ];
+}
+
+export interface TopUpInput {
+  readonly db: D1Database;
+  readonly store: UsageCreditsStore;
+  readonly stripe: ReadyStripe;
+  readonly orgId: string;
+  readonly userId: string;
+  /** Whole dollars, as the caller sent it. Checked here: the server enforces the $5 minimum. */
+  readonly amountUsd: unknown;
+  readonly now: number;
+}
+
+/**
+ * Starts a top-up. The order row is the record the webhook checks the payment against: the wallet is the caller's
+ * organization's, taken from their credential, never from the request body.
+ */
+export async function startTopUp(input: TopUpInput): Promise<CheckoutStarted & { readonly orderId: string; readonly amountMicro: number }> {
+  let amountMicro: number;
+  try {
+    amountMicro = topUpAmountMicro(input.amountUsd);
+  } catch (error) {
+    throw new GalelightError('INVALID_REQUEST', error instanceof Error ? error.message : 'the amount is not valid');
+  }
+  const wallet = await input.store.ensureWallet('org', input.orgId);
+  const orderId = `ord_${crypto.randomUUID().replace(/-/g, '')}`;
+  await input.db
+    .prepare(
+      `INSERT INTO credit_orders (id, wallet_id, org_id, user_id, provider, amount_micro, currency, status, created_at)
+       VALUES (?1, ?2, ?3, ?4, 'stripe', ?5, 'usd', 'pending', ?6)`,
+    )
+    .bind(orderId, wallet.id, input.orgId, input.userId, amountMicro, input.now)
+    .run();
+
+  const customer = await stripeCustomerOf(input.db, input.orgId);
+  const params: Params = [
+    ['mode', 'payment'],
+    ...returnUrls(input.stripe, 'topup'),
+    ['client_reference_id', orderId],
+    ['line_items[0][quantity]', '1'],
+    ['line_items[0][price_data][currency]', 'usd'],
+    // The amount paid is the amount credited: no fee line, no card surcharge.
+    ['line_items[0][price_data][unit_amount]', String(amountMicro / MICRO_PER_CENT)],
+    ['line_items[0][price_data][product_data][name]', USAGE_CREDITS_NAME],
+    ['metadata[kind]', 'usage_credits_topup'],
+    ['metadata[orderId]', orderId],
+    ['metadata[orgId]', input.orgId],
+    ['payment_intent_data[metadata][kind]', 'usage_credits_topup'],
+    ['payment_intent_data[metadata][orderId]', orderId],
+    ['payment_intent_data[metadata][orgId]', input.orgId],
+    ...(customer === null ? [] : ([['customer', customer]] as Params)),
+  ];
+  const session = sessionOf(
+    await stripeRequest(input.stripe.secretKey, 'POST', '/checkout/sessions', params, input.stripe.fetchImpl, `topup:${orderId}`),
+  );
+  await input.db.prepare('UPDATE credit_orders SET provider_session_id = ?1 WHERE id = ?2').bind(session.sessionId, orderId).run();
+  return { ...session, orderId, amountMicro };
+}
+
+export interface TeamRow {
+  readonly org_id: string;
+  readonly stripe_customer_id: string | null;
+  readonly stripe_subscription_id: string;
+  readonly status: string;
+  readonly seats: number;
+  readonly current_period_end: number | null;
+  readonly cancel_at_period_end: number;
+  readonly past_due_since: number | null;
+  readonly event_created: number;
+}
+
+export async function findTeam(db: D1Database, orgId: string): Promise<TeamRow | null> {
+  return db
+    .prepare(
+      `SELECT org_id, stripe_customer_id, stripe_subscription_id, status, seats, current_period_end,
+              cancel_at_period_end, past_due_since, event_created
+         FROM team_subscriptions WHERE org_id = ?1`,
+    )
+    .bind(orgId)
+    .first<TeamRow>();
+}
+
+/** Whether the organization has a Team now. SSO and the 10 GB of storage follow this. */
+export function hasTeam(team: TeamRow | null, now: number): boolean {
+  return teamEntitled(team === null ? null : { status: team.status, pastDueSince: team.past_due_since }, now);
+}
+
+/** A Team that Stripe may still bill or revive: a new checkout would make a second subscription. */
+function teamOpen(team: TeamRow | null): boolean {
+  return team !== null && !['canceled', 'incomplete_expired'].includes(team.status);
+}
+
+async function stripeCustomerOf(db: D1Database, orgId: string): Promise<string | null> {
+  const row = await db.prepare('SELECT stripe_customer_id FROM organizations WHERE id = ?1').bind(orgId).first<{ stripe_customer_id: string | null }>();
+  return row?.stripe_customer_id ?? null;
+}
+
+export function teamSeats(value: unknown): number {
+  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > MAX_TEAM_SEATS) {
+    throw new GalelightError('INVALID_REQUEST', `seats must be a whole number from 1 to ${MAX_TEAM_SEATS}`);
+  }
+  return value;
+}
+
+export interface TeamCheckoutInput {
+  readonly db: D1Database;
+  readonly stripe: ReadyStripe;
+  readonly orgId: string;
+  readonly userId: string;
+  readonly seats: unknown;
+  /** A Stripe price id for one seat a month. Empty sends the $15 price inline. */
+  readonly seatPriceId?: string | undefined;
+}
+
+/**
+ * Starts a Team subscription: $15 a seat a month, charged by Stripe Billing and never taken from Usage Credits. A
+ * personal account cannot be a Team (a Team is an organization that shares one balance), and an organization with a
+ * Team changes its seats instead of buying a second one.
+ */
+export async function startTeamCheckout(input: TeamCheckoutInput): Promise<CheckoutStarted & { readonly seats: number }> {
+  const seats = teamSeats(input.seats);
+  const org = await input.db
+    .prepare('SELECT is_personal, stripe_customer_id FROM organizations WHERE id = ?1')
+    .bind(input.orgId)
+    .first<{ is_personal: number; stripe_customer_id: string | null }>();
+  if (org === null) throw new GalelightError('NOT_FOUND', 'no such organization');
+  if (org.is_personal === 1) {
+    throw new GalelightError('INVALID_STATE', 'a personal account cannot be a Team: create an organization first');
+  }
+  if (teamOpen(await findTeam(input.db, input.orgId))) {
+    throw new GalelightError('CONFLICT', 'this organization already has a Team: change its seats instead');
+  }
+  const priceId = (input.seatPriceId ?? '').trim();
+  const price: Params =
+    priceId !== ''
+      ? [['line_items[0][price]', priceId]]
+      : [
+          ['line_items[0][price_data][currency]', 'usd'],
+          ['line_items[0][price_data][unit_amount]', String(TEAM_SEAT_MICRO_PER_MONTH / MICRO_PER_CENT)],
+          ['line_items[0][price_data][recurring][interval]', 'month'],
+          ['line_items[0][price_data][product_data][name]', 'Galelight Teams seat'],
+        ];
+  const params: Params = [
+    ['mode', 'subscription'],
+    ...returnUrls(input.stripe, 'team'),
+    ['client_reference_id', input.orgId],
+    ['line_items[0][quantity]', String(seats)],
+    ...price,
+    ['metadata[kind]', 'team'],
+    ['metadata[orgId]', input.orgId],
+    ['metadata[seats]', String(seats)],
+    // The subscription carries the organization too, so its own events say whose Team they are about.
+    ['subscription_data[metadata][kind]', 'team'],
+    ['subscription_data[metadata][orgId]', input.orgId],
+    ...(org.stripe_customer_id === null ? [] : ([['customer', org.stripe_customer_id]] as Params)),
+  ];
+  const session = sessionOf(await stripeRequest(input.stripe.secretKey, 'POST', '/checkout/sessions', params, input.stripe.fetchImpl));
+  return { ...session, seats };
+}
+
+/**
+ * Changes the seat count on the organization's Team. Stripe is changed first and prorates the difference; the local
+ * row follows from the `customer.subscription.updated` webhook, so it never claims seats Stripe did not apply.
+ */
+export async function changeTeamSeats(input: {
+  readonly db: D1Database;
+  readonly stripe: ReadyStripe;
+  readonly orgId: string;
+  readonly seats: unknown;
+}): Promise<{ readonly seats: number }> {
+  const seats = teamSeats(input.seats);
+  const team = await findTeam(input.db, input.orgId);
+  if (team === null || !['active', 'trialing', 'past_due'].includes(team.status)) {
+    throw new GalelightError('INVALID_STATE', 'there is no Team subscription to change');
+  }
+  const { secretKey, fetchImpl } = input.stripe;
+  const id = encodeURIComponent(team.stripe_subscription_id);
+  const subscription = await stripeRequest(secretKey, 'GET', `/subscriptions/${id}`, [], fetchImpl);
+  const itemId = firstItem(subscription)?.['id'];
+  if (typeof itemId !== 'string') throw new GalelightError('UPSTREAM_FAILURE', 'Stripe returned a subscription without a line item');
+  await stripeRequest(
+    secretKey,
+    'POST',
+    `/subscriptions/${id}`,
+    [
+      ['items[0][id]', itemId],
+      ['items[0][quantity]', String(seats)],
+      ['proration_behavior', 'create_prorations'],
+    ],
+    fetchImpl,
+  );
+  return { seats };
+}
+
+/** A link to Stripe's customer portal, where the payer updates a card, sees invoices or cancels the Team. */
+export async function startPortal(input: { readonly db: D1Database; readonly stripe: ReadyStripe; readonly orgId: string }): Promise<{ readonly url: string }> {
+  const customer = await stripeCustomerOf(input.db, input.orgId);
+  if (customer === null) throw new GalelightError('INVALID_STATE', 'this organization has not paid for anything yet');
+  const session = await stripeRequest(
+    input.stripe.secretKey,
+    'POST',
+    '/billing_portal/sessions',
+    [
+      ['customer', customer],
+      ['return_url', `${input.stripe.returnUrl.replace(/\/+$/, '')}/settings/billing`],
+    ],
+    input.stripe.fetchImpl,
+  );
+  const url = stringField(session, 'url');
+  if (url === undefined) throw new GalelightError('UPSTREAM_FAILURE', 'Stripe returned a portal session without a url');
+  return { url };
+}
+
+/** The first line item of a subscription object: its quantity is the seat count. */
+export function firstItem(subscription: StripeObject): StripeObject | undefined {
+  const items = subscription['items'] as { data?: unknown } | undefined;
+  const first = Array.isArray(items?.data) ? (items.data[0] as unknown) : undefined;
+  return typeof first === 'object' && first !== null ? (first as StripeObject) : undefined;
+}

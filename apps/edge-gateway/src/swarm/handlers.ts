@@ -9,7 +9,6 @@ import {
 import { NonRetryableTaskError, type SwarmTaskHandler, type SwarmTaskMessage } from '@galelight/adapter-cloudflare';
 import { SANDBOX_CAPACITY, SANDBOX_IMAGE, type EdgeServices } from '../composition';
 import type { MeteredInferenceDecorator } from '../billing/metered-inference';
-import { CreditExhaustedError } from '../billing/errors';
 import { UsageCreditsRefusal } from '@galelight/usage-credits';
 import { commitPatch } from './commit-patch';
 import { childFlowFor, MAX_PATCH_CHARS, parsePlanText, PLAN_SCHEMA, rejectInvalidFlow, validatePlan } from './plan-dag';
@@ -184,7 +183,6 @@ async function complete(
     );
   } catch (error) {
     // Out of credit does not clear by retrying, so it fails the step at once rather than burning attempts.
-    if (error instanceof CreditExhaustedError) throw new NonRetryableTaskError('organisation has no remaining credit');
     if (error instanceof UsageCreditsRefusal) throw new NonRetryableTaskError(`${error.code}: ${error.message}`);
     throw error;
   }

@@ -7,9 +7,6 @@ import {
   type InferenceTier,
 } from '@galelight/core';
 import { DEFAULT_FALLBACK_ABOVE_TOKENS, estimateTokens, type MeteredTokenUsage } from '@galelight/adapter-cloudflare';
-import type { BillingGuardDurableObject } from './billing-guard';
-import { CreditExhaustedError } from './errors';
-import { costPence, EXTERNAL_FALLBACK_RATE_PENCE_PER_MILLION_TOKENS, MODEL_RATE_PENCE_PER_MILLION_TOKENS } from './plans';
 import type { UsageRecord } from './usage';
 import { promptChargeFor, reportedUsage, type PromptCharge, type PromptCredits, type PromptHold } from './usage-credits';
 
@@ -17,9 +14,8 @@ export type { UsageRecord } from './usage';
 
 /** Output allowance assumed when a request does not set `maxOutputTokens`. Matches the largest tier. */
 const DEFAULT_OUTPUT_ALLOWANCE_TOKENS = 8_192;
-/** Embeddings are billed at the cheapest tier's rate. Changing this is a pricing decision, not a code fix. */
+/** Embedding has no tier of its own. Its usage row names the cheapest tier, and the embedding model's id. */
 const EMBEDDING_BILLING_TIER: InferenceTier = 'fast-3b';
-const EMBEDDING_RATE_PENCE_PER_MILLION_TOKENS = MODEL_RATE_PENCE_PER_MILLION_TOKENS[EMBEDDING_BILLING_TIER];
 
 export interface InferencePrincipal {
   readonly orgId: string;
@@ -27,12 +23,7 @@ export interface InferencePrincipal {
 }
 
 export interface MeterOptions {
-  /**
-   * `cap` refuses when the prepaid pence wallet is empty. No route asks for it now.
-   * `meter` records the cost and still runs Workers AI. The API container and swarm use it: Cloudflare bills the
-   * platform account (neurons, then postpaid), and the workspace plan quota is the customer limit. An external
-   * fallback stays capped, because that spend is not Workers AI.
-   */
+  /** Kept for callers written before Usage Credits. It changes nothing: the pence wallet it chose between is retired. */
   readonly wallet?: 'cap' | 'meter';
   /**
    * What the call is charged as in Usage Credits, when they are enforced: a Swarm step's `run_id:step_number`.
@@ -44,7 +35,6 @@ export interface MeterOptions {
 export interface MeteredInferenceOptions {
   /** The raw Workers AI (or other) adapter. Only the decorator may call its `stream`. */
   readonly inner: InferencePort;
-  readonly guards: DurableObjectNamespace<BillingGuardDurableObject>;
   /** Whether an external fallback is configured. Without one, architect-30b over the threshold is refused upstream. */
   readonly externalFallbackConfigured: boolean;
   readonly fallbackAboveTokens?: number | undefined;
@@ -52,14 +42,11 @@ export interface MeteredInferenceOptions {
   readonly describeModel: (tier: InferenceTier, external: boolean) => string;
   /** Embedding model id, stored on the usage row for audit. Empty when embedding is not configured. */
   readonly embeddingModel?: string | undefined;
-  /**
-   * Writes the usage row to D1. Called once per settlement, after the debit. If it throws, the record stays in the
-   * guard's outbox and the scheduled reconciliation writes it later.
-   */
+  /** Writes the call's usage row (who, which model, how many tokens) to D1. Called once per call. */
   readonly onSettled?: ((record: UsageRecord) => Promise<void> | void) | undefined;
   /**
    * Galelight Usage Credits, when `USAGE_CREDITS_ENFORCED` is on. Every call then reserves a hold in D1 before the
-   * provider is called and settles the exact charge after. Undefined keeps the behaviour above and nothing else.
+   * provider is called and settles the exact charge after. Undefined means calls are recorded and not charged.
    */
   readonly credits?: PromptCredits | undefined;
 }
@@ -67,12 +54,12 @@ export interface MeteredInferenceOptions {
 /**
  * Wraps the inference adapter so every call is metered.
  *
- * Per call: `reserve` a hold (throws `CreditExhaustedError` if none is available), stream from the inner
- * adapter, and on the final `usage` event settle the actual cost once. Settlement is idempotent on the
- * request id, so a retried request never debits twice. Use `open`, never the inner adapter directly.
+ * Per call: stream from the inner adapter and, when it ends, write one usage row. The row is keyed by the request
+ * id, so a retried request is recorded once. Use `open`, never the inner adapter directly.
  *
- * With Usage Credits enforced, the hold in D1 comes first. A refusal there (`UsageCreditsRefusal`, 402) ends the
- * call before the provider or the pence guard is touched, whatever `wallet` says.
+ * With Usage Credits enforced, a hold in D1 comes first. A refusal there (`UsageCreditsRefusal`, 402) ends the call
+ * before the provider is touched, and the exact charge is settled when the provider reports what it used. The
+ * pound-and-pence wallet that used to be debited here is retired: no call reads or writes it.
  */
 export class MeteredInferenceDecorator {
   private readonly fallbackAbove: number;
@@ -99,11 +86,7 @@ export class MeteredInferenceDecorator {
     const promptTokens = estimateTokens(request.messages.map((message) => message.content).join('\n'));
     const external =
       request.tier === 'architect-30b' && this.options.externalFallbackConfigured && promptTokens > this.fallbackAbove;
-    const ratePence = external
-      ? EXTERNAL_FALLBACK_RATE_PENCE_PER_MILLION_TOKENS
-      : MODEL_RATE_PENCE_PER_MILLION_TOKENS[request.tier];
     const outputAllowance = request.maxOutputTokens ?? DEFAULT_OUTPUT_ALLOWANCE_TOKENS;
-    const estimatePence = costPence(promptTokens + outputAllowance, ratePence);
     const model = this.options.describeModel(request.tier, external);
 
     // Usage Credits first. A refusal throws here, so nothing below runs and the provider is never called.
@@ -118,23 +101,10 @@ export class MeteredInferenceDecorator {
       maxOutputTokens: outputAllowance,
     });
 
-    const guard = this.options.guards.getByName(principal.orgId);
     let upstream: ReadableStream<InferenceEvent>;
     try {
-      const hold = await guard.reserve({ requestId, estimatePence });
-      // An empty wallet blocks a capped caller and any external provider. Workers AI on a platform call is billed
-      // to the Cloudflare account, so the wallet is recorded and the call proceeds. With Usage Credits enforced the
-      // hold above is the limit, and the pence wallet only records.
-      if (!hold.ok && creditHold === undefined && (options.wallet !== 'meter' || external)) {
-        throw new CreditExhaustedError(hold.availablePence, request.tier, external ? 'external' : 'Workers AI');
-      }
-      try {
-        // With Usage Credits enforced the provider's output limit is always set, so the hold is the most it can cost.
-        upstream = this.options.inner.stream(creditHold === undefined ? request : { ...request, maxOutputTokens: outputAllowance });
-      } catch (error) {
-        await guard.release(requestId).catch(() => undefined);
-        throw error;
-      }
+      // With Usage Credits enforced the provider's output limit is always set, so the hold is the most it can cost.
+      upstream = this.options.inner.stream(creditHold === undefined ? request : { ...request, maxOutputTokens: outputAllowance });
     } catch (error) {
       if (creditHold !== undefined) await this.options.credits?.release(creditHold);
       throw error;
@@ -148,18 +118,14 @@ export class MeteredInferenceDecorator {
         tier: request.tier,
         model,
         promptEstimate: promptTokens,
-        ratePence,
       },
       creditHold,
     );
   }
 
   /**
-   * Metered embedding. Reserves an estimate, embeds, and settles the estimated token count once. An embedding call
-   * costs a fraction of a penny, and indexing a repository is hundreds of them, so the cost is settled exactly and
-   * the fraction carried: rounding each call up to a penny charged about thirty times the token cost. Embedding has
-   * no tier of its own, so it is billed at the cheapest tier's rate and the usage row records the embedding
-   * model id. A failed call releases its hold.
+   * Metered embedding. Embeds and writes one usage row with the estimated token count and the embedding model's id.
+   * A failed call releases its Usage Credits hold.
    */
   async embed(
     request: InferenceEmbeddingRequest,
@@ -169,7 +135,6 @@ export class MeteredInferenceDecorator {
     const requestId = request.requestId;
     if (request.inputs.length === 0) return [];
     const promptTokens = request.inputs.reduce((sum, input) => sum + estimateTokens(input), 0);
-    const ratePence = EMBEDDING_RATE_PENCE_PER_MILLION_TOKENS;
     const model = this.options.embeddingModel ?? 'unconfigured-embedding-model';
 
     // Usage Credits first, as in `open`. Indexing carries the 10% and no $0.10 fee, so the hold is part 1 of its key.
@@ -184,19 +149,9 @@ export class MeteredInferenceDecorator {
       maxOutputTokens: 0,
     });
 
-    const guard = this.options.guards.getByName(principal.orgId);
     let vectors: readonly (readonly number[])[];
     try {
-      const hold = await guard.reserve({ requestId, estimatePence: costPence(promptTokens, ratePence) });
-      if (!hold.ok && creditHold === undefined && options.wallet !== 'meter') {
-        throw new CreditExhaustedError(hold.availablePence, EMBEDDING_BILLING_TIER, 'Workers AI');
-      }
-      try {
-        vectors = await this.options.inner.embed(request);
-      } catch (error) {
-        await guard.release(requestId).catch(() => undefined);
-        throw error;
-      }
+      vectors = await this.options.inner.embed(request);
     } catch (error) {
       if (creditHold !== undefined) await this.options.credits?.release(creditHold);
       throw error;
@@ -209,19 +164,10 @@ export class MeteredInferenceDecorator {
       console.log(JSON.stringify({ event: 'usage_credits.usage_missing', kind: 'embedding', requestId, model, orgId: principal.orgId }));
     }
 
-    await this.settleCall(
-      guard,
-      {
-        requestId,
-        principal,
-        tier: EMBEDDING_BILLING_TIER,
-        model,
-        promptEstimate: promptTokens,
-        ratePence,
-      },
+    await this.recordCall(
+      { requestId, principal, tier: EMBEDDING_BILLING_TIER, model, promptEstimate: promptTokens },
       { promptTokens, completionTokens: 0, totalTokens: promptTokens },
       0,
-      true,
     );
     return vectors;
   }
@@ -234,12 +180,10 @@ export class MeteredInferenceDecorator {
       readonly tier: InferenceTier;
       readonly model: string;
       readonly promptEstimate: number;
-      readonly ratePence: number;
     },
     creditHold?: PromptHold,
   ): ReadableStream<InferenceEvent> {
     const reader = upstream.getReader();
-    const guard = this.options.guards.getByName(call.principal.orgId);
     let producedChars = 0;
     let producedOutput = false;
     let providerUsage: MeteredTokenUsage | undefined;
@@ -248,7 +192,7 @@ export class MeteredInferenceDecorator {
     // Settles once, whichever of usage, end, error, or cancel happens first.
     const settle = (failed = false): Promise<void> => {
       settlement ??= Promise.all([
-        this.settleCall(guard, call, providerUsage, producedChars),
+        this.recordCall(call, providerUsage, producedChars),
         this.settleCredits(creditHold, providerUsage, failed && !producedOutput),
       ]).then(() => undefined);
       return settlement;
@@ -311,50 +255,43 @@ export class MeteredInferenceDecorator {
     await credits.settle(hold, usage);
   }
 
-  private async settleCall(
-    guard: DurableObjectStub<BillingGuardDurableObject>,
+  /**
+   * Writes the call's usage row. It records tokens, never money: the pence columns it still fills are zero, because
+   * the wallet they described is retired. What a call cost is on the Usage Credits ledger.
+   */
+  private async recordCall(
     call: {
       readonly requestId: string;
       readonly principal: InferencePrincipal;
       readonly tier: InferenceTier;
       readonly model: string;
       readonly promptEstimate: number;
-      readonly ratePence: number;
     },
     providerUsage: { promptTokens: number; completionTokens: number; totalTokens: number } | undefined,
     producedChars: number,
-    /** Charge the exact token cost and carry the fraction, instead of rounding this call up to a penny. */
-    fractional = false,
   ): Promise<void> {
     // Without provider usage (cancel, or a stream that ended early), fall back to the same estimate the adapter uses.
     const promptTokens = providerUsage?.promptTokens ?? call.promptEstimate;
     const completionTokens = providerUsage?.completionTokens ?? Math.ceil(producedChars / 3);
-    const totalTokens = providerUsage?.totalTokens ?? promptTokens + completionTokens;
-    const actualPence = costPence(totalTokens, call.ratePence);
-
     try {
-      const record = await guard.settle({
+      await this.options.onSettled?.({
         requestId: call.requestId,
-        actualPence,
-        // The rate is pence per million tokens, so tokens times rate is the cost in millionths of a penny.
-        ...(fractional ? { actualMicroPence: totalTokens * call.ratePence } : {}),
-        usage: {
-          orgId: call.principal.orgId,
-          userId: call.principal.userId,
-          tier: call.tier,
-          model: call.model,
-          promptTokens,
-          completionTokens,
-        },
+        orgId: call.principal.orgId,
+        userId: call.principal.userId,
+        tier: call.tier,
+        model: call.model,
+        promptTokens,
+        completionTokens,
+        costPence: 0,
+        monthlyDebitPence: 0,
+        topupDebitPence: 0,
+        monthlyPenceAfter: 0,
+        topupPenceAfter: 0,
+        duplicate: false,
       });
-      await this.options.onSettled?.(record);
-      // Acknowledge only a fresh record. A replay has no pending write of its own, and acknowledging on it could
-      // remove an outbox row that the original settlement still needs.
-      if (!record.duplicate) await guard.ackUsage(record.requestId);
     } catch (error) {
-      // The debit is the source of truth and the outbox keeps the usage row until D1 accepts it. Log the failure,
-      // and the scheduled reconciliation retries.
-      console.error(`billing settlement write failed for ${call.requestId}: ${error instanceof Error ? error.message : String(error)}`);
+      // The row is a record, not a charge. A failed write is logged and the call's answer is unaffected.
+      console.error(`usage row write failed for ${call.requestId}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
 }

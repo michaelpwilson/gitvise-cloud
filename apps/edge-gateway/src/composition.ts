@@ -88,11 +88,11 @@ export function createEdgeServices(env: GatewayEnv): EdgeServices {
 
   const metered = new MeteredInferenceDecorator({
     inner: rawInference,
-    guards: env.BILLING_GUARD,
     externalFallbackConfigured: fallback !== undefined,
     describeModel: (tier, external) => (external ? `external:${fallback?.model ?? ''}` : (models[tier] ?? tier)),
     embeddingModel,
-    onSettled: (record) => recordUsage(env.D1, record),
+    // The row only: the balances on `organizations` are the retired wallet's and are left alone.
+    onSettled: (record) => recordUsage(env.D1, record, { refreshMirror: false }),
     credits: usageCreditsEnforced(env) ? new PromptCredits(createUsageCreditsStore(env.D1)) : undefined,
   });
 
