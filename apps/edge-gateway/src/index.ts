@@ -8,6 +8,7 @@ import { createEdgeServices } from './composition';
 import type { GatewayEnv } from './env';
 import { createBaselineHandlers } from './swarm/handlers';
 import { createApiBuildHandlers } from './swarm/api-build-handler';
+import { expireTeamGrace } from './billing/credit-events';
 import { reconcileBilling } from './billing/reconcile';
 import { sweepUsageCredits, usageCreditsEnforced } from './billing/usage-credits';
 import { pruneExpiredSessions } from './auth/sessions';
@@ -110,6 +111,17 @@ export default {
         ),
       );
     }
+    // A Team whose failed payment has run past seven days gets no event at that moment, so the timer turns it off.
+    ctx.waitUntil(
+      expireTeamGrace(env.D1, Date.now()).then(
+        (ended) => {
+          if (ended > 0) console.log(JSON.stringify({ event: 'team.grace_ended', organizations: ended }));
+        },
+        (error: unknown) => {
+          console.error(`team grace check failed: ${error instanceof Error ? error.message : String(error)}`);
+        },
+      ),
+    );
     ctx.waitUntil(
       pruneExpiredSessions(env.D1).catch((error: unknown) => {
         console.error(`session pruning failed: ${error instanceof Error ? error.message : String(error)}`);
