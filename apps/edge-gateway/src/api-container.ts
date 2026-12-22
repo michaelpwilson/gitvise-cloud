@@ -67,11 +67,18 @@ const CONNECTION_CLOSED = 'connection closed unexpectedly';
 const MAX_REPLAY_BODY_BYTES = 1024 * 1024;
 const IDEMPOTENT_METHODS = new Set(['GET', 'HEAD', 'OPTIONS']);
 
+/** POSTs that write nothing: the notification socket ticket is only signed, never stored. */
+const SAFE_POST_PATHS = new Set(['/api/v1/notifications/socket']);
+
 function retryableRequest(request: Request): boolean {
   if (request.headers.get('upgrade') !== null) {
     return false;
   }
-  return IDEMPOTENT_METHODS.has(request.method.toUpperCase()) || request.headers.has('idempotency-key');
+  const method = request.method.toUpperCase();
+  if (method === 'POST' && SAFE_POST_PATHS.has(new URL(request.url).pathname)) {
+    return true;
+  }
+  return IDEMPOTENT_METHODS.has(method) || request.headers.has('idempotency-key');
 }
 
 /** A body can be replayed only when it is absent or small and sized up front. */
@@ -92,8 +99,8 @@ async function closedByContainer(outcome: Response | unknown): Promise<boolean> 
 
 /**
  * Sends the request, and sends it once more when the container connection closed unexpectedly (the container
- * restarted or crashed mid-request). Only idempotent requests are retried (GET, HEAD, OPTIONS, or any request
- * with an Idempotency-Key), never websocket upgrades, and only when the body can be replayed. A second failure
+ * restarted or crashed mid-request). Only idempotent requests are retried (GET, HEAD, OPTIONS, any request with
+ * an Idempotency-Key, or a POST in SAFE_POST_PATHS), never websocket upgrades, and only when the body can be replayed. A second failure
  * surfaces the original error. The log line carries only the method and path, never headers, tokens or bodies.
  */
 export async function fetchWithConnectionRetry(

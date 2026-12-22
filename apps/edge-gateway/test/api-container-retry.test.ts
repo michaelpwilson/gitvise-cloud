@@ -48,6 +48,13 @@ describe('fetchWithConnectionRetry', () => {
     expect(send).toHaveBeenCalledTimes(1);
   });
 
+  // It only signs a short-lived ticket, so sending it again changes nothing.
+  it('retries the notification socket ticket, a POST that writes nothing', async () => {
+    const { send, promise } = run(new Request('https://x.test/api/v1/notifications/socket', { method: 'POST' }), [closedResponse, ok]);
+    expect((await promise).status).toBe(200);
+    expect(send).toHaveBeenCalledTimes(2);
+  });
+
   it('does not retry websocket upgrades', async () => {
     const { send, promise } = run(new Request('https://x.test/a', { headers: { upgrade: 'websocket' } }), [closedResponse, ok]);
     await promise;
