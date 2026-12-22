@@ -12,10 +12,11 @@ import {
   type InferenceRequest,
   type InferenceTier,
   type InferenceToolSpec,
+  type TokenUsage,
   INFERENCE_TIERS,
 } from '@galelight/core';
 import { upstreamError } from '../shared/errors';
-import { readChunk, SseDataReader, singleEventBody, type ProviderUsage } from './sse';
+import { readChunk, SseDataReader, singleEventBody, toUsage, type ProviderUsage } from './sse';
 
 /**
  * Prompts estimated above this many tokens go to the external fallback, when one is configured.
@@ -88,7 +89,8 @@ type Route =
  * than answered without its tools.
  *
  * Every stream ends with exactly one `usage` event. Token counts come from the provider when it reports them,
- * and otherwise from a conservative character-based estimate.
+ * and otherwise from a conservative character-based estimate. An event with an estimated count is marked
+ * `estimated`, so billing can tell a provider's figures from a guess.
  */
 export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
   private readonly fetchImpl: typeof fetch;
@@ -189,7 +191,7 @@ export class CloudflareWorkersAiInferenceAdapter implements InferencePort {
           const produced = reply.text + reply.calls.map((call) => call.arguments).join('');
           pending.push({
             type: 'usage',
-            usage: meter(request.tier, undefined, promptTokens, produced),
+            usage: meter(request.tier, reply.usage, promptTokens, produced),
           });
         }
         const next = pending.shift();
@@ -381,6 +383,8 @@ export function estimateTokens(text: string): number {
 }
 
 interface WorkersAiToolReply {
+  /** The provider's token counts, when the reply carried them. */
+  readonly usage: ProviderUsage | undefined;
   readonly text: string;
   readonly calls: readonly { readonly id: string; readonly name: string; readonly arguments: string }[];
 }
@@ -393,6 +397,7 @@ function parseToolReply(result: unknown): WorkersAiToolReply {
   const body = (typeof result === 'object' && result !== null ? result : {}) as {
     response?: unknown;
     tool_calls?: unknown;
+    usage?: unknown;
   };
   const text = typeof body.response === 'string' ? body.response : '';
   const rawCalls = Array.isArray(body.tool_calls) ? body.tool_calls : [];
@@ -405,7 +410,7 @@ function parseToolReply(result: unknown): WorkersAiToolReply {
       typeof call.arguments === 'string' ? call.arguments : JSON.stringify(call.arguments ?? {});
     calls.push({ id: `call-${index}-${calls.length}`, name: call.name, arguments: args });
   });
-  return { text, calls };
+  return { text, calls, usage: toUsage(body.usage) };
 }
 
 /** Maps a port message to the chat shape Workers AI reads, keeping tool calls and tool results intact. */
@@ -440,18 +445,26 @@ function parseEmbeddings(result: unknown): number[][] {
   });
 }
 
+/**
+ * A usage event's counts. `estimated` is set when the provider did not report both the prompt and the completion
+ * count, so at least one figure is the character estimate. Billing charges only counts that are not estimated.
+ */
+export type MeteredTokenUsage = TokenUsage & { readonly estimated?: true };
+
 function meter(
   tier: InferenceTier,
   usage: ProviderUsage | undefined,
   promptEstimate: number,
   produced: string,
-): { tier: InferenceTier; promptTokens: number; completionTokens: number; totalTokens: number } {
+): MeteredTokenUsage {
   const promptTokens = usage?.promptTokens ?? promptEstimate;
   const completionTokens = usage?.completionTokens ?? estimateTokens(produced);
+  const reported = usage?.promptTokens !== undefined && usage.completionTokens !== undefined;
   return {
     tier,
     promptTokens,
     completionTokens,
     totalTokens: usage?.totalTokens ?? promptTokens + completionTokens,
+    ...(reported ? {} : { estimated: true as const }),
   };
 }

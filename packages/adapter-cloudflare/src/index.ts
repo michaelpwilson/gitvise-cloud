@@ -19,6 +19,7 @@ export {
   estimateTokens,
   type CloudflareInferenceOptions,
   type ExternalFallback,
+  type MeteredTokenUsage,
 } from './inference/cloudflare-workers-ai.adapter';
 
 // Queue consumer for swarm step messages.
