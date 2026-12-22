@@ -16,6 +16,10 @@ export type StripeObject = Record<string, unknown>;
 export interface StripeEvent {
   readonly id: string;
   readonly type: string;
+  /** When Stripe made the event, in seconds. Events are not delivered in order, so state keeps the newest. */
+  readonly created?: number | undefined;
+  /** True for an event from live mode. A test-mode deployment refuses it. */
+  readonly livemode?: boolean | undefined;
   readonly data: { readonly object: StripeObject };
 }
 
@@ -106,6 +110,12 @@ export async function createCheckoutSession(
   return { id: session.id, url: session.url };
 }
 
+/** Reads a whole-number field from a Stripe object, or `undefined` when it is absent or not a whole number. */
+export function integerField(object: StripeObject, key: string): number | undefined {
+  const value = object[key];
+  return typeof value === 'number' && Number.isSafeInteger(value) ? value : undefined;
+}
+
 /** Reads a string field from a Stripe object, or `undefined` when it is absent or not a string. */
 export function stringField(object: StripeObject, key: string): string | undefined {
   const value = object[key];
@@ -130,11 +140,14 @@ export async function stripeRequest(
   path: string,
   params: readonly (readonly [string, string])[] = [],
   fetchImpl: typeof fetch = fetch,
+  /** Sent as `Idempotency-Key` on a POST, so a retried call makes one object. Up to 255 characters. */
+  idempotencyKey?: string,
 ): Promise<StripeObject> {
   const encoded = new URLSearchParams(params as [string, string][]).toString();
   const url = method === 'GET' && encoded !== '' ? `${STRIPE_API_BASE}${path}?${encoded}` : `${STRIPE_API_BASE}${path}`;
   const headers: Record<string, string> = { authorization: `Bearer ${secretKey}` };
   if (method === 'POST') headers['content-type'] = 'application/x-www-form-urlencoded';
+  if (method === 'POST' && idempotencyKey !== undefined) headers['idempotency-key'] = idempotencyKey.slice(0, 255);
   const init: RequestInit = method === 'POST' ? { method, headers, body: encoded } : { method, headers };
   const response = await fetchImpl(url, init).catch((error: unknown) => {
     throw upstreamError('Stripe request failed', error);

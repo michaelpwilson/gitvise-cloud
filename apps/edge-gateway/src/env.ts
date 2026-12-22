@@ -138,6 +138,15 @@ export interface GatewayEnv extends GitViseBindings {
   readonly STRIPE_SECRET_KEY?: string | undefined;
   /** Secret. Signing secret for webhook endpoints (`whsec_...`). Without it, the webhook route refuses everything. */
   readonly STRIPE_WEBHOOK_SECRET?: string | undefined;
+  /**
+   * Plain var. Only the exact text `true` lets a live Stripe key or a live-mode webhook event through. Staging never
+   * sets it, so every Stripe path there is test mode only. See ./billing/stripe-access.ts.
+   */
+  readonly STRIPE_LIVE_MODE_ALLOWED?: string | undefined;
+  /** Optional price id for one Team seat a month. Empty sends the $15 price inline, so no Stripe price need exist. */
+  readonly STRIPE_PRICE_TEAM_SEAT?: string | undefined;
+  /** Test double for Stripe's API. Never set by Wrangler. */
+  readonly STRIPE_FETCHER?: { fetch: typeof fetch } | undefined;
   /** Price ids. Plain vars in wrangler.jsonc. Empty means that product cannot be purchased. */
   readonly STRIPE_PRICE_PRO?: string | undefined;
   readonly STRIPE_PRICE_BUSINESS_SEAT?: string | undefined;

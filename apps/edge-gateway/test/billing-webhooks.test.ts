@@ -206,7 +206,8 @@ describe('HTTP routes', () => {
 
   it('the webhook accepts a correctly signed event, applies it once, and acknowledges replays', async () => {
     const orgId = uniqueId('org');
-    const payload = JSON.stringify(topupCheckout(uniqueId('evt'), orgId));
+    // Stripe marks every event with its mode. One that does not say it is a test is refused as live.
+    const payload = JSON.stringify({ ...topupCheckout(uniqueId('evt'), orgId), livemode: false });
     const timestamp = Math.floor(Date.now() / 1000);
     const signedPost = async () => {
       const signature = await computeStripeSignature(WEBHOOK_SECRET, timestamp, payload);

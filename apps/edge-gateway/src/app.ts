@@ -25,7 +25,11 @@ import { applyStripeEvent, HANDLED_STRIPE_EVENTS } from './billing/webhooks';
 import { reconcileBilling } from './billing/reconcile';
 import { createCheckoutSession, verifyStripeSignature, type StripeEvent } from './billing/stripe';
 import { isPaidTier, PLANS, TOPUP_PACK, type PaidTier } from './billing/plans';
-import { changeSeats } from './billing/seats';
+import { applyUsageCreditsEvent, USAGE_CREDITS_STRIPE_EVENTS } from './billing/credit-events';
+import { creditRoutes } from './billing/credit-routes';
+import { billingStatus } from './billing/credit-status';
+import { liveModeAllowed, stripeWebhookSecret, BILLING_NOT_CONFIGURED, LIVE_MODE_REFUSED } from './billing/stripe-access';
+import { createUsageCreditsStore } from './billing/usage-credits';
 import { refuseCrossSiteWrite, requireOperator, requireOwner, requirePrincipal, resolvePrincipal } from './auth/principal';
 import { limitForwardedRequest, limitSignIn } from './rate-limit';
 import { CLIENT_ADDRESS_HEADER, FORWARDED_CLIENT_ADDRESS_HEADER, forwardedClientAddress } from './client-address';
@@ -453,19 +457,12 @@ app.post('/api/billing/checkout', requireOwner, async (c) => {
   return c.json({ sessionId: session.id, url: session.url }, 201);
 });
 
-// Seats on a Business or Enterprise subscription. Owners only, since this changes what the organisation pays.
-app.post('/api/billing/seats', requireOwner, async (c) => {
-  const { orgId } = c.get('principal');
-  const body = await readJson<{ seats?: unknown }>(c.req.raw);
-  const seats = seatCount(body.seats);
-  const secret = c.env.STRIPE_SECRET_KEY ?? '';
-  if (secret === '') return unconfigured(c, 'Stripe is not configured');
-  return c.json(await changeSeats({ db: c.env.D1, secretKey: secret, orgId, seats }));
-});
+// Usage Credits top-ups, Team seats and the customer portal: ./billing/credit-routes.ts.
+app.route('/api/billing', creditRoutes);
 
 app.post('/api/webhooks/stripe', async (c) => {
-  const secret = c.env.STRIPE_WEBHOOK_SECRET ?? '';
-  if (secret === '') return unconfigured(c, 'Stripe webhook secret is not configured');
+  const secret = stripeWebhookSecret(c.env);
+  if (secret === '') return unconfigured(c, BILLING_NOT_CONFIGURED);
 
   // The signature covers the exact bytes Stripe sent, so read the body as text and never re-serialise it.
   const payload = await c.req.text();
@@ -480,15 +477,28 @@ app.post('/api/webhooks/stripe', async (c) => {
   const event = parseStripeEvent(payload);
   if (event === undefined) return c.json({ error: { code: 'INVALID_REQUEST', message: 'malformed event' } }, 400);
 
+  // A live-mode event on a deployment that takes no real money is refused, loudly, so Stripe shows the failure.
+  if (event.livemode === true && !liveModeAllowed(c.env)) {
+    return c.json({ error: { code: 'LIVE_MODE_REFUSED', message: LIVE_MODE_REFUSED } }, 400);
+  }
+
   // Idempotency: an event that has already been applied is acknowledged, not applied twice.
   if (await hasSeenStripeEvent(c.env.D1, event.id)) return c.json({ received: true, duplicate: true });
-  if (!HANDLED_STRIPE_EVENTS.includes(event.type)) {
+  if (!HANDLED_STRIPE_EVENTS.includes(event.type) && !USAGE_CREDITS_STRIPE_EVENTS.includes(event.type)) {
     await markStripeEvent(c.env.D1, event.id, event.type);
     return c.json({ received: true, handled: false });
   }
 
   try {
-    await applyStripeEvent(event, { db: c.env.D1, guards: c.env.BILLING_GUARD });
+    // Usage Credits and Teams first. An event that is not theirs falls through to the handlers it had before.
+    const outcome = await applyUsageCreditsEvent(event, {
+      db: c.env.D1,
+      store: createUsageCreditsStore(c.env.D1),
+      now: Date.now(),
+    });
+    if (outcome === 'ignored' && HANDLED_STRIPE_EVENTS.includes(event.type)) {
+      await applyStripeEvent(event, { db: c.env.D1, guards: c.env.BILLING_GUARD });
+    }
   } catch (error) {
     // A non-2xx makes Stripe redeliver. The event is marked seen only after it applies cleanly.
     if (error instanceof RetryableWebhookError) {
@@ -502,24 +512,8 @@ app.post('/api/webhooks/stripe', async (c) => {
 
 app.get('/api/billing/status', async (c) => {
   const { orgId } = c.get('principal');
-  const [live, org] = await Promise.all([
-    c.env.BILLING_GUARD.getByName(orgId).status(),
-    findOrganization(c.env.D1, orgId),
-  ]);
-  return c.json({
-    orgId,
-    tier: org?.tier ?? 'none',
-    seats: org?.seats ?? 1,
-    samlSso: (org?.saml_sso_enabled ?? 0) === 1,
-    b4AuditLog: (org?.b4_audit_log_enabled ?? 0) === 1,
-    hardCap: live.hardCap,
-    balancePence: {
-      monthly: live.monthlyPence,
-      topup: live.topupPence,
-      held: live.heldPence,
-      available: live.availablePence,
-    },
-  });
+  const live = await c.env.BILLING_GUARD.getByName(orgId).status();
+  return c.json(await billingStatus(c.env.D1, orgId, live, Date.now()));
 });
 
 // Operator: internal jobs, authenticated with GATEWAY_API_TOKEN. Tenants cannot reach these.
@@ -727,7 +721,14 @@ function parseStripeEvent(payload: string): StripeEvent | undefined {
   if (typeof event.id !== 'string' || typeof event.type !== 'string') return undefined;
   const object = event.data?.object;
   if (typeof object !== 'object' || object === null) return undefined;
-  return { id: event.id, type: event.type, data: { object } };
+  return {
+    id: event.id,
+    type: event.type,
+    created: typeof event.created === 'number' && Number.isSafeInteger(event.created) ? event.created : undefined,
+    // Anything but an explicit `false` is treated as live, so an event that hides its mode is not trusted as a test.
+    livemode: event.livemode !== false,
+    data: { object },
+  };
 }
 
 /** Forwards realtime events to a WebSocket as JSON text. Ends the socket when the room stream ends. */
