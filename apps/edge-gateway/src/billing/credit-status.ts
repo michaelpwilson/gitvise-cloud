@@ -9,7 +9,6 @@ import {
   type CiUsage,
   type UsageNotice,
 } from '@galelight/usage-credits';
-import type { BillingStatus as LegacyPenceStatus } from './billing-guard';
 import { findTeam, hasTeam } from './credit-checkout';
 import { findOrganization } from './ledger';
 import { createUsageCreditsStore } from './usage-credits';
@@ -107,26 +106,39 @@ export async function usageCreditsStatus(db: D1Database, orgId: string, teamActi
   };
 }
 
-export async function billingStatus(db: D1Database, orgId: string, legacy: LegacyPenceStatus, now: number) {
+/** Whole US cents, rounded down, and never below zero: the old fields count money a balance can spend. */
+function wholeCents(micro: number): number {
+  return Math.max(0, Math.floor(micro / 10_000));
+}
+
+/**
+ * `enforced` is whether Usage Credits refuse work an account cannot pay for (`USAGE_CREDITS_ENFORCED`).
+ *
+ * The pound-and-pence wallet is retired and nothing here reads it. `tier`, `hardCap` and `balancePence` keep their
+ * names for readers written before Usage Credits. They now say: no plan tier exists (`none`), the hard cap is on
+ * exactly when Usage Credits are enforced, and the balance is the Usage Credits balance in whole US cents, with no
+ * monthly allowance.
+ */
+export async function billingStatus(db: D1Database, orgId: string, enforced: boolean, now: number) {
   const [org, team] = await Promise.all([findOrganization(db, orgId), teamStatus(db, orgId, now)]);
   const usageCredits = await usageCreditsStatus(db, orgId, team.active, now);
   return {
     orgId,
     currency: 'USD' as const,
-    tier: org?.tier ?? 'none',
+    tier: 'none' as const,
     seats: team.active ? team.seats : (org?.seats ?? 1),
     // SSO needs a Team. The flag follows the Team's state, grace included.
     samlSso: team.active,
     // The signed audit log is for everyone.
     b4AuditLog: true,
-    hardCap: legacy.hardCap,
+    hardCap: enforced,
     balancePence: {
-      monthly: legacy.monthlyPence,
-      topup: legacy.topupPence,
-      held: legacy.heldPence,
-      available: legacy.availablePence,
+      monthly: 0,
+      topup: wholeCents(usageCredits.balanceMicro),
+      held: wholeCents(usageCredits.heldMicro),
+      available: Math.max(0, wholeCents(usageCredits.balanceMicro) - wholeCents(usageCredits.heldMicro)),
     },
-    usageCredits,
+    usageCredits: { ...usageCredits, enforced },
     team,
   };
 }

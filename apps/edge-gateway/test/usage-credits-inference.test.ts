@@ -74,7 +74,6 @@ function store(): UsageCreditsStore {
 function metered(inner: InferencePort, enforced = true): MeteredInferenceDecorator {
   return new MeteredInferenceDecorator({
     inner,
-    guards: testEnv.BILLING_GUARD,
     externalFallbackConfigured: false,
     describeModel: () => MODEL,
     embeddingModel: MODEL,
@@ -221,7 +220,6 @@ describe('a prompt charged to Usage Credits', () => {
     const inner = provider(reported(1, 1));
     const unpriced = new MeteredInferenceDecorator({
       inner: inner.port,
-      guards: testEnv.BILLING_GUARD,
       externalFallbackConfigured: false,
       describeModel: () => 'a-model-with-no-rate',
       credits: new PromptCredits(store(), () => undefined),

@@ -19,13 +19,10 @@ export interface OnboardingState {
 }
 
 export function onboardingStep(state: OnboardingState): OnboardingStep {
-  // Existing accounts were never asked for a plan or a passkey, so they are not gated by any of these steps.
+  // Existing accounts were never asked for a passkey, so they are not gated.
   if (!state.passkeyRequired) return 'done';
-  if (state.tier === 'none') {
-    // Abandoned Checkout goes back to the plan picker, so the user chooses again.
-    if (state.planChoice === null || state.checkoutStartedAt !== null) return 'plan';
-    return 'checkout';
-  }
+  // There is no plan to choose and no checkout to finish: the pound plans are retired, and Galelight Usage Credits
+  // are added from Settings → Billing whenever the account wants them. `plan` and `checkout` are never returned.
   if (state.passkeys === 0) return 'passkey';
   return 'done';
 }

@@ -9,8 +9,8 @@ import type { GatewayEnv } from './env';
 import { createBaselineHandlers } from './swarm/handlers';
 import { createApiBuildHandlers } from './swarm/api-build-handler';
 import { expireTeamGrace } from './billing/credit-events';
-import { reconcileBilling } from './billing/reconcile';
-import { sweepUsageCredits, usageCreditsEnforced } from './billing/usage-credits';
+import { retirePenceBalances } from './billing/pence-retirement';
+import { createUsageCreditsStore, sweepUsageCredits, usageCreditsEnforced } from './billing/usage-credits';
 import { pruneExpiredSessions } from './auth/sessions';
 import { deliverApiJobs } from './queues/api-jobs';
 import { isApiJobsQueue, type ApiJobMessage } from './queues/api-job-message';
@@ -127,23 +127,14 @@ export default {
         console.error(`session pruning failed: ${error instanceof Error ? error.message : String(error)}`);
       }),
     );
+    // The pound-and-pence wallet is retired. Whatever an organization had left in it is carried over, once.
     ctx.waitUntil(
-      reconcileBilling(env).then(
-        (report) => {
-          const drifted = report.orgs.filter((org) => org.outcome === 'mismatch');
-          console.log(
-            JSON.stringify({
-              event: 'billing.reconcile',
-              orgs: report.orgs.length,
-              flushed: report.flushed,
-              flushFailed: report.flushFailed,
-              inFlight: report.inFlight,
-              mismatches: drifted.map((org) => org.orgId),
-            }),
-          );
+      retirePenceBalances(env.D1, createUsageCreditsStore(env.D1)).then(
+        (outcome) => {
+          if (outcome.organizations > 0) console.log(JSON.stringify({ event: 'billing.pence_retired', ...outcome }));
         },
         (error: unknown) => {
-          console.error(`billing reconciliation failed: ${error instanceof Error ? error.message : String(error)}`);
+          console.error(`pence retirement failed: ${error instanceof Error ? error.message : String(error)}`);
         },
       ),
     );

@@ -18,18 +18,16 @@ import { toBase64 } from '@galelight/adapter-cloudflare';
 import type { AppEnv } from './app-env';
 import { gatewayTimerFor, withGatewayTiming } from './telemetry';
 import { createEdgeServices, CommitSnapshotConflict } from './composition';
-import { CreditExhaustedError, RetryableWebhookError } from './billing/errors';
+import { RetryableWebhookError } from './billing/errors';
 import { UsageCreditsRefusal } from '@galelight/usage-credits';
-import { findOrganization, markStripeEvent, hasSeenStripeEvent, recordGrant } from './billing/ledger';
-import { applyStripeEvent, HANDLED_STRIPE_EVENTS } from './billing/webhooks';
-import { reconcileBilling } from './billing/reconcile';
-import { createCheckoutSession, verifyStripeSignature, type StripeEvent } from './billing/stripe';
-import { isPaidTier, PLANS, TOPUP_PACK, type PaidTier } from './billing/plans';
+import { markStripeEvent, hasSeenStripeEvent } from './billing/ledger';
+import { verifyStripeSignature, type StripeEvent } from './billing/stripe';
 import { applyUsageCreditsEvent, USAGE_CREDITS_STRIPE_EVENTS } from './billing/credit-events';
 import { creditRoutes } from './billing/credit-routes';
+import { retirePenceBalances } from './billing/pence-retirement';
 import { billingStatus } from './billing/credit-status';
 import { liveModeAllowed, stripeWebhookSecret, BILLING_NOT_CONFIGURED, LIVE_MODE_REFUSED } from './billing/stripe-access';
-import { createUsageCreditsStore } from './billing/usage-credits';
+import { createUsageCreditsStore, usageCreditsEnforced } from './billing/usage-credits';
 import { refuseCrossSiteWrite, requireOperator, requireOwner, requirePrincipal, resolvePrincipal } from './auth/principal';
 import { limitForwardedRequest, limitSignIn } from './rate-limit';
 import { CLIENT_ADDRESS_HEADER, FORWARDED_CLIENT_ADDRESS_HEADER, forwardedClientAddress } from './client-address';
@@ -119,22 +117,6 @@ app.use('*', async (c, next) => {
 app.onError((error, c) => {
   if (error instanceof GalelightError) {
     return c.json({ error: { code: error.code, message: error.message } }, STATUS_BY_CODE[error.code]);
-  }
-  if (error instanceof CreditExhaustedError) {
-    // The body tells the client how to top up, so the UI can offer a one-click purchase.
-    return c.json(
-      {
-        error: {
-          code: 'CREDITS_EXHAUSTED',
-          message: 'organisation has no remaining credit',
-          availablePence: error.availablePence,
-          provider: error.provider,
-          ...(error.tier === undefined ? {} : { tier: error.tier }),
-        },
-        topUp: { method: 'POST', path: '/api/billing/checkout', body: { kind: 'topup' }, pricePence: TOPUP_PACK.pricePence },
-      },
-      402,
-    );
   }
   if (error instanceof UsageCreditsRefusal) {
     // Galelight Usage Credits could not cover the work, a spend cap was reached, or the balance is frozen.
@@ -399,63 +381,23 @@ app.put('/v1/repos/:repoId/commits/:commitHash/snapshot', async (c) => {
 
 app.all('/v1/inference/*', (c) => c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404));
 
-// Billing: Stripe Checkout, webhook, and status. Checkout is owner-only, and the org comes from the principal.
+// Billing: Stripe Checkout, webhook, and status.
 
-app.post('/api/billing/checkout', requireOwner, async (c) => {
-  const { orgId, userId } = c.get('principal');
-  const body = await readJson<CheckoutBody>(c.req.raw);
-  const secret = c.env.STRIPE_SECRET_KEY ?? '';
-  const returnUrl = (c.env.BILLING_RETURN_URL ?? '').trim();
-  if (secret === '' || returnUrl === '') return unconfigured(c, 'Stripe is not configured');
-
-  const common: [string, string][] = [
-    ['success_url', `${returnUrl}?billing=success`],
-    ['cancel_url', `${returnUrl}?billing=cancelled`],
-    ['client_reference_id', orgId],
-    ['metadata[orgId]', orgId],
-  ];
-
-  let params: [string, string][];
-  if (body.kind === 'topup') {
-    const price = c.env.STRIPE_PRICE_TOPUP_15 ?? '';
-    if (price === '') return unconfigured(c, 'top-up price is not configured');
-    params = [
-      ['mode', 'payment'],
-      ['line_items[0][price]', price],
-      ['line_items[0][quantity]', '1'],
-      ...common,
-      ['metadata[kind]', 'topup'],
-      ['metadata[creditPence]', String(TOPUP_PACK.creditsPence)],
-    ];
-  } else if (body.kind === 'subscription') {
-    if (!isPaidTier(body.tier)) throw new GalelightError('INVALID_REQUEST', 'tier must be pro, business, or enterprise');
-    const tier: PaidTier = body.tier;
-    const seats = PLANS[tier].perSeat ? seatCount(body.seats) : 1;
-    const price = priceFor(c.env, tier);
-    if (price === '') return unconfigured(c, `price for ${tier} is not configured`);
-    params = [
-      ['mode', 'subscription'],
-      ['line_items[0][price]', price],
-      ['line_items[0][quantity]', String(seats)],
-      ...common,
-      ['metadata[kind]', 'subscription'],
-      ['metadata[tier]', tier],
-      ['metadata[seats]', String(seats)],
-    ];
-  } else {
-    throw new GalelightError('INVALID_REQUEST', 'kind must be subscription or topup');
-  }
-
-  const session = await createCheckoutSession(secret, params);
-  // Marks the owner's Checkout as started. If they leave without paying, the onboarding steps send them back to the
-  // plan picker, so the next sign-in does not resume a Checkout they abandoned.
-  if (body.kind === 'subscription') {
-    await c.env.D1.prepare('UPDATE users SET checkout_started_at = ?1 WHERE id = ?2 AND org_id = ?3')
-      .bind(Date.now(), userId, orgId)
-      .run();
-  }
-  return c.json({ sessionId: session.id, url: session.url }, 201);
-});
+/**
+ * The old checkout sold a pence top-up pack and the Pro, Business and Enterprise plans. Those are retired, so it
+ * answers 410 and names what replaced it.
+ */
+app.post('/api/billing/checkout', (c) =>
+  c.json(
+    {
+      error: {
+        code: 'GONE',
+        message: 'This checkout is retired. Add Galelight Usage Credits with POST /api/billing/topup, or buy Team seats with POST /api/billing/team.',
+      },
+    },
+    410,
+  ),
+);
 
 // Usage Credits top-ups, Team seats and the customer portal: ./billing/credit-routes.ts.
 app.route('/api/billing', creditRoutes);
@@ -484,21 +426,19 @@ app.post('/api/webhooks/stripe', async (c) => {
 
   // Idempotency: an event that has already been applied is acknowledged, not applied twice.
   if (await hasSeenStripeEvent(c.env.D1, event.id)) return c.json({ received: true, duplicate: true });
-  if (!HANDLED_STRIPE_EVENTS.includes(event.type) && !USAGE_CREDITS_STRIPE_EVENTS.includes(event.type)) {
+  if (!USAGE_CREDITS_STRIPE_EVENTS.includes(event.type)) {
     await markStripeEvent(c.env.D1, event.id, event.type);
     return c.json({ received: true, handled: false });
   }
 
   try {
-    // Usage Credits and Teams first. An event that is not theirs falls through to the handlers it had before.
-    const outcome = await applyUsageCreditsEvent(event, {
+    // Usage Credits and Teams. An event for the retired pence top-up or the pound plans is theirs to ignore: it
+    // credits nothing and is acknowledged, so Stripe stops sending it.
+    await applyUsageCreditsEvent(event, {
       db: c.env.D1,
       store: createUsageCreditsStore(c.env.D1),
       now: Date.now(),
     });
-    if (outcome === 'ignored' && HANDLED_STRIPE_EVENTS.includes(event.type)) {
-      await applyStripeEvent(event, { db: c.env.D1, guards: c.env.BILLING_GUARD });
-    }
   } catch (error) {
     // A non-2xx makes Stripe redeliver. The event is marked seen only after it applies cleanly.
     if (error instanceof RetryableWebhookError) {
@@ -512,12 +452,16 @@ app.post('/api/webhooks/stripe', async (c) => {
 
 app.get('/api/billing/status', async (c) => {
   const { orgId } = c.get('principal');
-  const live = await c.env.BILLING_GUARD.getByName(orgId).status();
-  return c.json(await billingStatus(c.env.D1, orgId, live, Date.now()));
+  return c.json(await billingStatus(c.env.D1, orgId, usageCreditsEnforced(c.env), Date.now()));
 });
 
 // Operator: internal jobs, authenticated with GATEWAY_API_TOKEN. Tenants cannot reach these.
 
+/**
+ * Operator: checks Galelight Usage Credits. Reports every balance that does not equal the sum of its ledger rows,
+ * and carries over what the named organizations (or, with none named, any organization) still had in the retired
+ * pence wallet. Safe to run again.
+ */
 app.post('/api/admin/reconcile', async (c) => {
   const body = await readJson<{ orgIds?: unknown }>(c.req.raw).catch(() => ({}) as { orgIds?: unknown });
   let orgIds: string[] | undefined;
@@ -527,25 +471,8 @@ app.post('/api/admin/reconcile', async (c) => {
     }
     orgIds = body.orgIds as string[];
   }
-  return c.json(await reconcileBilling(c.env, orgIds === undefined ? {} : { orgIds }));
-});
-
-/**
- * Operator: raises a negative top-up balance to zero and records the change in the ledger as an adjustment, so
- * reconciliation stays balanced. Idempotent on `ref`; a non-negative balance is left alone. Never lowers a balance.
- */
-app.post('/api/admin/billing/repair-negative', async (c) => {
-  const body = await readJson<{ ref?: unknown; orgId?: unknown }>(c.req.raw).catch(() => ({}) as { ref?: unknown; orgId?: unknown });
-  if (typeof body.ref !== 'string' || !isIdentifier(body.ref)) {
-    throw new GalelightError('INVALID_REQUEST', 'ref must be an identifier');
-  }
-  if (typeof body.orgId !== 'string' || !ORG_ID_PATTERN.test(body.orgId)) {
-    throw new GalelightError('INVALID_REQUEST', 'orgId must be a UUID or org-<hex>');
-  }
-  const guard = c.env.BILLING_GUARD.getByName(body.orgId);
-  const result = await guard.repairNegative({ ref: body.ref });
-  await recordGrant(c.env.D1, body.orgId, 'adjustment', body.ref, result);
-  return c.json({ delta: result.deltaPence, before: result.topupPence - result.deltaPence, after: result.topupPence });
+  const store = createUsageCreditsStore(c.env.D1);
+  return c.json({ drift: await store.findDrift(), penceRetired: await retirePenceBalances(c.env.D1, store, orgIds) });
 });
 
 // apps/api owns everything this Worker does not: repositories, issues, pull requests, projects, Git smart HTTP,
@@ -664,12 +591,6 @@ interface WireQuery {
   readonly minScore?: number;
 }
 
-interface CheckoutBody {
-  readonly kind?: unknown;
-  readonly tier?: unknown;
-  readonly seats?: unknown;
-}
-
 function roomRef(orgId: string, worktreeId: string, roomId: string): RealtimeRoomRef {
   return { worktreeId: scopeId(orgId, worktreeId, 'worktreeId'), roomId };
 }
@@ -684,24 +605,6 @@ function isIdentifier(value: unknown): boolean {
 
 function isTaskAction(value: string): value is (typeof TASK_ACTIONS)[number] {
   return (TASK_ACTIONS as readonly string[]).includes(value);
-}
-
-function seatCount(value: unknown): number {
-  if (typeof value !== 'number' || !Number.isSafeInteger(value) || value < 1 || value > MAX_SEATS) {
-    throw new GalelightError('INVALID_REQUEST', `seats must be an integer from 1 to ${MAX_SEATS}`);
-  }
-  return value;
-}
-
-function priceFor(env: GatewayEnv, tier: PaidTier): string {
-  switch (tier) {
-    case 'pro':
-      return env.STRIPE_PRICE_PRO ?? '';
-    case 'business':
-      return env.STRIPE_PRICE_BUSINESS_SEAT ?? '';
-    case 'enterprise':
-      return env.STRIPE_PRICE_ENTERPRISE_SEAT ?? '';
-  }
 }
 
 function unconfigured(c: Context<AppEnv>, message: string): Response {
