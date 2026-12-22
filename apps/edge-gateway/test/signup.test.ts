@@ -1,8 +1,9 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { app } from '../src/app';
 import { httpEnv, testEnv, uniqueId } from './support/bindings';
 import { registerAccount, TEST_PASSWORD } from './support/auth';
 import { changeSeats } from '../src/billing/seats';
+import { waitingSignupEntry } from '../src/routes/signup';
 import type { GatewayEnv } from '../src/env';
 
 /** A sender that records every message, so a test can open the link the email carries. */
@@ -109,15 +110,6 @@ describe('signup wizard: start', () => {
     expect(row?.token_hash).toHaveLength(64);
   });
 
-  it('refuses an email that already has an account', async () => {
-    const mailer = new RecordingMailer();
-    const env = wizardEnv(mailer);
-    const existing = await registerAccount(env);
-    const { response } = await start(env, validDetails({ email: existing.email }));
-    expect(response.status).toBe(409);
-    expect(mailer.sent).toHaveLength(0);
-  });
-
   it('refuses a username that another account already uses, in any case', async () => {
     const mailer = new RecordingMailer();
     const env = wizardEnv(mailer);
@@ -193,6 +185,193 @@ describe('signup wizard: start', () => {
       .bind(details.email)
       .first<{ n: number }>();
     expect(row?.n).toBe(0);
+  });
+});
+
+/** The parts of an answer a caller can compare: the status, the body with its clock value taken out, and the headers' names. */
+async function shape(response: Response): Promise<{ status: number; body: Record<string, unknown>; headers: string[]; cookie: string }> {
+  const body = (await response.clone().json()) as Record<string, unknown>;
+  if (typeof body['resendAvailableAt'] === 'number') body['resendAvailableAt'] = 'a time';
+  const cookie = (response.headers.get('set-cookie') ?? '').replace(/sgn-[0-9a-f]{24}/, 'sgn-<id>');
+  return { status: response.status, body, headers: [...response.headers.keys()].sort(), cookie };
+}
+
+function resend(env: GatewayEnv, pending: string): Promise<Response> {
+  return Promise.resolve(
+    app.fetch(
+      new Request('https://gitvise.test/api/auth/signup/resend', {
+        method: 'POST',
+        headers: { cookie: pending, 'content-type': 'application/json' },
+        body: '{}',
+      }),
+      env,
+    ),
+  );
+}
+
+function status(env: GatewayEnv, pending: string): Promise<Response> {
+  return Promise.resolve(app.fetch(new Request('https://gitvise.test/api/auth/signup/status', { headers: { cookie: pending } }), env));
+}
+
+async function pendingRows(email: string): Promise<number> {
+  const row = await testEnv.D1.prepare('SELECT COUNT(*) AS n FROM pending_signups WHERE lower(email) = lower(?1)').bind(email).first<{ n: number }>();
+  return row?.n ?? -1;
+}
+
+describe('signup wizard: an email that already has an account', () => {
+  it('is answered exactly as a new email is', async () => {
+    const mailer = new RecordingMailer();
+    const env = wizardEnv(mailer);
+    const existing = await registerAccount(env);
+
+    const fresh = await start(env, validDetails({ email: 'same-length-a@example.test' }));
+    await testEnv.D1.prepare('DELETE FROM pending_signups WHERE email = ?1').bind('same-length-a@example.test').run();
+    const taken = await start(env, validDetails({ email: existing.email }));
+
+    expect(taken.response.status).toBe(202);
+    expect(taken.pending).toMatch(/^gv_signup=sgn-[0-9a-f]{24}$/);
+    const freshShape = await shape(fresh.response);
+    const takenShape = await shape(taken.response);
+    expect({ ...takenShape, body: { ...takenShape.body, email: 'x' } }).toEqual({ ...freshShape, body: { ...freshShape.body, email: 'x' } });
+    expect(takenShape.body['email']).toBe(existing.email);
+  });
+
+  it('sends that address a note that it has an account, with no confirmation link, and holds no registration', async () => {
+    const mailer = new RecordingMailer();
+    const env = wizardEnv(mailer);
+    const existing = await registerAccount(env);
+    await start(env, validDetails({ email: existing.email }));
+
+    expect(mailer.sent).toHaveLength(1);
+    expect(mailer.sent[0]?.to).toBe(existing.email);
+    expect(mailer.sent[0]?.subject).toBe('You already have a Galelight account');
+    for (const part of [mailer.sent[0]?.text ?? '', mailer.sent[0]?.html ?? '']) {
+      expect(part).not.toContain('/signup/confirm');
+      expect(part).not.toContain('token=');
+      expect(part).toContain('https://gitvise.test/login');
+      expect(part).toContain('https://gitvise.test/forgot-password');
+    }
+    expect(await pendingRows(existing.email)).toBe(0);
+    const users = await testEnv.D1.prepare('SELECT COUNT(*) AS n FROM users WHERE lower(email) = lower(?1)').bind(existing.email).first<{ n: number }>();
+    expect(users?.n).toBe(1);
+  });
+
+  it('removes an earlier registration that was waiting for that email', async () => {
+    const mailer = new RecordingMailer();
+    const env = wizardEnv(mailer);
+    const details = validDetails();
+    await start(env, details);
+    const orgId = uniqueId('org');
+    await testEnv.D1.prepare('INSERT INTO organizations (id, name) VALUES (?1, ?1)').bind(orgId).run();
+    await testEnv.D1.prepare("INSERT INTO users (id, org_id, email, role, password_hash) VALUES (?1, ?2, ?3, 'member', 'x')")
+      .bind(uniqueId('usr'), orgId, details.email)
+      .run();
+    expect((await start(env, validDetails({ email: details.email }))).response.status).toBe(202);
+    expect(await pendingRows(String(details.email))).toBe(0);
+  });
+
+  it('hashes the password as many times as it does for a new email', async () => {
+    const env = wizardEnv(new RecordingMailer());
+    const existing = await registerAccount(env);
+    const derive = vi.spyOn(crypto.subtle, 'deriveBits');
+    try {
+      await start(env, validDetails());
+      const forNew = derive.mock.calls.length;
+      await start(env, validDetails({ email: existing.email }));
+      expect(forNew).toBeGreaterThan(0);
+      expect(derive.mock.calls.length - forNew).toBe(forNew);
+    } finally {
+      derive.mockRestore();
+    }
+  });
+
+  it('status answers with the same fields as for a new email', async () => {
+    const env = wizardEnv(new RecordingMailer());
+    const existing = await registerAccount(env);
+    const fresh = await start(env, validDetails({ plan: 'business', seats: 3 }));
+    const taken = await start(env, validDetails({ email: existing.email, plan: 'business', seats: 3 }));
+
+    const freshStatus = (await (await status(env, fresh.pending)).json()) as Record<string, unknown>;
+    const takenStatus = (await (await status(env, taken.pending)).json()) as Record<string, unknown>;
+    expect(takenStatus).toMatchObject({ status: 'confirm-email', email: existing.email, plan: 'business', seats: 3 });
+    expect(typeof takenStatus['resendAvailableAt']).toBe('number');
+    expect(Object.keys(takenStatus).sort()).toEqual(Object.keys(freshStatus).sort());
+  });
+
+  it('resend waits out the same minute, then sends the note again and still holds no registration', async () => {
+    const mailer = new RecordingMailer();
+    const env = wizardEnv(mailer);
+    const existing = await registerAccount(env);
+    const fresh = await start(env, validDetails());
+    const taken = await start(env, validDetails({ email: existing.email }));
+    expect(mailer.sent).toHaveLength(2);
+
+    const freshSoon = await resend(env, fresh.pending);
+    const takenSoon = await resend(env, taken.pending);
+    expect(takenSoon.status).toBe(429);
+    expect(Number(takenSoon.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(await takenSoon.json()).toEqual(await freshSoon.json());
+    expect(mailer.sent).toHaveLength(2);
+
+    // Moves the last send back, as the clock would.
+    const entry = testEnv.KV_ENTRIES.getByName(waitingSignupEntry(taken.pending.replace('gv_signup=', '')));
+    const held = JSON.parse((await entry.get()) ?? '{}') as Record<string, unknown>;
+    await entry.put(JSON.stringify({ ...held, lastSentAt: 0 }), { ttlMs: 60_000 });
+
+    const later = await resend(env, taken.pending);
+    expect(later.status).toBe(202);
+    expect(await later.json()).toMatchObject({ status: 'confirm-email', email: existing.email });
+    expect(mailer.sent).toHaveLength(3);
+    expect(mailer.sent[2]?.to).toBe(existing.email);
+    expect(mailer.sent[2]?.text).not.toContain('/signup/confirm');
+    expect(await pendingRows(existing.email)).toBe(0);
+    expect((await resend(env, taken.pending)).status).toBe(429);
+  });
+
+  it('a username is refused the same way whether or not the email has an account', async () => {
+    const mailer = new RecordingMailer();
+    const env = wizardEnv(mailer);
+    const existing = await registerAccount(env);
+
+    // A username that an account has.
+    const owner = validDetails();
+    await start(env, owner);
+    await confirm(env, mailer.lastToken());
+    const takenForNew = await start(env, validDetails({ username: owner.username }));
+    const takenForExisting = await start(env, validDetails({ username: owner.username, email: existing.email }));
+    expect(takenForExisting.response.status).toBe(409);
+    expect(await takenForExisting.response.json()).toEqual(await takenForNew.response.json());
+
+    // A username that somebody else's unconfirmed registration holds.
+    const waiting = validDetails();
+    await start(env, waiting);
+    const heldForNew = await start(env, validDetails({ username: String(waiting.username).toUpperCase() }));
+    const heldForExisting = await start(env, validDetails({ username: String(waiting.username).toUpperCase(), email: existing.email }));
+    expect(heldForNew.response.status).toBe(409);
+    expect(heldForExisting.response.status).toBe(409);
+    expect(await heldForExisting.response.json()).toEqual(await heldForNew.response.json());
+    expect(mailer.sent.filter((message) => message.to === existing.email)).toHaveLength(0);
+  });
+
+  it('with no email sender bound, it is refused as a new email is, and nothing is kept', async () => {
+    const env = httpEnv({ PUBLIC_APP_URL: 'https://gitvise.test' });
+    const existing = await registerAccount(env);
+    const fresh = await start(env, validDetails());
+    const taken = await start(env, validDetails({ email: existing.email }));
+    expect(taken.response.status).toBe(502);
+    expect(taken.pending).toBe('');
+    expect(await taken.response.json()).toEqual(await fresh.response.json());
+  });
+
+  it('a send that fails is refused as it is for a new email, and nothing is kept', async () => {
+    const failing = { send: () => Promise.reject(new Error('mailbox is on fire')) };
+    const env = httpEnv({ EMAIL: failing as unknown as GatewayEnv['EMAIL'], PUBLIC_APP_URL: 'https://gitvise.test' });
+    const existing = await registerAccount(env);
+    const fresh = await start(env, validDetails());
+    const taken = await start(env, validDetails({ email: existing.email }));
+    expect(taken.response.status).toBe(502);
+    expect(await taken.response.json()).toEqual(await fresh.response.json());
+    expect(taken.pending).toBe('');
   });
 });
 

@@ -41,11 +41,66 @@ export async function sendConfirmationEmail(
   from: string,
   input: ConfirmationEmail,
 ): Promise<void> {
+  await sendSignupEmail(mailer, from, input.to, confirmationMessage(input));
+}
+
+export interface ExistingAccountEmail {
+  readonly to: string;
+  readonly signInLink: string;
+  readonly resetLink: string;
+}
+
+/**
+ * The text of the email sent when someone registers with an address that already has an account. It carries no
+ * confirmation link and nothing the person registering typed, so it cannot be used to put words in a stranger's inbox.
+ */
+export function existingAccountMessage(input: ExistingAccountEmail): { subject: string; text: string; html: string } {
+  const subject = 'You already have a Galelight account';
+  const opening =
+    'Someone, probably you, tried to create a Galelight account with this email address. It already has an account, so no new one was made.';
+  const closing = 'If this was not you, you can ignore this email. Nothing has changed.';
+  const text = [
+    opening,
+    '',
+    'Sign in:',
+    input.signInLink,
+    '',
+    'Forgotten your password? Reset it:',
+    input.resetLink,
+    '',
+    closing,
+  ].join('\n');
+  const html = [
+    `<p>${escapeHtml(opening)}</p>`,
+    `<p><a href="${escapeHtml(input.signInLink)}">Sign in</a></p>`,
+    `<p>Forgotten your password? <a href="${escapeHtml(input.resetLink)}">Reset it</a></p>`,
+    `<p>${escapeHtml(closing)}</p>`,
+  ].join('');
+  return { subject, text, html };
+}
+
+/**
+ * Sends the email for an address that already has an account. It fails exactly as `sendConfirmationEmail` does, with
+ * the same message, so a failed send does not say which of the two emails it was.
+ */
+export async function sendExistingAccountEmail(
+  mailer: TransactionalMailer | undefined,
+  from: string,
+  input: ExistingAccountEmail,
+): Promise<void> {
+  await sendSignupEmail(mailer, from, input.to, existingAccountMessage(input));
+}
+
+async function sendSignupEmail(
+  mailer: TransactionalMailer | undefined,
+  from: string,
+  to: string,
+  message: { subject: string; text: string; html: string },
+): Promise<void> {
   if (mailer === undefined) {
     throw new GalelightError('UPSTREAM_FAILURE', 'email sending is not configured');
   }
-  const message = confirmationMessage(input);
-  await mailer.send({ to: input.to, from, ...message }).catch((error: unknown) => {
+  await mailer.send({ to, from, ...message }).catch((error: unknown) => {
     throw new GalelightError(
       'UPSTREAM_FAILURE',
       `confirmation email could not be sent: ${error instanceof Error ? error.message : String(error)}`,

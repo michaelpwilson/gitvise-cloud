@@ -4,7 +4,7 @@ import { GalelightError } from '@galelight/core';
 import type { AppEnv } from '../app-env';
 import { base64url, hashPassword, randomBytes, randomHex, sha256Hex } from '../crypto';
 import { emailValue, isUniqueViolation, passwordValue, readJson } from '../http';
-import { sendConfirmationEmail } from '../email/transactional';
+import { sendConfirmationEmail, sendExistingAccountEmail } from '../email/transactional';
 import { sessionSecret, startSession, unconfigured } from '../auth/session-issue';
 import { nameValue, planValue, seatsFor, termsAccepted, usernameValue } from '../signup/validate';
 import { limitPerClient, tooManyRequests } from '../rate-limit';
@@ -15,6 +15,17 @@ import { limitPerClient, tooManyRequests } from '../rate-limit';
  *
  * The pending row is found by an HttpOnly cookie that holds its id. The emailed link carries a random token, and only
  * its SHA-256 is stored, so a leaked database does not expose a usable link.
+ *
+ * None of these routes says whether an email address has an account. `/start` answers a registration for an address
+ * that has one exactly as it answers a new one: the same checks in the same order, the same password hashing, the
+ * same status, body and cookie. What differs is out of the caller's sight. No `pending_signups` row is made, so there
+ * is nothing to confirm, and the email sent says the address already has an account and how to sign in or reset the
+ * password. The cookie then names a short note in KV_ENTRIES (see waitingSignupEntry), so `/status` and `/resend`
+ * answer as they would for a real registration. Only `/confirm`, which needs the emailed token, tells its holder
+ * that the email or username has since been taken.
+ *
+ * A username is different. It is public, in every profile link, so `/start` does say when one is taken. That answer
+ * is worked out from the username alone, before the email is looked at.
  */
 export const signupRoutes = new Hono<AppEnv>();
 
@@ -28,6 +39,8 @@ export const MAX_SIGNUP_REQUESTS_PER_IP = 10;
 /** Confirmation emails `/start` sends to one email address in 15 minutes, whoever asks. The count account recovery allows. */
 export const MAX_SIGNUPS_PER_EMAIL = 3;
 const TOO_MANY = 'Too many sign-up attempts. Try again in a few minutes.';
+const USERNAME_HELD = 'that username is already being registered';
+const RESEND_TOO_SOON = 'wait a minute before asking for another email';
 
 /**
  * The limit on sign-up for each client address (see ../client-address.ts). `start` is shared with the one-step
@@ -96,38 +109,57 @@ signupRoutes.post('/start', async (c) => {
   const tooManyForEmail = await limitSignupForEmail(c, email);
   if (tooManyForEmail !== undefined) return tooManyForEmail;
 
-  await assertAvailable(c, email, username);
+  // A username is public, so this refusal is allowed. It reads nothing about the email.
+  if (await usernameHasAccount(c, username)) throw new GalelightError('CONFLICT', 'that username is already taken');
 
   const id = `sgn-${randomHex(12)}`;
   const token = base64url(randomBytes(32));
   const now = Date.now();
+  // Hashed before the email is looked up, so an address with an account costs the same work as one without.
   const passwordHash = await hashPassword(password);
+  const tokenHash = await sha256Hex(token);
+  const hasAccount = await emailHasAccount(c, email);
 
   // A new registration for the same email replaces the earlier pending one, so the newest link is the only live one.
   await c.env.D1.prepare('DELETE FROM pending_signups WHERE lower(email) = lower(?1)').bind(email).run();
-  try {
-    await c.env.D1.prepare(
-      `INSERT INTO pending_signups
-         (id, email, username, first_name, last_name, password_hash, plan, seats, token_hash, expires_at, last_sent_at)
-       VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
-    )
-      .bind(id, email, username, firstName, lastName, passwordHash, plan, seats, await sha256Hex(token), now + TOKEN_TTL_MS, now)
-      .run();
-  } catch (error) {
-    if (isUniqueViolation(error)) throw new GalelightError('CONFLICT', 'that username is already being registered');
-    throw error;
-  }
 
-  try {
-    await sendConfirmationEmail(mailer(c), fromAddress(c), {
-      to: email,
-      firstName,
-      link: confirmationLink(c, token),
-      expiresInHours: TOKEN_TTL_MS / 3_600_000,
-    });
-  } catch (error) {
-    await c.env.D1.prepare('DELETE FROM pending_signups WHERE id = ?1').bind(id).run();
-    throw error;
+  if (hasAccount) {
+    // The refusal the INSERT below gives a new email, when somebody else's registration holds the username.
+    const held = await c.env.D1.prepare('SELECT id FROM pending_signups WHERE lower(username) = lower(?1)').bind(username).first();
+    if (held !== null) throw new GalelightError('CONFLICT', USERNAME_HELD);
+    const note = c.env.KV_ENTRIES.getByName(waitingSignupEntry(id));
+    await note.put(JSON.stringify({ email, plan, seats, lastSentAt: now } satisfies AccountNote), { ttlMs: TOKEN_TTL_MS });
+    try {
+      await sendExistingAccountEmail(mailer(c), fromAddress(c), existingAccountLinks(c, email));
+    } catch (error) {
+      await note.delete();
+      throw error;
+    }
+  } else {
+    try {
+      await c.env.D1.prepare(
+        `INSERT INTO pending_signups
+           (id, email, username, first_name, last_name, password_hash, plan, seats, token_hash, expires_at, last_sent_at)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
+      )
+        .bind(id, email, username, firstName, lastName, passwordHash, plan, seats, tokenHash, now + TOKEN_TTL_MS, now)
+        .run();
+    } catch (error) {
+      if (isUniqueViolation(error)) throw new GalelightError('CONFLICT', USERNAME_HELD);
+      throw error;
+    }
+
+    try {
+      await sendConfirmationEmail(mailer(c), fromAddress(c), {
+        to: email,
+        firstName,
+        link: confirmationLink(c, token),
+        expiresInHours: TOKEN_TTL_MS / 3_600_000,
+      });
+    } catch (error) {
+      await c.env.D1.prepare('DELETE FROM pending_signups WHERE id = ?1').bind(id).run();
+      throw error;
+    }
   }
 
   setCookie(c, SIGNUP_COOKIE, id, signupCookieAttributes());
@@ -137,15 +169,15 @@ signupRoutes.post('/start', async (c) => {
 
 /** The wizard asks this on load, so a refresh or a new tab resumes at the confirm-email screen. */
 signupRoutes.get('/status', async (c) => {
-  const pending = await pendingFromCookie(c);
+  const waiting = await waitingFromCookie(c);
   c.header('cache-control', 'no-store');
-  if (pending === undefined) return c.json({ status: 'none' });
+  if (waiting === undefined) return c.json({ status: 'none' });
   return c.json({
     status: 'confirm-email',
-    email: pending.email,
-    plan: pending.plan,
-    seats: pending.seats,
-    resendAvailableAt: pending.last_sent_at + RESEND_COOLDOWN_MS,
+    email: waiting.email,
+    plan: waiting.plan,
+    seats: waiting.seats,
+    resendAvailableAt: waiting.lastSentAt + RESEND_COOLDOWN_MS,
   });
 });
 
@@ -153,35 +185,47 @@ signupRoutes.post('/resend', async (c) => {
   requireJsonBody(c);
   const limited = await limitSignupForClient(c, 'resend');
   if (limited !== undefined) return limited;
-  const pending = await pendingFromCookie(c);
-  if (pending === undefined) throw new GalelightError('NOT_FOUND', 'no registration is waiting for confirmation');
+  const waiting = await waitingFromCookie(c);
+  if (waiting === undefined) throw new GalelightError('NOT_FOUND', 'no registration is waiting for confirmation');
 
   const now = Date.now();
-  const readyAt = pending.last_sent_at + RESEND_COOLDOWN_MS;
+  const readyAt = waiting.lastSentAt + RESEND_COOLDOWN_MS;
   if (now < readyAt) {
     c.header('retry-after', String(Math.ceil((readyAt - now) / 1000)));
-    return c.json({ error: { code: 'RATE_LIMITED', message: 'wait a minute before asking for another email' } }, 429);
+    return c.json({ error: { code: 'RATE_LIMITED', message: RESEND_TOO_SOON } }, 429);
   }
 
-  const token = base64url(randomBytes(32));
-  // The `last_sent_at` check makes two rapid resends race to one winner, so only one link is live.
-  const updated = await c.env.D1.prepare(
-    'UPDATE pending_signups SET token_hash = ?1, expires_at = ?2, last_sent_at = ?3 WHERE id = ?4 AND last_sent_at = ?5',
-  )
-    .bind(await sha256Hex(token), now + TOKEN_TTL_MS, now, pending.id, pending.last_sent_at)
-    .run();
-  if (updated.meta.changes === 0) {
-    return c.json({ error: { code: 'RATE_LIMITED', message: 'wait a minute before asking for another email' } }, 429);
-  }
+  if (waiting.pending === undefined) {
+    // The address has an account. The note it was sent is sent again, and there is still nothing to confirm.
+    const note = c.env.KV_ENTRIES.getByName(waitingSignupEntry(waiting.id));
+    const remaining = await note.remainingMs();
+    await note.put(
+      JSON.stringify({ email: waiting.email, plan: waiting.plan, seats: waiting.seats, lastSentAt: now } satisfies AccountNote),
+      { ttlMs: remaining > 0 ? remaining : RESEND_COOLDOWN_MS },
+    );
+    await sendExistingAccountEmail(mailer(c), fromAddress(c), existingAccountLinks(c, waiting.email));
+  } else {
+    const pending = waiting.pending;
+    const token = base64url(randomBytes(32));
+    // The `last_sent_at` check makes two rapid resends race to one winner, so only one link is live.
+    const updated = await c.env.D1.prepare(
+      'UPDATE pending_signups SET token_hash = ?1, expires_at = ?2, last_sent_at = ?3 WHERE id = ?4 AND last_sent_at = ?5',
+    )
+      .bind(await sha256Hex(token), now + TOKEN_TTL_MS, now, pending.id, pending.last_sent_at)
+      .run();
+    if (updated.meta.changes === 0) {
+      return c.json({ error: { code: 'RATE_LIMITED', message: RESEND_TOO_SOON } }, 429);
+    }
 
-  await sendConfirmationEmail(mailer(c), fromAddress(c), {
-    to: pending.email,
-    firstName: pending.first_name,
-    link: confirmationLink(c, token),
-    expiresInHours: TOKEN_TTL_MS / 3_600_000,
-  });
+    await sendConfirmationEmail(mailer(c), fromAddress(c), {
+      to: pending.email,
+      firstName: pending.first_name,
+      link: confirmationLink(c, token),
+      expiresInHours: TOKEN_TTL_MS / 3_600_000,
+    });
+  }
   c.header('cache-control', 'no-store');
-  return c.json({ status: 'confirm-email', email: pending.email, resendAvailableAt: now + RESEND_COOLDOWN_MS }, 202);
+  return c.json({ status: 'confirm-email', email: waiting.email, resendAvailableAt: now + RESEND_COOLDOWN_MS }, 202);
 });
 
 /**
@@ -250,31 +294,67 @@ signupRoutes.get('/confirm', async (c) => {
   return c.redirect(`${appUrl}/`, 303);
 });
 
-async function pendingFromCookie(c: Context<AppEnv>): Promise<PendingRow | undefined> {
+/**
+ * The name of the KV_ENTRIES note kept for a registration whose email already has an account. It holds what `/status`
+ * and `/resend` show, and no password, token or username: nothing in it can become an account. It expires when a
+ * confirmation link would. Exported for tests, which move its clock through it.
+ */
+export function waitingSignupEntry(id: string): string {
+  return `gateway:signup:has-account:${id}`;
+}
+
+interface AccountNote {
+  readonly email: string;
+  readonly plan: string;
+  readonly seats: number;
+  readonly lastSentAt: number;
+}
+
+/** What the signup cookie names: a registration waiting for its link (`pending` is set), or a note for an address that has an account. */
+interface Waiting extends AccountNote {
+  readonly id: string;
+  readonly pending?: PendingRow;
+}
+
+/** Reads both places the cookie can point at, every time, so the work done does not say which one it was. */
+async function waitingFromCookie(c: Context<AppEnv>): Promise<Waiting | undefined> {
   const id = getCookie(c, SIGNUP_COOKIE);
   if (id === undefined || !/^sgn-[0-9a-f]{24}$/.test(id)) return undefined;
-  const row = await c.env.D1.prepare(
-    `SELECT id, email, username, first_name, last_name, password_hash, plan, seats, token_hash, expires_at, last_sent_at
-       FROM pending_signups WHERE id = ?1 AND expires_at > ?2`,
-  )
-    .bind(id, Date.now())
-    .first<PendingRow>();
-  return row ?? undefined;
+  const [row, note] = await Promise.all([
+    c.env.D1.prepare(
+      `SELECT id, email, username, first_name, last_name, password_hash, plan, seats, token_hash, expires_at, last_sent_at
+         FROM pending_signups WHERE id = ?1 AND expires_at > ?2`,
+    )
+      .bind(id, Date.now())
+      .first<PendingRow>(),
+    c.env.KV_ENTRIES.getByName(waitingSignupEntry(id)).get(),
+  ]);
+  if (row !== null) {
+    return { id, email: row.email, plan: row.plan, seats: row.seats, lastSentAt: row.last_sent_at, pending: row };
+  }
+  if (note === undefined) return undefined;
+  const held = JSON.parse(note) as AccountNote;
+  return { id, email: held.email, plan: held.plan, seats: held.seats, lastSentAt: held.lastSentAt };
 }
 
-/** Refuses an email or username that already belongs to an account, or to another registration in progress. */
-async function assertAvailable(c: Context<AppEnv>, email: string, username: string): Promise<void> {
-  const taken = await findTaken(c, email, username);
-  if (taken === 'email') throw new GalelightError('CONFLICT', 'an account already exists for this email');
-  if (taken === 'username') throw new GalelightError('CONFLICT', 'that username is already taken');
+async function emailHasAccount(c: Context<AppEnv>, email: string): Promise<boolean> {
+  return (await c.env.D1.prepare('SELECT id FROM users WHERE lower(email) = lower(?1)').bind(email).first()) !== null;
 }
 
+async function usernameHasAccount(c: Context<AppEnv>, username: string): Promise<boolean> {
+  return (await c.env.D1.prepare('SELECT id FROM users WHERE lower(username) = lower(?1)').bind(username).first()) !== null;
+}
+
+/** Checked again when the link is opened, since either may have been taken while the registration waited. */
 async function findTaken(c: Context<AppEnv>, email: string, username: string): Promise<'email' | 'username' | undefined> {
-  const byEmail = await c.env.D1.prepare('SELECT id FROM users WHERE lower(email) = lower(?1)').bind(email).first();
-  if (byEmail !== null) return 'email';
-  const byUsername = await c.env.D1.prepare('SELECT id FROM users WHERE lower(username) = lower(?1)').bind(username).first();
-  if (byUsername !== null) return 'username';
+  if (await emailHasAccount(c, email)) return 'email';
+  if (await usernameHasAccount(c, username)) return 'username';
   return undefined;
+}
+
+function existingAccountLinks(c: Context<AppEnv>, email: string): { to: string; signInLink: string; resetLink: string } {
+  const appUrl = publicAppUrl(c);
+  return { to: email, signInLink: `${appUrl}/login`, resetLink: `${appUrl}/forgot-password` };
 }
 
 function requireJsonBody(c: Context<AppEnv>): void {
