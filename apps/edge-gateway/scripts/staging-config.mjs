@@ -17,6 +17,10 @@
  *     "githubSignIn": true           (optional; read by gitvise's scripts/staging-web-config.mjs, which then shows
  *                                     "Continue with GitHub" on the staging sign-in page. Set it only after the
  *                                     three GITHUB_OAUTH_* secrets are on the staging gateway.)
+ *     "pullRequestPreviews": true    (optional; absent or false leaves hosted pull request previews off: both
+ *                                     PREVIEW_PUBLIC_ORIGIN and SCREENSHOT_WORKER_URL are written empty. Set it only
+ *                                     once the previews' security gates are met and SCREENSHOT_SIGNING_SECRET is on
+ *                                     the staging gateway and the staging screenshot Worker.)
  *   }
  * Output: wrangler.staging.jsonc, beside wrangler.jsonc so relative paths (images, migrations) still hold.
  *
@@ -155,11 +159,17 @@ export function stagingConfigOf(production, resources) {
     WEBAUTHN_RP_ID: webHost,
     WEBAUTHN_RP_NAME: `${production.vars.WEBAUTHN_RP_NAME ?? 'GitVise'} (staging)`,
     WEBAUTHN_ORIGINS: webUrl,
-    // Pull request previews are served by this Worker on its own workers.dev host, which nobody signs in on. Their
-    // screenshots come from the staging screenshot Worker (gitvise/apps/screenshot-worker, `--env staging`).
-    PREVIEW_PUBLIC_ORIGIN: gatewayUrl,
-    SCREENSHOT_WORKER_URL: `https://${STAGING_SCREENSHOT_WORKER}.${subdomain}.workers.dev`,
   });
+  // Pull request previews are off on staging unless the resources file turns them on. Off is both settings empty,
+  // whatever production holds: the gateway then builds, serves and reports nothing (src/previews/pull-request-preview.ts).
+  // On, they are served by this Worker on its own workers.dev host, which nobody signs in on, and their screenshots
+  // come from the staging screenshot Worker (gitvise/apps/screenshot-worker, `--env staging`).
+  const pullRequestPreviews = resources.pullRequestPreviews ?? false;
+  if (typeof pullRequestPreviews !== 'boolean') {
+    throw new Error('staging.resources.json: pullRequestPreviews must be true or false');
+  }
+  vars.PREVIEW_PUBLIC_ORIGIN = pullRequestPreviews ? gatewayUrl : '';
+  vars.SCREENSHOT_WORKER_URL = pullRequestPreviews ? `https://${STAGING_SCREENSHOT_WORKER}.${subdomain}.workers.dev` : '';
   if (resources.selfHost !== undefined) {
     const { workspaceId, repositoryId, dailyTokenCeiling } = resources.selfHost;
     if (typeof workspaceId !== 'string' || typeof repositoryId !== 'string') {

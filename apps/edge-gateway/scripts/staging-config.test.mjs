@@ -123,11 +123,35 @@ test('Usage Credits are off in production and on staging unless staging.resource
   assert.throws(() => stagingConfigOf(production, { ...resources, usageCreditsEnforced: 'true' }), /usageCreditsEnforced/);
 });
 
-test('staging serves pull request previews on its own gateway host, and captures them with the staging screenshot Worker', () => {
-  // Production chooses its preview host by hand, so the feature is off there until someone does.
+test('production has pull request previews off: both of its preview settings are empty', () => {
+  // Either one filled in is a step towards serving tenants' apps from production. That is decided on purpose, never by a stray edit.
   assert.equal(production.vars.PREVIEW_PUBLIC_ORIGIN, '');
   assert.equal(production.vars.SCREENSHOT_WORKER_URL, '');
-  const { vars } = stagingConfigOf(production, resources);
+});
+
+test('staging has pull request previews off unless staging.resources.json turns them on', () => {
+  for (const off of [resources, { ...resources, pullRequestPreviews: false }]) {
+    const { vars } = stagingConfigOf(production, off);
+    assert.equal(vars.PREVIEW_PUBLIC_ORIGIN, '');
+    assert.equal(vars.SCREENSHOT_WORKER_URL, '');
+  }
+  assert.throws(() => stagingConfigOf(production, { ...resources, pullRequestPreviews: 'true' }), /pullRequestPreviews must be true or false/);
+});
+
+test('staging never copies a production preview host: off is empty whatever production says', () => {
+  const filled = { ...production, vars: { ...production.vars, PREVIEW_PUBLIC_ORIGIN: 'https://previews.example.com', SCREENSHOT_WORKER_URL: 'https://shots.example.com' } };
+  const { vars } = stagingConfigOf(filled, resources);
+  assert.equal(vars.PREVIEW_PUBLIC_ORIGIN, '');
+  assert.equal(vars.SCREENSHOT_WORKER_URL, '');
+});
+
+test('turned on, staging serves pull request previews on its own gateway host, and captures them with the staging screenshot Worker', () => {
+  const { vars } = stagingConfigOf(production, { ...resources, pullRequestPreviews: true });
   assert.equal(vars.PREVIEW_PUBLIC_ORIGIN, 'https://gitvise-edge-gateway-staging.example-sub.workers.dev');
   assert.equal(vars.SCREENSHOT_WORKER_URL, 'https://gitvise-screenshot-worker-staging.example-sub.workers.dev');
+});
+
+test('the committed staging.resources.json does not turn pull request previews on', () => {
+  const committed = JSON.parse(readFileSync(new URL('../staging.resources.json', import.meta.url), 'utf8'));
+  assert.notEqual(committed.pullRequestPreviews, true);
 });
