@@ -28,7 +28,7 @@ import { isPaidTier, PLANS, TOPUP_PACK, type PaidTier } from './billing/plans';
 import { changeSeats } from './billing/seats';
 import { refuseCrossSiteWrite, requireOperator, requireOwner, requirePrincipal, resolvePrincipal } from './auth/principal';
 import { limitForwardedRequest, limitSignIn } from './rate-limit';
-import { CLIENT_ADDRESS_HEADER } from './client-address';
+import { CLIENT_ADDRESS_HEADER, FORWARDED_CLIENT_ADDRESS_HEADER, forwardedClientAddress } from './client-address';
 import { PULL_PREVIEW_ROUTE, servePullRequestPreview } from './previews/pull-request-preview';
 import { GATEWAY_IDENTITY_HEADERS, setGatewayIdentity } from './auth/gateway-identity';
 import { authRoutes } from './routes/auth';
@@ -608,8 +608,12 @@ app.all('*', async (c) => {
   for (const name of [...headers.keys()]) {
     if (name.toLowerCase().startsWith(INTERNAL_HEADER_PREFIX)) headers.delete(name);
   }
-  // The client address is for this gateway's limits only. apps/api is never given one to believe.
+  // What a caller or the web Worker sent as the client address is never passed on. apps/api is told the address this
+  // gateway worked out, for the limits apps/api keeps itself, and nothing when no address names one client.
   headers.delete(CLIENT_ADDRESS_HEADER);
+  headers.delete(FORWARDED_CLIENT_ADDRESS_HEADER);
+  const forwardedAddress = forwardedClientAddress(c);
+  if (forwardedAddress !== undefined) headers.set(FORWARDED_CLIENT_ADDRESS_HEADER, forwardedAddress);
   headers.set('x-forwarded-host', incoming.host);
   headers.set('x-forwarded-proto', incoming.protocol.replace(':', ''));
   // The timer has validated the caller's trace ID (or made a new one). apps/api gets that exact value, so its logs and
