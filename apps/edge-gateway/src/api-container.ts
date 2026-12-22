@@ -17,7 +17,7 @@ export const API_CONTAINER_PORT = 3000;
 // Bumped from api-3 so the container picks up the self-hosting loop's settings.
 // Bumped from api-5 so the container picks up the GitHub OAuth app (GITHUB_OAUTH_*).
 // Bumped from api-6 so the container picks up PULL_REQUEST_PREVIEWS_ENABLED, which is left out while previews are off.
-export const API_CONTAINER_INSTANCE = 'api-7';
+export const API_CONTAINER_INSTANCE = 'api-8';
 
 /** Where the health daemon in the apps/api container serves its metrics. Keep it in step with start-container.sh. */
 export const API_CONTAINER_HEALTH_METRICS_URL = 'http://127.0.0.1:9464/metrics';
