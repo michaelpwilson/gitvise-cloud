@@ -16,6 +16,15 @@ import type { AppEnv } from './app-env';
 export const CLIENT_ADDRESS_HEADER = 'x-gitvise-client-ip';
 
 /**
+ * The header the gateway tells apps/api the client address in, on a request it forwards. apps/api keeps its own
+ * limits on some routes, and every request it gets comes from this gateway, so without this it could only count
+ * all its signed-out callers as one. The gateway removes whatever a caller sent under this name and sets its own
+ * answer (see `forwardedClientAddress`). It is a different name from CLIENT_ADDRESS_HEADER so that what a caller or
+ * the web Worker sent is never what apps/api reads.
+ */
+export const FORWARDED_CLIENT_ADDRESS_HEADER = 'x-gitvise-client-address';
+
+/**
  * The address Cloudflare reports for a request one Worker makes to another zone's Worker over the internet. It is
  * the same for every such request, from anybody's Worker, so it names no client.
  */
@@ -52,4 +61,15 @@ export function clientAddress(c: Context<AppEnv>): ClientAddress {
   }
   const address = c.req.header('cf-connecting-ip') ?? NO_ADDRESS;
   return { address, shared: address === WORKER_SUBREQUEST_ADDRESS };
+}
+
+/**
+ * The address to tell apps/api, or undefined when there is none that names one client: the address every Worker
+ * subrequest shares, or no address at all. apps/api does not count such a request per client, and it is still held
+ * by the gateway's general limit.
+ */
+export function forwardedClientAddress(c: Context<AppEnv>): string | undefined {
+  const client = clientAddress(c);
+  if (client.shared || client.address === NO_ADDRESS || !ADDRESS_PATTERN.test(client.address)) return undefined;
+  return client.address;
 }
