@@ -6,5 +6,6 @@
     "workspaceId": "org-96a8b9f67f9f63b1",
     "repositoryId": "9bc6530f-3f3a-4e44-a142-6c9eea33e2f7",
     "dailyTokenCeiling": 500000
-  }
+  },
+  "githubSignIn": true
 }
