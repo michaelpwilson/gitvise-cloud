@@ -95,14 +95,23 @@
 			"name": "EMAIL"
 		}
 	],
-	// Edge rate limit for requests forwarded to apps/api: 300 a minute per signed-in user, or per client IP when signed
-	// out. It is one local check, so it replaces the per-request KV round trips the API's own throttler used to make.
+	// Edge rate limit for requests forwarded to apps/api: 1200 a minute per signed-in user, and 300 per client IP when
+	// signed out. One page of the web app makes about twenty requests, so 300 locked a person out after a dozen pages. It
+	// is one local check, so it replaces the per-request KV round trips the API's own throttler used to make.
 	"ratelimits": [
 		{
 			"name": "API_RATE_LIMIT",
 			"namespace_id": "1001",
 			"simple": {
 				"limit": 300,
+				"period": 60
+			}
+		},
+		{
+			"name": "API_RATE_LIMIT_USER",
+			"namespace_id": "1002",
+			"simple": {
+				"limit": 1200,
 				"period": 60
 			}
 		}

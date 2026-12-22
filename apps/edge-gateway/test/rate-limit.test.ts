@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { app } from '../src/app';
 import type { GatewayEnv } from '../src/env';
+import { limitForwardedRequest } from '../src/rate-limit';
 import { httpEnv } from './support/bindings';
 
 const ORIGIN = 'https://api.gitvise.com';
@@ -48,6 +49,20 @@ describe('edge rate limit on requests forwarded to apps/api', () => {
     expect(response.status).toBe(429);
     expect(response.headers.get('retry-after')).toBe('60');
     expect(await response.json()).toMatchObject({ error: { code: 'RATE_LIMITED' } });
+  });
+
+  // One page of the web app makes about twenty requests, so the signed-out allowance ran out after a dozen pages.
+  it('counts a signed-in caller against the larger signed-in allowance', async () => {
+    const anonymous = limiter(false);
+    const signedIn = limiter(true);
+    const env = httpEnv({ API_RATE_LIMIT: anonymous.binding, API_RATE_LIMIT_USER: signedIn.binding });
+    const context = { env, req: { header: () => undefined }, json: () => new Response(null, { status: 429 }) };
+
+    const refused = await limitForwardedRequest(context as never, { userId: 'usr-1' } as never);
+
+    expect(refused).toBeUndefined();
+    expect(signedIn.keys).toEqual(['user:usr-1']);
+    expect(anonymous.keys).toEqual([]);
   });
 
   it('forwards without a limit check when the binding is not configured', async () => {

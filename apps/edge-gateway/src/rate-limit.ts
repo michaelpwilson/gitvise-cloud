@@ -14,7 +14,7 @@ export async function limitForwardedRequest(
   c: Context<AppEnv>,
   principal: Principal | undefined,
 ): Promise<Response | undefined> {
-  const limiter = c.env.API_RATE_LIMIT;
+  const limiter = principal === undefined ? c.env.API_RATE_LIMIT : (c.env.API_RATE_LIMIT_USER ?? c.env.API_RATE_LIMIT);
   if (limiter === undefined) return undefined;
 
   const key = principal !== undefined ? `user:${principal.userId}` : `ip:${clientAddress(c).address}`;

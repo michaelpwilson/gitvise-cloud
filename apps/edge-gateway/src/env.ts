@@ -47,6 +47,8 @@ export interface GatewayEnv extends GitViseBindings {
   readonly COLLAB_DOCUMENTS: DurableObjectNamespace<CollabDocumentDO>;
   /** Edge rate limit for requests forwarded to apps/api. Optional so tests and local runs without the binding still work. */
   readonly API_RATE_LIMIT?: RateLimit | undefined;
+  /** The larger allowance of a signed-in user. Without it they are counted by `API_RATE_LIMIT`. */
+  readonly API_RATE_LIMIT_USER?: RateLimit | undefined;
   /**
    * Public origin of this gateway, with no trailing slash. apps/api calls the gateway's `/internal/*` routes here, so
    * it must reach this Worker. Plain var in wrangler.jsonc.
