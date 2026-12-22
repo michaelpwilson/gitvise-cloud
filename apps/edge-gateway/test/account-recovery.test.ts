@@ -344,6 +344,25 @@ describe('account recovery: using a link', () => {
     expect(await signIn(env, account.email, NEW_PASSWORD)).toBe(200);
   });
 
+  it('confirms the email of an account that never confirmed it, since the link proves who reads that inbox', async () => {
+    const mailer = new RecordingMailer();
+    const env = recoveryEnv(mailer);
+    const account = await registerAccount(env);
+    await testEnv.D1.prepare('UPDATE users SET email_verified_at = NULL WHERE id = ?1').bind(account.userId).run();
+    await requestLink(env, account.email);
+    expect((await redeem(env, { token: mailer.lastToken(), password: NEW_PASSWORD })).status).toBe(200);
+    const row = await testEnv.D1.prepare('SELECT email_verified_at FROM users WHERE id = ?1').bind(account.userId).first<{ email_verified_at: number | null }>();
+    expect(row?.email_verified_at).toBeGreaterThan(0);
+
+    // An address that was already confirmed keeps the time it was confirmed.
+    await testEnv.D1.prepare('UPDATE users SET email_verified_at = 5 WHERE id = ?1').bind(account.userId).run();
+    await testEnv.D1.prepare('DELETE FROM account_recovery_tokens WHERE user_id = ?1').bind(account.userId).run();
+    await requestLink(env, account.email, freshIp());
+    expect((await redeem(env, { token: mailer.lastToken(), password: NEW_PASSWORD })).status).toBe(200);
+    const kept = await testEnv.D1.prepare('SELECT email_verified_at FROM users WHERE id = ?1').bind(account.userId).first<{ email_verified_at: number }>();
+    expect(kept?.email_verified_at).toBe(5);
+  });
+
   it('leaves the account\'s API keys working, since recovery ends browser sessions only', async () => {
     const { env, account, token } = await accountWithLink();
     const { key } = await mintKey(env, account);

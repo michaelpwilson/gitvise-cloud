@@ -117,7 +117,10 @@ recoveryRoutes.post('/redeem', async (c) => {
   // The old sessions end, and the password changes, before the new session exists. A failure here leaves nobody
   // signed in on a stale credential, and the spent link cannot be replayed.
   await c.env.D1.batch([
-    c.env.D1.prepare('UPDATE users SET password_hash = ?1, updated_at = ?2 WHERE id = ?3').bind(passwordHash, now, user.id),
+    // The link was read in the account's inbox, so it also confirms the address, if nothing had yet.
+    c.env.D1.prepare(
+      'UPDATE users SET password_hash = ?1, updated_at = ?2, email_verified_at = COALESCE(email_verified_at, ?2) WHERE id = ?3',
+    ).bind(passwordHash, now, user.id),
     c.env.D1.prepare('UPDATE sessions SET revoked_at = unixepoch() WHERE user_id = ?1 AND revoked_at IS NULL').bind(user.id),
   ]);
 

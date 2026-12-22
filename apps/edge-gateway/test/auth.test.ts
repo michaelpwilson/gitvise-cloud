@@ -95,45 +95,45 @@ describe('multi-tenant isolation', () => {
 });
 
 describe('sign-up, sign-in, and sessions', () => {
-  it('register creates a personal org, makes the user its owner, and sets a session cookie', async () => {
-    const account = await registerAccount(env);
-    expect(account.orgId).toMatch(/^org-[0-9a-f]{16}$/);
-    const row = await testEnv.D1.prepare('SELECT org_id, role, password_hash FROM users WHERE id = ?1')
-      .bind(account.userId)
-      .first<{ org_id: string; role: string; password_hash: string }>();
-    expect(row?.org_id).toBe(account.orgId);
-    expect(row?.role).toBe('owner');
-    const org = await testEnv.D1.prepare('SELECT is_personal, plan, max_members FROM organizations WHERE id = ?1')
-      .bind(account.orgId)
-      .first<{ is_personal: number; plan: string; max_members: number }>();
-    expect(org).toEqual({ is_personal: 1, plan: 'free', max_members: 1 });
-    // The password is stored as a PBKDF2 hash, never in plain text.
-    expect(row?.password_hash.startsWith('pbkdf2-sha256$100000$')).toBe(true);
-    expect(row?.password_hash).not.toContain(TEST_PASSWORD);
-  });
+  it('the one-step register route is gone: it answers 410 and makes no account', async () => {
+    const email = `${crypto.randomUUID()}@example.test`;
+    const response = await app.request(
+      '/api/auth/register',
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password: TEST_PASSWORD }) },
+      env,
+    );
+    expect(response.status).toBe(410);
+    expect(response.headers.get('set-cookie')).toBeNull();
+    const gone = await response.json();
+    expect(gone).toMatchObject({ error: { code: 'GONE' } });
+    const users = await testEnv.D1.prepare('SELECT COUNT(*) AS n FROM users WHERE email = ?1').bind(email).first<{ n: number }>();
+    expect(users?.n).toBe(0);
 
-  it('refuses a duplicate email, a short password, and a malformed email', async () => {
+    // It says the same for an address that has an account, so it is no way to ask which addresses do.
     const account = await registerAccount(env);
-    const duplicate = await app.request(
+    const taken = await app.request(
       '/api/auth/register',
       { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: account.email, password: TEST_PASSWORD }) },
       env,
     );
-    expect(duplicate.status).toBe(409);
+    expect(taken.status).toBe(410);
+    expect(await taken.json()).toEqual(gone);
+  });
 
-    const weak = await app.request(
-      '/api/auth/register',
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'x@example.test', password: 'short' }) },
-      env,
-    );
-    expect(weak.status).toBe(400);
+  it('an account whose email was never confirmed cannot sign in with its password, and is answered as a wrong password is', async () => {
+    const account = await registerAccount(env);
+    await testEnv.D1.prepare('UPDATE users SET email_verified_at = NULL WHERE id = ?1').bind(account.userId).run();
+    const post = (body: unknown) =>
+      app.request('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, env);
 
-    const malformed = await app.request(
-      '/api/auth/register',
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: 'not-an-email', password: TEST_PASSWORD }) },
-      env,
-    );
-    expect(malformed.status).toBe(400);
+    const unconfirmed = await post({ email: account.email, password: TEST_PASSWORD });
+    const unknown = await post({ email: `nobody-${crypto.randomUUID()}@example.test`, password: TEST_PASSWORD });
+    expect(unconfirmed.status).toBe(401);
+    expect(unconfirmed.headers.get('set-cookie')).toBeNull();
+    expect(await unconfirmed.json()).toEqual(await unknown.json());
+
+    await testEnv.D1.prepare('UPDATE users SET email_verified_at = ?1 WHERE id = ?2').bind(Date.now(), account.userId).run();
+    expect((await post({ email: account.email, password: TEST_PASSWORD })).status).toBe(200);
   });
 
   it('login accepts the right password and refuses a wrong one or an unknown email with the same response', async () => {
@@ -175,15 +175,15 @@ describe('sign-up, sign-in, and sessions', () => {
     expect(formPost.status).toBe(415);
   });
 
-  it('with no session secret configured, sign-up refuses and sessions are never accepted', async () => {
+  it('with no session secret configured, sign-in refuses and sessions are never accepted', async () => {
     const account = await registerAccount(env);
     const unconfigured = httpEnv({ SESSION_SECRET: undefined });
-    const signup = await app.request(
-      '/api/auth/register',
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: `${crypto.randomUUID()}@example.test`, password: TEST_PASSWORD }) },
+    const signIn = await app.request(
+      '/api/auth/login',
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: account.email, password: TEST_PASSWORD }) },
       unconfigured,
     );
-    expect(signup.status).toBe(503);
+    expect(signIn.status).toBe(503);
 
     // A cookie that verifies under the real secret is still refused when the secret is unset.
     const cookieResponse = await app.request('/api/keys', { method: 'POST', headers: { 'content-type': 'application/json', cookie: account.cookie }, body: '{}' }, unconfigured);

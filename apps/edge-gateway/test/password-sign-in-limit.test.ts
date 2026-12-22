@@ -312,19 +312,6 @@ describe('sign-up is limited', () => {
     expect(mailer.sent).toHaveLength(MAX_SIGNUPS_PER_EMAIL);
   });
 
-  it('counts the one-step register route with the wizard, for each client address', async () => {
-    const env = mailEnv();
-    const a = freshIp();
-    for (let attempt = 0; attempt < MAX_SIGNUP_REQUESTS_PER_IP; attempt += 1) {
-      expect((await throughWeb('/api/auth/register', { email: nobody(), password: TEST_PASSWORD }, a, env)).status).toBe(201);
-    }
-    const limited = await throughWeb('/api/auth/register', { email: nobody(), password: TEST_PASSWORD }, a, env);
-    expect(limited.status).toBe(429);
-    expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
-    expect((await throughWeb('/api/auth/signup/start', signupDetails(), a, env)).status).toBe(429);
-    expect((await throughWeb('/api/auth/register', { email: nobody(), password: TEST_PASSWORD }, freshIp(), env)).status).toBe(201);
-  });
-
   it('limits how often one client address may ask for the email again', async () => {
     const env = mailEnv();
     const a = freshIp();

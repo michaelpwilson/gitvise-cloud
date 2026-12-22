@@ -42,11 +42,8 @@ const TOO_MANY = 'Too many sign-up attempts. Try again in a few minutes.';
 const USERNAME_HELD = 'that username is already being registered';
 const RESEND_TOO_SOON = 'wait a minute before asking for another email';
 
-/**
- * The limit on sign-up for each client address (see ../client-address.ts). `start` is shared with the one-step
- * `/register` route in ./auth.ts.
- */
-export function limitSignupForClient(c: Context<AppEnv>, step: 'start' | 'resend'): Promise<Response | undefined> {
+/** The limit on sign-up for each client address (see ../client-address.ts). */
+function limitSignupForClient(c: Context<AppEnv>, step: 'start' | 'resend'): Promise<Response | undefined> {
   return limitPerClient(c, { name: `signup:${step}`, max: MAX_SIGNUP_REQUESTS_PER_IP, windowMs: LIMIT_WINDOW_MS, message: TOO_MANY });
 }
 
