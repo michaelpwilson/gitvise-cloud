@@ -55,6 +55,38 @@ describe('apiContainerEnv', () => {
     expect('SECRETS_ENCRYPTION_KEY' in apiContainerEnv({ ...base, SECRETS_ENCRYPTION_KEY: '  ' } as GatewayEnv)).toBe(false);
   });
 
+  it('forwards the GitHub OAuth app to the apps/api container when all three values are set', () => {
+    const env = apiContainerEnv({
+      ...base,
+      GITHUB_OAUTH_CLIENT_ID: ' Iv1.exampleclientid ',
+      GITHUB_OAUTH_CLIENT_SECRET: 'example-only-not-a-real-secret',
+      GITHUB_OAUTH_REDIRECT_URI: 'https://web.gitvise.com/api/auth/github/callback',
+    } as GatewayEnv);
+    expect(env.GITHUB_OAUTH_CLIENT_ID).toBe('Iv1.exampleclientid');
+    expect(env.GITHUB_OAUTH_CLIENT_SECRET).toBe('example-only-not-a-real-secret');
+    expect(env.GITHUB_OAUTH_REDIRECT_URI).toBe('https://web.gitvise.com/api/auth/github/callback');
+  });
+
+  it('leaves every GitHub OAuth value out unless all three are set, so apps/api reports GitHub sign-in as not configured', () => {
+    const complete = {
+      GITHUB_OAUTH_CLIENT_ID: 'Iv1.exampleclientid',
+      GITHUB_OAUTH_CLIENT_SECRET: 'example-only-not-a-real-secret',
+      GITHUB_OAUTH_REDIRECT_URI: 'https://web.gitvise.com/api/auth/github/callback',
+    };
+    const names = Object.keys(complete) as (keyof typeof complete)[];
+    const forwarded = (env: object) => names.filter((name) => name in apiContainerEnv(env as GatewayEnv));
+    expect(forwarded(base)).toEqual([]);
+    for (const missing of names) {
+      expect(forwarded({ ...base, ...complete, [missing]: undefined })).toEqual([]);
+      expect(forwarded({ ...base, ...complete, [missing]: '  ' })).toEqual([]);
+    }
+  });
+
+  it('runs on a new container instance, because a running instance keeps the environment it started with', async () => {
+    const { API_CONTAINER_INSTANCE } = await import('../src/api-container');
+    expect(API_CONTAINER_INSTANCE).toBe('api-6');
+  });
+
   it('sends a blank audit key when the secret is unset, so apps/api reports it as missing', () => {
     expect(apiContainerEnv(base).AUDIT_SIGNING_KEY).toBe('');
   });

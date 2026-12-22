@@ -83,6 +83,21 @@ export interface GatewayEnv extends GitViseBindings {
   readonly SECRETS_ENCRYPTION_KEY?: string | undefined;
 
   /**
+   * The GitHub OAuth app behind "Continue with GitHub". All three are forwarded to the apps/api container, and only
+   * when all three are set: with any one missing, apps/api reports GitHub sign-in as not configured (503) and the
+   * web app must not show the button (`GITHUB_SIGNIN_ENABLED` on the web Worker).
+   *
+   * `GITHUB_OAUTH_CLIENT_SECRET` is a secret. The client id is public, but all three are set the same way so they
+   * change together: `wrangler secret put GITHUB_OAUTH_CLIENT_ID`, `wrangler secret put GITHUB_OAUTH_CLIENT_SECRET`,
+   * `wrangler secret put GITHUB_OAUTH_REDIRECT_URI`. The redirect URI is the web app's callback, exactly as entered
+   * in the OAuth app: `https://<web host>/api/auth/github/callback`. A running container keeps the environment it
+   * started with, so a changed value needs a new `API_CONTAINER_INSTANCE` name.
+   */
+  readonly GITHUB_OAUTH_CLIENT_ID?: string | undefined;
+  readonly GITHUB_OAUTH_CLIENT_SECRET?: string | undefined;
+  readonly GITHUB_OAUTH_REDIRECT_URI?: string | undefined;
+
+  /**
    * Plain vars, passed by the deploy (`--var`, see scripts/d1-deploy.mjs): the commit of the gitvise checkout the
    * apps/api image was built from, and this repository's own. `/api/health` reports both. See ./deployed-version.ts.
    */

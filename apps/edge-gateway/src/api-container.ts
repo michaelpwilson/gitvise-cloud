@@ -15,7 +15,8 @@ export const API_CONTAINER_PORT = 3000;
 // Bumped from api-2. A Durable Object keeps the constructor output (its envVars) it started with, so a new name is
 // the only way to make the container pick up new environment settings such as the Stripe keys.
 // Bumped from api-3 so the container picks up the self-hosting loop's settings.
-export const API_CONTAINER_INSTANCE = 'api-5';
+// Bumped from api-5 so the container picks up the GitHub OAuth app (GITHUB_OAUTH_*).
+export const API_CONTAINER_INSTANCE = 'api-6';
 
 /** Where the health daemon in the apps/api container serves its metrics. Keep it in step with start-container.sh. */
 export const API_CONTAINER_HEALTH_METRICS_URL = 'http://127.0.0.1:9464/metrics';
@@ -156,6 +157,10 @@ export type ApiContainerEnv = {
   readonly STRIPE_SECRET_KEY?: string;
   readonly STRIPE_PRICE_PRO?: string;
   readonly BILLING_RETURN_URL?: string;
+  /** All three or none. apps/api offers GitHub sign-in only when it has the whole OAuth app. */
+  readonly GITHUB_OAUTH_CLIENT_ID?: string;
+  readonly GITHUB_OAUTH_CLIENT_SECRET?: string;
+  readonly GITHUB_OAUTH_REDIRECT_URI?: string;
 } & SelfHostContainerEnv;
 
 export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
@@ -163,6 +168,7 @@ export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
     ...stripeContainerEnv(env),
     ...selfHostContainerEnv(env),
     ...secretsContainerEnv(env),
+    ...githubContainerEnv(env),
     PORT: String(API_CONTAINER_PORT),
     GITVISE_RUNTIME: 'cloudflare',
     CLOUDFLARE_GATEWAY_URL: env.CLOUDFLARE_GATEWAY_URL ?? '',
@@ -184,6 +190,28 @@ export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
 function secretsContainerEnv(env: GatewayEnv): Pick<ApiContainerEnv, 'SECRETS_ENCRYPTION_KEY'> {
   const key = env.SECRETS_ENCRYPTION_KEY?.trim();
   return key === undefined || key === '' ? {} : { SECRETS_ENCRYPTION_KEY: key };
+}
+
+type GitHubContainerEnv = Pick<
+  ApiContainerEnv,
+  'GITHUB_OAUTH_CLIENT_ID' | 'GITHUB_OAUTH_CLIENT_SECRET' | 'GITHUB_OAUTH_REDIRECT_URI'
+>;
+
+/**
+ * The GitHub OAuth app apps/api uses for "Continue with GitHub". All three values are sent, or none: with one
+ * missing or blank, apps/api gets nothing and answers 503 "GitHub sign-in is not configured", so a half-set app can
+ * never start a sign-in it cannot finish.
+ */
+function githubContainerEnv(env: GatewayEnv): GitHubContainerEnv {
+  const clientId = env.GITHUB_OAUTH_CLIENT_ID?.trim() ?? '';
+  const clientSecret = env.GITHUB_OAUTH_CLIENT_SECRET?.trim() ?? '';
+  const redirectUri = env.GITHUB_OAUTH_REDIRECT_URI?.trim() ?? '';
+  if (clientId === '' || clientSecret === '' || redirectUri === '') return {};
+  return {
+    GITHUB_OAUTH_CLIENT_ID: clientId,
+    GITHUB_OAUTH_CLIENT_SECRET: clientSecret,
+    GITHUB_OAUTH_REDIRECT_URI: redirectUri,
+  };
 }
 
 /**

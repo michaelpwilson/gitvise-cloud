@@ -339,6 +339,8 @@
 	// Non-secret config. Secrets are set with `wrangler secret put <NAME>`, never here:
 	//   ARCHITECT_FALLBACK_API_KEY, AUDIT_SIGNING_KEY, GATEWAY_API_TOKEN, INTERNAL_GATEWAY_SECRET, SESSION_SECRET, STRIPE_SECRET_KEY, STRIPE_WEBHOOK_SECRET.
 	// AUDIT_SIGNING_KEY is forwarded to the apps/api container (see apiContainerEnv). Deploys refuse when it is unset.
+	// Optional, for "Continue with GitHub": GITHUB_OAUTH_CLIENT_ID, GITHUB_OAUTH_CLIENT_SECRET, GITHUB_OAUTH_REDIRECT_URI.
+	// They reach the apps/api container only when all three are set (see githubContainerEnv).
 	// An empty ARCHITECT_FALLBACK_URL disables the external fallback.
 	"vars": {
 		// Workers AI models per tier. Verify each id in the model catalogue before deploy.
