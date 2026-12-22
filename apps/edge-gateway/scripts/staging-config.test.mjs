@@ -183,3 +183,11 @@ test('the API container has room for a replacement while the one it replaces is 
   const api = stagingConfigOf(production, resources).containers.find((container) => container.class_name === 'GitViseApiContainer');
   assert.equal(api.max_instances, 2);
 });
+
+// The database is in Western Europe. An API container started in Los Angeles spent 355ms on every query.
+test('the API container runs next to the database, in production and staging', () => {
+  for (const config of [production, stagingConfigOf(production, resources)]) {
+    const api = config.containers.find((container) => container.class_name === 'GitViseApiContainer');
+    assert.deepEqual(api.constraints, { regions: ['WEUR'] });
+  }
+});

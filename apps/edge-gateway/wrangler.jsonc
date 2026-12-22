@@ -221,7 +221,10 @@
 			"image": "../../../gitvise/apps/api/Dockerfile",
 			"image_build_context": "../../../gitvise",
 			"max_instances": 2,
-			"instance_type": "standard-2"
+			"instance_type": "standard-2",
+			// Next to the D1 databases, which are in Western Europe. One request makes several queries in turn, and each
+			// took 355ms from Los Angeles. A database moved to another region needs this moved with it.
+			"constraints": { "regions": ["WEUR"] }
 		},
 		// The check container: the sandbox with the gitvise repository's dependencies installed, so a commit of that
 		// repository can be typechecked and tested with no network. Build context is this app; run sync:native and
