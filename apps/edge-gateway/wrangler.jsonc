@@ -354,6 +354,10 @@
 		"CLOUDFLARE_GATEWAY_URL": "https://api.gitvise.com",
 		"ARCHITECT_FALLBACK_URL": "",
 		"ARCHITECT_FALLBACK_MODEL": "",
+		// Galelight Usage Credits. Only the exact text "true" turns enforcement on: every model call then reserves credit
+		// in D1 before the provider is called, and an organisation without enough is refused with 402. Staging sets its
+		// own value from staging.resources.json (usageCreditsEnforced). Keep "false" here until top-ups are live.
+		"USAGE_CREDITS_ENFORCED": "false",
 		// Stripe Checkout. Price ids come from the Stripe dashboard. Empty means that product is not sold.
 		"STRIPE_PRICE_PRO": "price_1UdYpERVRTem0kIN5DU0WpdQ",
 		"STRIPE_PRICE_BUSINESS_SEAT": "price_1UdZBDRVRTem0kINgiVEW2CQ",

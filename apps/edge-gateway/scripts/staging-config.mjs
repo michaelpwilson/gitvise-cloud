@@ -12,7 +12,8 @@
  *     "workersSubdomain": "<the account's workers.dev subdomain>",
  *     "d1DatabaseId": "<id of the gitvise-staging D1 database>",
  *     "kvNamespaceId": "<id of the staging KV namespace>",
- *     "selfHost": { "workspaceId": "...", "repositoryId": "...", "dailyTokenCeiling": 500000 }   (optional)
+ *     "selfHost": { "workspaceId": "...", "repositoryId": "...", "dailyTokenCeiling": 500000 },  (optional)
+ *     "usageCreditsEnforced": true   (optional; true makes every model call reserve Galelight Usage Credits)
  *   }
  * Output: wrangler.staging.jsonc, beside wrangler.jsonc so relative paths (images, migrations) still hold.
  *
@@ -164,6 +165,12 @@ export function stagingConfigOf(production, resources) {
       SELF_HOST_DAILY_TOKEN_CEILING: String(dailyTokenCeiling),
     });
   }
+  // Usage Credits are enforced on staging only when the resources file says so. Production's own value is never copied.
+  const enforced = resources.usageCreditsEnforced ?? false;
+  if (typeof enforced !== 'boolean') {
+    throw new Error('staging.resources.json: usageCreditsEnforced must be true or false');
+  }
+  vars.USAGE_CREDITS_ENFORCED = enforced ? 'true' : 'false';
   config.vars = vars;
   return config;
 }

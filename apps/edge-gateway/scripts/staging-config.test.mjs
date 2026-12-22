@@ -114,3 +114,11 @@ test('the production config object is not changed', () => {
   stagingConfigOf(production, resources);
   assert.equal(JSON.stringify(production), before);
 });
+
+test('Usage Credits are off in production and on staging unless staging.resources.json turns them on', () => {
+  assert.equal(production.vars.USAGE_CREDITS_ENFORCED, 'false');
+  assert.equal(stagingConfigOf(production, resources).vars.USAGE_CREDITS_ENFORCED, 'false');
+  assert.equal(stagingConfigOf(production, { ...resources, usageCreditsEnforced: false }).vars.USAGE_CREDITS_ENFORCED, 'false');
+  assert.equal(stagingConfigOf(production, { ...resources, usageCreditsEnforced: true }).vars.USAGE_CREDITS_ENFORCED, 'true');
+  assert.throws(() => stagingConfigOf(production, { ...resources, usageCreditsEnforced: 'true' }), /usageCreditsEnforced/);
+});
