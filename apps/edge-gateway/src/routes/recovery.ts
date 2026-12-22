@@ -1,5 +1,6 @@
 import { Hono, type Context } from 'hono';
 import type { AppEnv } from '../app-env';
+import { clientAddress } from '../client-address';
 import { roleFor } from '../auth/principal';
 import { sessionSecret, startSession } from '../auth/session-issue';
 import { base64url, hashPassword, randomBytes, randomHex, sha256Hex } from '../crypto';
@@ -170,24 +171,17 @@ function configuredAppUrl(c: Context<AppEnv>): string | undefined {
 }
 
 /**
- * The address Cloudflare reports for a request one Worker makes to another zone's Worker. It is the same for every
- * such request, so it names no client.
- */
-const WORKER_SUBREQUEST_ADDRESS = '2a06:98c0:3600::103';
-
-/**
- * Counts a request against its client address, read from `cf-connecting-ip` as ./rate-limit.ts reads it. Cloudflare
- * sets that header at the edge and a caller cannot override it. Callers without one share a bucket.
+ * Counts a request against its client address (see ../client-address.ts). Callers without one share a bucket.
  *
- * The web app reaches these routes through its own Worker, and nothing signed tells this gateway which browser a
- * proxied request came from. When Cloudflare reports the shared Worker address, a per-client limit would be one limit
- * for everybody, and ten requests would stop recovery for every account. Those requests are not counted here. They
- * are still held by the per-address limit, which is the protection that does not depend on the client address.
+ * A request from the address every Worker subrequest shares names no client: a per-client limit on it would be one
+ * limit for everybody, and ten requests would stop recovery for every account. Those requests are not counted here.
+ * They are still held by the per-address limit, which is the protection that does not depend on the client address.
+ * The web app's own requests come through its service binding with the browser's address, and are counted.
  */
 async function countForClient(c: Context<AppEnv>, bucket: 'ip' | 'redeem-ip'): Promise<number> {
-  const address = c.req.header('cf-connecting-ip') ?? 'unknown';
-  if (address === WORKER_SUBREQUEST_ADDRESS) return 0;
-  return count(c, `${bucket}:${address}`);
+  const client = clientAddress(c);
+  if (client.shared) return 0;
+  return count(c, `${bucket}:${client.address}`);
 }
 
 /** Adds one to a counter that starts a 15-minute window on its first use. Atomic: see GatewayKvEntry. */

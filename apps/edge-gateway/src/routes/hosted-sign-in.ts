@@ -4,7 +4,7 @@ import type { AppEnv } from '../app-env';
 import { roleFor } from '../auth/principal';
 import { sessionSecret, startSession } from '../auth/session-issue';
 import { signedInternalHeaders } from '../internal/outbound';
-import { limitForwardedRequest } from '../rate-limit';
+import { limitForwardedRequest, limitSignIn, type SignInRoute } from '../rate-limit';
 
 /** The apps/api routes that check a sign-in for this gateway. They must match `gateway-sign-in.controller.ts` there. */
 export const PASSKEY_VERIFY_PATH = '/internal/auth/passkey/verify';
@@ -29,7 +29,8 @@ const MAX_BODY_BYTES = 16 * 1024;
  * `POST /api/v1/auth/assertion/options` and is spent by the check, so an assertion works once.
  *
  * `POST /github/exchange` takes the `code` and `state` GitHub sent back. The web app's callback calls it, server to
- * server, and passes the cookie on to the browser. apps/api spends the single-use state, exchanges the code and
+ * server over its service binding, with the browser's address (see ../client-address.ts), and passes the cookie on
+ * to the browser. apps/api spends the single-use state, exchanges the code and
  * matches GitHub's verified primary email to an account. GitHub never creates an account.
  *
  * No assertion, code, state or email is written to a log.
@@ -37,7 +38,7 @@ const MAX_BODY_BYTES = 16 * 1024;
 export const hostedSignInRoutes = new Hono<AppEnv>();
 
 hostedSignInRoutes.post('/passkey/verify', async (c) => {
-  const input = await signInInput(c);
+  const input = await signInInput(c, 'passkey-verify');
   if (input instanceof Response) return input;
   const { secret, body } = input;
   if (typeof body['response'] !== 'object' || body['response'] === null || Array.isArray(body['response'])) {
@@ -64,7 +65,7 @@ hostedSignInRoutes.post('/passkey/verify', async (c) => {
 });
 
 hostedSignInRoutes.post('/github/exchange', async (c) => {
-  const input = await signInInput(c);
+  const input = await signInInput(c, 'github-exchange');
   if (input instanceof Response) return input;
   const { secret, body } = input;
   const { code, state } = body;
@@ -102,11 +103,14 @@ interface SignInAccount {
 }
 
 /**
- * Everything that can be refused before apps/api is asked: the session key, the content type, the rate limit and the
- * body. A passkey challenge and a GitHub state are both single-use, so nothing is spent on a request the gateway
+ * Everything that can be refused before apps/api is asked: the session key, the content type, the rate limits (the
+ * general one, then ten attempts a minute for each client address on this route) and the body. A passkey challenge and a GitHub state are both single-use, so nothing is spent on a request the gateway
  * could not finish.
  */
-async function signInInput(c: Context<AppEnv>): Promise<{ secret: string; body: Record<string, unknown> } | Response> {
+async function signInInput(
+  c: Context<AppEnv>,
+  route: SignInRoute,
+): Promise<{ secret: string; body: Record<string, unknown> } | Response> {
   const secret = sessionSecret(c);
   if (secret === undefined) return refuse(c, 503, 'UNCONFIGURED', 'SESSION_SECRET is not set');
   if ((c.env.INTERNAL_GATEWAY_SECRET ?? '') === '') return refuse(c, 503, 'UNCONFIGURED', 'INTERNAL_GATEWAY_SECRET is not set');
@@ -115,7 +119,7 @@ async function signInInput(c: Context<AppEnv>): Promise<{ secret: string; body: 
   if (!(c.req.header('content-type') ?? '').toLowerCase().startsWith('application/json')) {
     return refuse(c, 415, 'UNSUPPORTED_MEDIA_TYPE', 'this request must be JSON');
   }
-  const limited = await limitForwardedRequest(c, undefined);
+  const limited = (await limitForwardedRequest(c, undefined)) ?? (await limitSignIn(c, route));
   if (limited !== undefined) return limited;
 
   const bytes = new Uint8Array(await c.req.raw.arrayBuffer().catch(() => new ArrayBuffer(0)));

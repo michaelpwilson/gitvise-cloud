@@ -27,7 +27,8 @@ import { createCheckoutSession, verifyStripeSignature, type StripeEvent } from '
 import { isPaidTier, PLANS, TOPUP_PACK, type PaidTier } from './billing/plans';
 import { changeSeats } from './billing/seats';
 import { refuseCrossSiteWrite, requireOperator, requireOwner, requirePrincipal, resolvePrincipal } from './auth/principal';
-import { limitForwardedRequest } from './rate-limit';
+import { limitForwardedRequest, limitSignIn } from './rate-limit';
+import { CLIENT_ADDRESS_HEADER } from './client-address';
 import { GATEWAY_IDENTITY_HEADERS, setGatewayIdentity } from './auth/gateway-identity';
 import { authRoutes } from './routes/auth';
 import { keyRoutes } from './routes/keys';
@@ -573,6 +574,21 @@ function neverForwarded(pathname: string): boolean {
   }
 }
 
+/**
+ * apps/api's route that starts a GitHub sign-in. It needs no session and stores a single-use state on every call, so
+ * it is held by the sign-in limit as well as the general one. Tested as sent and as decoded, like `neverForwarded`.
+ */
+const GITHUB_START = /^\/+api\/+v1\/+auth\/+github\/+start\/*$/i;
+
+function startsGithubSignIn(pathname: string): boolean {
+  if (GITHUB_START.test(pathname)) return true;
+  try {
+    return GITHUB_START.test(decodeURIComponent(pathname));
+  } catch {
+    return false;
+  }
+}
+
 app.all('*', async (c) => {
   const incoming = new URL(c.req.url);
   if (neverForwarded(incoming.pathname)) {
@@ -587,6 +603,8 @@ app.all('*', async (c) => {
   for (const name of [...headers.keys()]) {
     if (name.toLowerCase().startsWith(INTERNAL_HEADER_PREFIX)) headers.delete(name);
   }
+  // The client address is for this gateway's limits only. apps/api is never given one to believe.
+  headers.delete(CLIENT_ADDRESS_HEADER);
   headers.set('x-forwarded-host', incoming.host);
   headers.set('x-forwarded-proto', incoming.protocol.replace(':', ''));
   // The timer has validated the caller's trace ID (or made a new one). apps/api gets that exact value, so its logs and
@@ -598,7 +616,9 @@ app.all('*', async (c) => {
   // its identity attached here. Any other caller is forwarded with no identity, and the container checks its own
   // bearer token (for example a personal access token used by Git). A caller's identity headers are never kept.
   const principal = await resolvePrincipal(c);
-  const limited = await limitForwardedRequest(c, principal);
+  const limited =
+    (await limitForwardedRequest(c, principal)) ??
+    (startsGithubSignIn(incoming.pathname) ? await limitSignIn(c, 'github-start') : undefined);
   if (limited !== undefined) return limited;
   if (principal !== undefined) {
     const refusal = refuseCrossSiteWrite(c, principal);

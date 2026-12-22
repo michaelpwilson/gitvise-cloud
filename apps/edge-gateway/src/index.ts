@@ -31,6 +31,8 @@ export { PreviewContainer } from './previews/preview-container';
 export { GitViseCheckSandbox } from './checks/check-sandbox';
 export { UserNotificationDO } from './realtime/user-notification.do';
 export { ChatRoomDO } from './realtime/chat-room.do';
+// The web Worker's way in. It is bound by name from apps/web's wrangler.jsonc and has no URL. See ./web-entry.ts.
+export { WebWorkerEntry } from './web-entry';
 
 export default {
   fetch: app.fetch,
