@@ -75,6 +75,13 @@ export interface GatewayEnv extends GitViseBindings {
    */
   readonly AUDIT_SIGNING_KEY?: string | undefined;
 
+  /**
+   * Plain vars, passed by the deploy (`--var`, see scripts/d1-deploy.mjs): the commit of the gitvise checkout the
+   * apps/api image was built from, and this repository's own. `/api/health` reports both. See ./deployed-version.ts.
+   */
+  readonly APP_COMMIT?: string | undefined;
+  readonly GATEWAY_COMMIT?: string | undefined;
+
   /** Secret. Stripe API key used for Checkout sessions. */
   readonly STRIPE_SECRET_KEY?: string | undefined;
   /** Secret. Signing secret for webhook endpoints (`whsec_...`). Without it, the webhook route refuses everything. */

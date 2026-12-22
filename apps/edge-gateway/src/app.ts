@@ -41,6 +41,7 @@ import { readJson } from './http';
 import { assertLeaseOwner, forgetLease, recordLeaseOwner, scopeFlowSpec, scopeId, unscopeId } from './tenancy';
 import type { GatewayEnv } from './env';
 import { API_CONTAINER_INSTANCE, auditSigningConfigured } from './api-container';
+import { deployedVersion } from './deployed-version';
 
 export type { AppEnv } from './app-env';
 
@@ -147,7 +148,9 @@ app.notFound((c) => c.json({ error: { code: 'NOT_FOUND', message: 'no such route
  * Liveness. Unauthenticated, so load balancers can call it. `auditSigningConfigured` is presence only, so an operator
  * can see whether apps/api will record signed audit events, without the key ever being returned.
  */
-app.get('/api/health', (c) => c.json({ ok: true, auditSigningConfigured: auditSigningConfigured(c.env) }));
+app.get('/api/health', (c) =>
+  c.json({ ok: true, auditSigningConfigured: auditSigningConfigured(c.env), version: deployedVersion(c.env) }),
+);
 
 // Authentication. Sign-up and sign-in are public. Everything under /v1 and /api/billing needs a principal.
 // The operator token is checked only under /api/admin, so it cannot act as a tenant anywhere.

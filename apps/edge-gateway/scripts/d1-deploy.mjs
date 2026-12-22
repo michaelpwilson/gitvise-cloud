@@ -35,6 +35,7 @@ import { copyFileSync, existsSync, readdirSync, readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
+import { commitVarArgs } from './commit-vars.mjs';
 
 // GITVISE_DEPLOY_ENV=staging targets the staging copy: its own database and the generated wrangler.staging.jsonc
 // (see scripts/staging-config.mjs). Any other value is refused, so a typo can never fall through to production.
@@ -224,7 +225,14 @@ function main() {
   // Staging replaces its containers at once: there is no traffic to protect, and a gradual rollout would leave the
   // old image serving the checks that follow a deploy.
   const deployArgs = staging ? ['deploy', ...configArgs, '--containers-rollout=immediate'] : ['deploy'];
-  const deploy = spawnSync('npx', ['wrangler', ...deployArgs], { cwd: gatewayRoot, stdio: 'inherit' });
+  let commitArgs;
+  try {
+    // Which commits this gateway is built from, for /api/health. See scripts/commit-vars.mjs.
+    commitArgs = commitVarArgs(process.env);
+  } catch (error) {
+    fail(`${error instanceof Error ? error.message : String(error)}. Nothing was deployed.`);
+  }
+  const deploy = spawnSync('npx', ['wrangler', ...deployArgs, ...commitArgs], { cwd: gatewayRoot, stdio: 'inherit' });
   if (deploy.status !== 0) process.exit(deploy.status ?? 1);
 }
 
