@@ -45,6 +45,16 @@ describe('apiContainerEnv', () => {
     expect(env.AUDIT_SIGNING_KEY).toBe(AUDIT_KEY);
   });
 
+  it('forwards the secrets encryption key, so repository secrets and webhook signing secrets work in the container', () => {
+    const key = 'AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=';
+    expect(apiContainerEnv({ ...base, SECRETS_ENCRYPTION_KEY: ` ${key} ` } as GatewayEnv).SECRETS_ENCRYPTION_KEY).toBe(key);
+  });
+
+  it('leaves the secrets encryption key out when it is unset or blank, so apps/api fails closed with 503', () => {
+    expect('SECRETS_ENCRYPTION_KEY' in apiContainerEnv(base)).toBe(false);
+    expect('SECRETS_ENCRYPTION_KEY' in apiContainerEnv({ ...base, SECRETS_ENCRYPTION_KEY: '  ' } as GatewayEnv)).toBe(false);
+  });
+
   it('sends a blank audit key when the secret is unset, so apps/api reports it as missing', () => {
     expect(apiContainerEnv(base).AUDIT_SIGNING_KEY).toBe('');
   });

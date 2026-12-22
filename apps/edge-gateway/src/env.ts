@@ -76,6 +76,13 @@ export interface GatewayEnv extends GitViseBindings {
   readonly AUDIT_SIGNING_KEY?: string | undefined;
 
   /**
+   * Secret. 32 random bytes, base64 (`openssl rand -base64 32`). Forwarded to the apps/api container, which encrypts
+   * repository secrets and user webhook signing secrets with it. Without it those features answer 503. Losing it
+   * makes every stored secret unreadable. Set with `wrangler secret put SECRETS_ENCRYPTION_KEY`.
+   */
+  readonly SECRETS_ENCRYPTION_KEY?: string | undefined;
+
+  /**
    * Plain vars, passed by the deploy (`--var`, see scripts/d1-deploy.mjs): the commit of the gitvise checkout the
    * apps/api image was built from, and this repository's own. `/api/health` reports both. See ./deployed-version.ts.
    */

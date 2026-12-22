@@ -15,7 +15,7 @@ export const API_CONTAINER_PORT = 3000;
 // Bumped from api-2. A Durable Object keeps the constructor output (its envVars) it started with, so a new name is
 // the only way to make the container pick up new environment settings such as the Stripe keys.
 // Bumped from api-3 so the container picks up the self-hosting loop's settings.
-export const API_CONTAINER_INSTANCE = 'api-4';
+export const API_CONTAINER_INSTANCE = 'api-5';
 
 /** Where the health daemon in the apps/api container serves its metrics. Keep it in step with start-container.sh. */
 export const API_CONTAINER_HEALTH_METRICS_URL = 'http://127.0.0.1:9464/metrics';
@@ -147,6 +147,7 @@ export type ApiContainerEnv = {
   readonly CLOUDFLARE_GATEWAY_URL: string;
   readonly INTERNAL_GATEWAY_SECRET: string;
   readonly AUDIT_SIGNING_KEY: string;
+  readonly SECRETS_ENCRYPTION_KEY?: string;
   readonly NATIVE_CORE_HEALTH_METRICS_URL: string;
   readonly WEBAUTHN_RP_ID: string;
   readonly WEBAUTHN_RP_NAME: string;
@@ -161,6 +162,7 @@ export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
   return {
     ...stripeContainerEnv(env),
     ...selfHostContainerEnv(env),
+    ...secretsContainerEnv(env),
     PORT: String(API_CONTAINER_PORT),
     GITVISE_RUNTIME: 'cloudflare',
     CLOUDFLARE_GATEWAY_URL: env.CLOUDFLARE_GATEWAY_URL ?? '',
@@ -173,6 +175,15 @@ export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
     WEBAUTHN_RP_NAME: env.WEBAUTHN_RP_NAME ?? '',
     WEBAUTHN_ORIGINS: env.WEBAUTHN_ORIGINS ?? '',
   };
+}
+
+/**
+ * The key apps/api encrypts repository secrets and webhook signing secrets with. Left out when unset or blank, so
+ * apps/api refuses secret features with 503 instead of starting with a key it cannot use.
+ */
+function secretsContainerEnv(env: GatewayEnv): Pick<ApiContainerEnv, 'SECRETS_ENCRYPTION_KEY'> {
+  const key = env.SECRETS_ENCRYPTION_KEY?.trim();
+  return key === undefined || key === '' ? {} : { SECRETS_ENCRYPTION_KEY: key };
 }
 
 /**
