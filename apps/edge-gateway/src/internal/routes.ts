@@ -6,6 +6,7 @@ import { constraintFailure, parseStatement, runBatch, runQuery, type D1WireState
 import { INTERNAL_HEADERS, INTERNAL_MAX_SKEW_MS, STREAMED_BODY, UNSIGNED_PAYLOAD, verifyInternalSignature } from './signature';
 import { kvRoutes } from './kv';
 import { portRoutes } from './ports';
+import { nonceShardName } from './nonce';
 import { queueRoutes } from './queues';
 import { deleteVectors, queryVectors, upsertVectors } from './vector';
 import { pushChat, pushNotification } from '../realtime/routes';
@@ -50,10 +51,7 @@ const requireInternal: MiddlewareHandler<AppEnv> = async (c, next) => {
   // Claimed after the signature passes, so an unsigned caller cannot fill the nonce table. The claim lasts past
   // the skew window, so a captured request stays refused for as long as its signature would still verify.
   const nonce = c.req.header(INTERNAL_HEADERS.nonce) ?? '';
-  const fresh = await c.env.KV_ENTRIES.getByName(`nonce:${nonce}`).put('1', {
-    ifAbsent: true,
-    ttlMs: 2 * INTERNAL_MAX_SKEW_MS,
-  });
+  const fresh = await c.env.KV_ENTRIES.getByName(nonceShardName(nonce)).claim(nonce, 2 * INTERNAL_MAX_SKEW_MS);
   if (!fresh) return c.json({ code: 'UNAUTHORIZED', message: 'request nonce was already used' }, 401);
   return next();
 };

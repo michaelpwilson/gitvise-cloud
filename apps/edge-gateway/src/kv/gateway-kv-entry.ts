@@ -13,6 +13,8 @@ import { DurableObject } from 'cloudflare:workers';
  */
 
 const ENTRY = 'entry';
+/** Expired claims are dropped at most this often, so a busy shard does not scan its table on every claim. */
+const PRUNE_EVERY_MS = 60_000;
 
 interface StoredEntry {
   readonly value: string;
@@ -84,6 +86,50 @@ export class GatewayKvEntry extends DurableObject<unknown> {
     if (entry === undefined) return false;
     this.write({ value: entry.value, expiresAt: now + ttlMs });
     return true;
+  }
+
+  /**
+   * Records `id` as used for `ttlMs` and returns true, or returns false when a live claim for it is already here.
+   * One object holds many claims, so a caller that needs one answer per request (the internal nonce check) can share
+   * a running object instead of making one per id. Runs without an `await`, so two claims for one id cannot both win.
+   */
+  claim(id: string, ttlMs: number): boolean {
+    const now = Date.now();
+    this.claimTable();
+    if (now - this.prunedAt >= PRUNE_EVERY_MS) this.pruneClaims(now);
+    const written = this.ctx.storage.sql.exec(
+      `INSERT INTO claims (id, expires_at) VALUES (?1, ?2)
+       ON CONFLICT (id) DO UPDATE SET expires_at = excluded.expires_at WHERE claims.expires_at <= ?3`,
+      id,
+      now + ttlMs,
+      now,
+    ).rowsWritten;
+    return written > 0;
+  }
+
+  /** Drops every expired claim. `claim` calls this about once a minute. */
+  pruneClaims(now: number = Date.now()): void {
+    this.claimTable();
+    this.ctx.storage.sql.exec('DELETE FROM claims WHERE expires_at <= ?1', now);
+    this.prunedAt = now;
+  }
+
+  /** How many claims this object holds, expired ones included until the next prune. */
+  claimCount(): number {
+    this.claimTable();
+    return Number(this.ctx.storage.sql.exec('SELECT COUNT(*) AS n FROM claims').one()['n']);
+  }
+
+  private prunedAt = 0;
+  private hasClaimTable = false;
+
+  private claimTable(): void {
+    if (this.hasClaimTable) return;
+    this.ctx.storage.sql.exec(
+      'CREATE TABLE IF NOT EXISTS claims (id TEXT PRIMARY KEY, expires_at INTEGER NOT NULL) WITHOUT ROWID',
+    );
+    this.ctx.storage.sql.exec('CREATE INDEX IF NOT EXISTS claims_expires_at ON claims (expires_at)');
+    this.hasClaimTable = true;
   }
 
   private live(now: number): StoredEntry | undefined {
