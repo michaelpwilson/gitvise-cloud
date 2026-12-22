@@ -51,6 +51,26 @@ export interface GatewayEnv extends GitViseBindings {
   readonly CLOUDFLARE_GATEWAY_URL?: string | undefined;
 
   /**
+   * The origin pull request previews are served on, with no trailing slash, for example this Worker's workers.dev URL
+   * or a host kept only for previews. It must reach this Worker. The pages served there are a tenant's own app, so do
+   * not use a host people sign in on. Empty or unset turns pull request previews off. Plain var in wrangler.jsonc.
+   */
+  readonly PREVIEW_PUBLIC_ORIGIN?: string | undefined;
+
+  /**
+   * Base URL of the screenshot Worker (gitvise/apps/screenshot-worker), which holds the Browser Rendering binding.
+   * apps/api calls it to take the screenshot and console check of a pull request preview. Plain var in wrangler.jsonc.
+   * Forwarded to the apps/api container only together with SCREENSHOT_SIGNING_SECRET and PREVIEW_PUBLIC_ORIGIN.
+   */
+  readonly SCREENSHOT_WORKER_URL?: string | undefined;
+
+  /**
+   * Secret. HMAC key shared with the screenshot Worker, at least 32 characters. Set the same value on both with
+   * `wrangler secret put SCREENSHOT_SIGNING_SECRET`.
+   */
+  readonly SCREENSHOT_SIGNING_SECRET?: string | undefined;
+
+  /**
    * Secret. Operator key for internal jobs only (manual reconciliation under `/api/admin/*`). It is never a tenant
    * credential: `/v1/*` and `/api/billing/*` refuse it. Set with `wrangler secret put GATEWAY_API_TOKEN`.
    */

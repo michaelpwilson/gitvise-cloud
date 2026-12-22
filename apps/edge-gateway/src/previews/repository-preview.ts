@@ -14,7 +14,7 @@ export const PREVIEW_JOB_NAME = 'repository-preview-start';
 /** Must match apps/api's PREVIEW_ARCHIVE_PATH and PREVIEW_STATE_PATH. */
 const ARCHIVE_PATH = '/internal/previews/archive';
 const STATE_PATH = '/internal/previews/state';
-const CONTAINER_ORIGIN = 'http://api-container';
+export const CONTAINER_ORIGIN = 'http://api-container';
 /** Time for `npm install` and the dev server to answer. The queue's delivery budget is longer than this. */
 const READY_TIMEOUT_MS = 8 * 60 * 1000;
 const READY_POLL_MS = 3_000;
@@ -41,7 +41,7 @@ export function previewJobOf(data: unknown): PreviewJob | undefined {
   return { repoId, previewId, commitSha, workflowFilePath };
 }
 
-type PreviewStub = DurableObjectStub<PreviewContainer>;
+export type PreviewStub = DurableObjectStub<PreviewContainer>;
 
 /** apps/api answered a preview request with a non-2xx status. The status decides whether a retry can help. */
 export class PreviewApiError extends Error {
@@ -95,7 +95,7 @@ export async function runRepositoryPreview(env: GatewayEnv, job: PreviewJob): Pr
   }
 }
 
-async function fetchArchive(env: GatewayEnv, job: PreviewJob): Promise<Uint8Array> {
+export async function fetchArchive(env: GatewayEnv, job: Pick<PreviewJob, 'repoId' | 'commitSha'>): Promise<Uint8Array> {
   const path = `${ARCHIVE_PATH}?repoId=${job.repoId}&commit=${job.commitSha}`;
   const headers = await signedInternalHeaders(requireSecret(env), 'GET', path, new Uint8Array());
   const response = await apiContainer(env).fetch(new Request(`${CONTAINER_ORIGIN}${path}`, { method: 'GET', headers }));
@@ -127,7 +127,7 @@ async function reportState(
   }
 }
 
-async function supervisorCall(
+export async function supervisorCall(
   container: PreviewStub,
   path: string,
   body: Uint8Array,
@@ -147,7 +147,7 @@ async function supervisorCall(
 }
 
 /** Polls the supervisor until the app answers. A preview that exits, or never answers in time, is an error. */
-async function waitForApp(container: PreviewStub): Promise<void> {
+export async function waitForApp(container: PreviewStub): Promise<void> {
   const deadline = Date.now() + READY_TIMEOUT_MS;
   for (;;) {
     const response = await container.containerFetch(new Request('http://preview/ready'), PREVIEW_SUPERVISOR_PORT);
@@ -159,11 +159,11 @@ async function waitForApp(container: PreviewStub): Promise<void> {
   }
 }
 
-function apiContainer(env: GatewayEnv) {
+export function apiContainer(env: GatewayEnv) {
   return env.GitViseApiContainer.getByName(API_CONTAINER_INSTANCE);
 }
 
-function requireSecret(env: GatewayEnv): string {
+export function requireSecret(env: GatewayEnv): string {
   const secret = env.INTERNAL_GATEWAY_SECRET ?? '';
   if (secret === '') throw new Error('preview is not configured: INTERNAL_GATEWAY_SECRET is unset');
   return secret;

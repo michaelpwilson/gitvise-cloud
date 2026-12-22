@@ -161,6 +161,10 @@ export type ApiContainerEnv = {
   readonly GITHUB_OAUTH_CLIENT_ID?: string;
   readonly GITHUB_OAUTH_CLIENT_SECRET?: string;
   readonly GITHUB_OAUTH_REDIRECT_URI?: string;
+  /** All three or none. apps/api captures a pull request preview only when it can reach the screenshot Worker. */
+  readonly SCREENSHOT_WORKER_URL?: string;
+  readonly SCREENSHOT_SIGNING_SECRET?: string;
+  readonly SCREENSHOT_ALLOWED_HOSTS?: string;
 } & SelfHostContainerEnv;
 
 export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
@@ -169,6 +173,7 @@ export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
     ...selfHostContainerEnv(env),
     ...secretsContainerEnv(env),
     ...githubContainerEnv(env),
+    ...screenshotContainerEnv(env),
     PORT: String(API_CONTAINER_PORT),
     GITVISE_RUNTIME: 'cloudflare',
     CLOUDFLARE_GATEWAY_URL: env.CLOUDFLARE_GATEWAY_URL ?? '',
@@ -190,6 +195,30 @@ export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
 function secretsContainerEnv(env: GatewayEnv): Pick<ApiContainerEnv, 'SECRETS_ENCRYPTION_KEY'> {
   const key = env.SECRETS_ENCRYPTION_KEY?.trim();
   return key === undefined || key === '' ? {} : { SECRETS_ENCRYPTION_KEY: key };
+}
+
+type ScreenshotContainerEnv = Pick<
+  ApiContainerEnv,
+  'SCREENSHOT_WORKER_URL' | 'SCREENSHOT_SIGNING_SECRET' | 'SCREENSHOT_ALLOWED_HOSTS'
+>;
+
+/**
+ * What apps/api needs to take the screenshot and console check of a pull request preview: the screenshot Worker, the
+ * secret it shares with that Worker, and the one host a capture may load, which is the host previews are served on.
+ * All three are sent, or none: with any missing, apps/api treats visual capture as not configured and a preview
+ * simply has no screenshot.
+ */
+function screenshotContainerEnv(env: GatewayEnv): ScreenshotContainerEnv {
+  const workerUrl = env.SCREENSHOT_WORKER_URL?.trim() ?? '';
+  const secret = env.SCREENSHOT_SIGNING_SECRET?.trim() ?? '';
+  let previewHost = '';
+  try {
+    previewHost = new URL(env.PREVIEW_PUBLIC_ORIGIN?.trim() ?? '').hostname;
+  } catch {
+    previewHost = '';
+  }
+  if (workerUrl === '' || secret === '' || previewHost === '') return {};
+  return { SCREENSHOT_WORKER_URL: workerUrl, SCREENSHOT_SIGNING_SECRET: secret, SCREENSHOT_ALLOWED_HOSTS: previewHost };
 }
 
 type GitHubContainerEnv = Pick<

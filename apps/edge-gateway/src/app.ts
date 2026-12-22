@@ -28,6 +28,7 @@ import { isPaidTier, PLANS, TOPUP_PACK, type PaidTier } from './billing/plans';
 import { changeSeats } from './billing/seats';
 import { refuseCrossSiteWrite, requireOperator, requireOwner, requirePrincipal, resolvePrincipal } from './auth/principal';
 import { limitForwardedRequest } from './rate-limit';
+import { PULL_PREVIEW_ROUTE, servePullRequestPreview } from './previews/pull-request-preview';
 import { GATEWAY_IDENTITY_HEADERS, setGatewayIdentity } from './auth/gateway-identity';
 import { authRoutes } from './routes/auth';
 import { keyRoutes } from './routes/keys';
@@ -572,6 +573,10 @@ function neverForwarded(pathname: string): boolean {
     return true;
   }
 }
+
+// A pull request's preview, at the link apps/api stores on the pull request. The link is the credential, so no
+// principal is resolved and nothing of the visitor's identity is forwarded (src/previews/pull-request-preview.ts).
+app.all(PULL_PREVIEW_ROUTE, (c) => servePullRequestPreview(c.req.raw, c.env));
 
 app.all('*', async (c) => {
   const incoming = new URL(c.req.url);

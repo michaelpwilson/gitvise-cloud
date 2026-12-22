@@ -10,6 +10,13 @@ import {
   previewJobOf,
   runRepositoryPreview,
 } from '../previews/repository-preview';
+import {
+  PULL_PREVIEW_START_JOB,
+  PULL_PREVIEW_STOP_JOB,
+  pullPreviewJobOf,
+  runPullRequestPreview,
+  stopPullRequestPreview,
+} from '../previews/pull-request-preview';
 
 export { API_JOBS_QUEUE };
 
@@ -180,6 +187,10 @@ async function deliver(env: GatewayEnv, job: ApiJobMessage, attemptsMade: number
   if (job.queue === PREVIEW_JOB_QUEUE && job.jobName === PREVIEW_JOB_NAME) {
     return runPreviewJob(env, job);
   }
+  // The same holds for a pull request's preview: its start, and the stop a closed or merged pull request queues.
+  if (job.queue === PREVIEW_JOB_QUEUE && (job.jobName === PULL_PREVIEW_START_JOB || job.jobName === PULL_PREVIEW_STOP_JOB)) {
+    return runPullPreviewJob(env, job);
+  }
   const secret = env.INTERNAL_GATEWAY_SECRET ?? '';
   if (secret === '') throw new TransportFailed('delivery is not configured');
 
@@ -266,6 +277,28 @@ async function runPreviewJob(env: GatewayEnv, job: ApiJobMessage): Promise<Deliv
       return 'unrecoverable';
     }
     console.error(`repository preview ${job.jobId} failed: ${reason}`);
+    throw new ProcessorFailed(500);
+  }
+}
+
+/** A pull request preview job the gateway runs: a start, or a stop. Settled the same way as a repository preview. */
+async function runPullPreviewJob(env: GatewayEnv, job: ApiJobMessage): Promise<DeliveryStatus> {
+  const preview = pullPreviewJobOf(job.data);
+  if (preview === undefined) return 'unrecoverable';
+  try {
+    if (job.jobName === PULL_PREVIEW_STOP_JOB) {
+      await stopPullRequestPreview(env, preview);
+    } else {
+      await runPullRequestPreview(env, preview);
+    }
+    return 'completed';
+  } catch (error: unknown) {
+    const reason = error instanceof Error ? error.message : 'unknown error';
+    if (error instanceof PreviewUnrecoverable) {
+      console.error(`pull request preview ${job.jobId} is unrecoverable: ${reason}`);
+      return 'unrecoverable';
+    }
+    console.error(`pull request preview ${job.jobId} (${job.jobName}) failed: ${reason}`);
     throw new ProcessorFailed(500);
   }
 }
