@@ -1,6 +1,6 @@
 import { NonRetryableTaskError, type SwarmTaskHandler, type SwarmTaskMessage } from '@galelight/adapter-cloudflare';
 import type { JsonValue } from '@galelight/core';
-import { API_CONTAINER_INSTANCE } from '../api-container';
+import { apiContainer } from '../api-container';
 import type { GatewayEnv } from '../env';
 import { signedInternalHeaders } from '../internal/outbound';
 import { createEdgeServices } from '../composition';
@@ -59,7 +59,7 @@ async function postBuildStep(env: GatewayEnv, task: SwarmTaskMessage): Promise<J
     headers: { ...headers, 'content-type': 'application/json' },
     body,
   });
-  const container = env.GitViseApiContainer.getByName(API_CONTAINER_INSTANCE);
+  const container = apiContainer(env);
   const response = await withTimeout(container.fetch(request), BUILD_STEP_TIMEOUT_MS);
   if (response.status >= 400 && response.status < 500) {
     const message = await response.text().catch(() => '');

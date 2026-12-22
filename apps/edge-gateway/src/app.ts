@@ -40,7 +40,7 @@ import { collabSocket } from './collab/routes';
 import { readJson } from './http';
 import { assertLeaseOwner, forgetLease, recordLeaseOwner, scopeFlowSpec, scopeId, unscopeId } from './tenancy';
 import type { GatewayEnv } from './env';
-import { API_CONTAINER_INSTANCE, auditSigningConfigured } from './api-container';
+import { apiContainer, auditSigningConfigured } from './api-container';
 import { deployedVersion } from './deployed-version';
 
 export type { AppEnv } from './app-env';
@@ -576,7 +576,7 @@ app.all('*', async (c) => {
     headers,
     body: hasBody ? c.req.raw.body : null,
   });
-  return timer.time('upstream', () => c.env.GitViseApiContainer.getByName(API_CONTAINER_INSTANCE).fetch(forwarded));
+  return timer.time('upstream', () => apiContainer(c.env).fetch(forwarded));
 });
 
 interface WireRecord {

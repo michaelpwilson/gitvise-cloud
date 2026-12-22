@@ -47,7 +47,7 @@ describe('build-step forwarder', () => {
     const result = await forwardBuildStep(env, TASK);
 
     expect(result).toEqual({ commit: 'c1', path: 'package.json' });
-    expect(getByName).toHaveBeenCalledWith(API_CONTAINER_INSTANCE);
+    expect(getByName).toHaveBeenCalledWith(API_CONTAINER_INSTANCE, { locationHint: 'weur' });
     const request = fetch.mock.calls[0]?.[0];
     expect(request?.url).toBe(`http://api-container${BUILD_STEP_PATH}`);
     expect(request?.method).toBe('POST');

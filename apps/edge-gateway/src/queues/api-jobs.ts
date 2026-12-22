@@ -1,5 +1,5 @@
 import type { GatewayEnv } from '../env';
-import { API_CONTAINER_INSTANCE } from '../api-container';
+import { apiContainer } from '../api-container';
 import { invalid, objectBody, stringField } from '../internal/validate';
 import { signedInternalHeaders } from '../internal/outbound';
 import { API_JOBS_QUEUE, type ApiJobMessage, type DeliveryStatus } from './api-job-message';
@@ -205,7 +205,7 @@ async function deliver(env: GatewayEnv, job: ApiJobMessage, attemptsMade: number
   });
   let response: Response;
   try {
-    const container = env.GitViseApiContainer.getByName(API_CONTAINER_INSTANCE);
+    const container = apiContainer(env);
     response = await withTimeout(container.fetch(request), DELIVERY_TIMEOUT_MS);
   } catch (error: unknown) {
     throw new TransportFailed(error instanceof Error ? error.message : 'delivery request failed');

@@ -1,5 +1,5 @@
 import { Hono, type Context } from 'hono';
-import { API_CONTAINER_INSTANCE } from '../api-container';
+import { apiContainer } from '../api-container';
 import type { AppEnv } from '../app-env';
 import { roleFor } from '../auth/principal';
 import { sessionSecret, startSession } from '../auth/session-issue';
@@ -157,7 +157,7 @@ async function askContainer(
   });
   let response: Response;
   try {
-    const container = c.env.GitViseApiContainer.getByName(API_CONTAINER_INSTANCE);
+    const container = apiContainer(c.env);
     response = await c.get('timer').time('upstream', () => withTimeout(container.fetch(request), CONTAINER_TIMEOUT_MS));
   } catch {
     console.error(JSON.stringify({ event: 'hosted_sign_in.unreachable', path }));

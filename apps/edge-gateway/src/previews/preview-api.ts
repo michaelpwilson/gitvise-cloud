@@ -1,4 +1,4 @@
-import { API_CONTAINER_INSTANCE } from '../api-container';
+import { apiContainer } from '../api-container';
 import type { GatewayEnv } from '../env';
 import { signedInternalHeaders } from '../internal/outbound';
 import type { PreviewKind } from './preview-link';
@@ -16,9 +16,7 @@ export class PreviewApiError extends Error {
   }
 }
 
-export function apiContainer(env: GatewayEnv) {
-  return env.GitViseApiContainer.getByName(API_CONTAINER_INSTANCE);
-}
+export { apiContainer };
 
 export function requireSecret(env: GatewayEnv): string {
   const secret = env.INTERNAL_GATEWAY_SECRET ?? '';

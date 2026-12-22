@@ -17,7 +17,17 @@ export const API_CONTAINER_PORT = 3000;
 // Bumped from api-3 so the container picks up the self-hosting loop's settings.
 // Bumped from api-5 so the container picks up the GitHub OAuth app (GITHUB_OAUTH_*).
 // Bumped from api-6 so the container picks up PULL_REQUEST_PREVIEWS_ENABLED, which is left out while previews are off.
-export const API_CONTAINER_INSTANCE = 'api-8';
+// Bumped from api-8 so the Durable Object is created again, this time in Western Europe (see apiContainer).
+export const API_CONTAINER_INSTANCE = 'api-9';
+
+/**
+ * The one way to reach the API container. Its Durable Object stays where it was first created and every request passes
+ * through it, so it is asked for in Western Europe, where the container and the databases are. One left in America
+ * added about 300ms to each request. The hint only counts when a name is first used.
+ */
+export function apiContainer(env: Pick<GatewayEnv, 'GitViseApiContainer'>) {
+  return env.GitViseApiContainer.getByName(API_CONTAINER_INSTANCE, { locationHint: 'weur' });
+}
 
 /** Where the health daemon in the apps/api container serves its metrics. Keep it in step with start-container.sh. */
 export const API_CONTAINER_HEALTH_METRICS_URL = 'http://127.0.0.1:9464/metrics';

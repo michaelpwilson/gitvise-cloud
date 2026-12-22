@@ -1,4 +1,4 @@
-import { API_CONTAINER_INSTANCE } from '../api-container';
+import { apiContainer } from '../api-container';
 import type { GatewayEnv } from '../env';
 import { signedInternalHeaders } from '../internal/outbound';
 
@@ -37,7 +37,7 @@ export async function sendWeeklyDigest(env: GatewayEnv): Promise<WeeklyDigestOut
     headers: { ...headers, 'content-type': 'application/json' },
     body,
   });
-  const container = env.GitViseApiContainer.getByName(API_CONTAINER_INSTANCE);
+  const container = apiContainer(env);
   const response = await withTimeout(container.fetch(request), WEEKLY_DIGEST_TIMEOUT_MS);
   if (!response.ok) {
     const detail = (await response.text().catch(() => '')).slice(0, 300);

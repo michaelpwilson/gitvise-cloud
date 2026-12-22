@@ -84,7 +84,7 @@ describe('apiContainerEnv', () => {
 
   it('runs on a new container instance, because a running instance keeps the environment it started with', async () => {
     const { API_CONTAINER_INSTANCE } = await import('../src/api-container');
-    expect(API_CONTAINER_INSTANCE).toBe('api-8');
+    expect(API_CONTAINER_INSTANCE).toBe('api-9');
   });
 
   it('sends a blank audit key when the secret is unset, so apps/api reports it as missing', () => {
