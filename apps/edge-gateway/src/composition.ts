@@ -10,6 +10,7 @@ import {
   type ExternalFallback,
 } from '@galelight/adapter-cloudflare';
 import type { GatewayEnv } from './env';
+import { agentRouter } from './inference/agent-route';
 import { DirectInferenceDisabled, MeteredInferenceDecorator } from './billing/metered-inference';
 import { recordUsage } from './billing/ledger';
 import { PromptCredits, createUsageCreditsStore, usageCreditsEnforced } from './billing/usage-credits';
@@ -90,6 +91,14 @@ export function createEdgeServices(env: GatewayEnv): EdgeServices {
     inner: rawInference,
     externalFallbackConfigured: fallback !== undefined,
     describeModel: (tier, external) => (external ? `external:${fallback?.model ?? ''}` : (models[tier] ?? tier)),
+    // A teammate's saved model, run on Workers AI or on the workspace's own provider key.
+    route: agentRouter({
+      db: env.D1,
+      secretsKey: env.SECRETS_ENCRYPTION_KEY,
+      workersAi: (model, request) =>
+        new CloudflareWorkersAiInferenceAdapter({ ai: env.AI, models: { [request.tier]: model }, aiGatewayId: env.CF_AI_GATEWAY_ID }).stream(request),
+      fetch: (input, init) => fetch(input, init),
+    }),
     embeddingModel,
     // The row only: the balances on `organizations` are the retired wallet's and are left alone.
     onSettled: (record) => recordUsage(env.D1, record, { refreshMirror: false }),

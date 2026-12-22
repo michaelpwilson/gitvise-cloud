@@ -1,3 +1,5 @@
+import { GalelightError } from '@galelight/core';
+import type { SquadMemberId } from '@galelight/flow/agent-config';
 import {
   SwarmOrchestrator,
   type InferenceEvent,
@@ -52,6 +54,7 @@ export function createBaselineHandlers(services: HandlerServices): Record<string
       const goal = textField(task, 'goal', MAX_PROMPT_CHARS);
 
       const reply = await complete(services.metered, task, orgId, {
+        memberId: 'priya',
         tier: 'architect-30b',
         maxOutputTokens: 2_048,
         temperature: 0.2,
@@ -107,6 +110,7 @@ export function createBaselineHandlers(services: HandlerServices): Record<string
       const orgId = idField(task, 'orgId');
       const proposal = textField(task, 'proposal', MAX_PROMPT_CHARS);
       const critique = await complete(services.metered, task, orgId, {
+        memberId: 'elena',
         tier: 'worker-7b',
         maxOutputTokens: 1_024,
         temperature: 0.3,
@@ -165,9 +169,12 @@ async function complete(
     readonly messages: InferenceRequest['messages'];
     readonly maxOutputTokens: number;
     readonly temperature: number;
+    /** Whose saved model and instructions the step runs on. */
+    readonly memberId: SquadMemberId;
   },
 ): Promise<string> {
   const request: InferenceRequest = {
+    memberId: call.memberId,
     requestId: `${task.flowId}:${task.taskId}:${crypto.randomUUID()}`,
     tier: call.tier,
     messages: call.messages,
@@ -184,6 +191,8 @@ async function complete(
   } catch (error) {
     // Out of credit does not clear by retrying, so it fails the step at once rather than burning attempts.
     if (error instanceof UsageCreditsRefusal) throw new NonRetryableTaskError(`${error.code}: ${error.message}`);
+    // Nor does a refusal that only the workspace's settings can change: a missing key, or a teammate turned off.
+    if (error instanceof GalelightError && error.code === 'INVALID_STATE') throw new NonRetryableTaskError(error.message);
     throw error;
   }
   let text = '';

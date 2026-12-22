@@ -19,6 +19,10 @@ const API_ONLY_MIGRATIONS = [
   { file: '0021_repository_previews.sql', after: '0018_workspace_agent_configs.sql' },
   // Usage Credits: wallets, ledger_entries, wallet_caps and wallet_holds. Skipped once `migrations/` carries the file.
   { file: '0063_usage_credits.sql', after: '0061_comment_and_reply_reactions.sql' },
+  // A workspace's inference policy, which every hosted model call now reads.
+  { file: '0014_organization_inference_policies.sql', after: '0018_workspace_agent_configs.sql' },
+  // Provider keys, and the teammate table rebuilt to allow their models. Skipped once `migrations/` carries the file.
+  { file: '0068_provider_keys.sql', after: '0067_usage_credits_payments.sql' },
 ];
 
 /**
@@ -29,6 +33,15 @@ function usageCreditsEntry(): string {
   const entry = process.env.GITVISE_USAGE_CREDITS_SRC ?? path.resolve(here, '../../../gitvise/libs/billing/src/usage-credits/index.ts');
   if (!existsSync(entry)) {
     throw new Error('The Usage Credits library was not found. Set GITVISE_USAGE_CREDITS_SRC to gitvise/libs/billing/src/usage-credits/index.ts.');
+  }
+  return entry;
+}
+
+/** The teammate catalog and settings rules in the gitvise checkout: GITVISE_FLOW_AGENT_CONFIG_SRC, or the sibling checkout. */
+function agentConfigEntry(): string {
+  const entry = process.env.GITVISE_FLOW_AGENT_CONFIG_SRC ?? path.resolve(here, '../../../gitvise/libs/flow/src/workers-ai-catalog.ts');
+  if (!existsSync(entry)) {
+    throw new Error('The teammate settings rules were not found. Set GITVISE_FLOW_AGENT_CONFIG_SRC to gitvise/libs/flow/src/workers-ai-catalog.ts.');
   }
   return entry;
 }
@@ -89,7 +102,7 @@ export default defineConfig({
     })),
   ],
   resolve: {
-    alias: { '@galelight/usage-credits': usageCreditsEntry() },
+    alias: { '@galelight/usage-credits': usageCreditsEntry(), '@galelight/flow/agent-config': agentConfigEntry() },
   },
   test: {
     include: ['test/**/*.test.ts'],

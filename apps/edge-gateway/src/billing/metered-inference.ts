@@ -7,7 +7,9 @@ import {
   type InferenceTier,
 } from '@galelight/core';
 import { DEFAULT_FALLBACK_ABOVE_TOKENS, estimateTokens, type MeteredTokenUsage } from '@galelight/adapter-cloudflare';
+import { isTransientModelError } from '@galelight/flow/agent-config';
 import type { UsageRecord } from './usage';
+import type { TokenRates } from '@galelight/usage-credits';
 import { promptChargeFor, reportedUsage, type PromptCharge, type PromptCredits, type PromptHold } from './usage-credits';
 
 export type { UsageRecord } from './usage';
@@ -32,7 +34,27 @@ export interface MeterOptions {
   readonly charge?: PromptCharge;
 }
 
+/** One model that may answer a call, and how to ask it. */
+export interface ModelAttempt {
+  /** The model's id: what is reserved for, charged and recorded. */
+  readonly model: string;
+  /** Set when the model has no rate row: the workspace's own provider key, charged the fee alone. */
+  readonly rates?: TokenRates | undefined;
+  stream(request: InferenceRequest): Promise<ReadableStream<InferenceEvent>>;
+}
+
+/** A call made for a teammate: the request as they would make it, their model, and their fallback. */
+export interface ModelRoute {
+  readonly request: InferenceRequest;
+  readonly attempts: readonly [ModelAttempt, ...ModelAttempt[]];
+}
+
 export interface MeteredInferenceOptions {
+  /**
+   * Applies the workspace's inference policy and the teammate's saved settings. It throws to refuse the call, and
+   * returns undefined for a call made for no teammate, which runs on the tier's model.
+   */
+  readonly route?: ((request: InferenceRequest, principal: InferencePrincipal) => Promise<ModelRoute | undefined>) | undefined;
   /** The raw Workers AI (or other) adapter. Only the decorator may call its `stream`. */
   readonly inner: InferencePort;
   /** Whether an external fallback is configured. Without one, architect-30b over the threshold is refused upstream. */
@@ -79,6 +101,8 @@ export class MeteredInferenceDecorator {
   ): Promise<ReadableStream<InferenceEvent>> {
     // The caller's `requestId` is the idempotency key for the hold and the settlement.
     const requestId = request.requestId;
+    const route = await this.options.route?.(request, principal);
+    if (route !== undefined) return this.openRouted(route, principal, options);
     if (!this.options.inner.availableTiers().includes(request.tier)) {
       throw new GalelightError('TIER_UNAVAILABLE', `tier ${request.tier} is not configured in this deployment`);
     }
@@ -121,6 +145,41 @@ export class MeteredInferenceDecorator {
       },
       creditHold,
     );
+  }
+
+  /**
+   * A teammate's call, on their saved model. The fallback they saved is tried once when the first model fails with a
+   * 408, 429, 5xx, timeout or network error before saying anything. Any other failure is the answer.
+   */
+  private async openRouted(route: ModelRoute, principal: InferencePrincipal, options: MeterOptions): Promise<ReadableStream<InferenceEvent>> {
+    const { requestId, tier } = route.request;
+    const promptTokens = estimateTokens(route.request.messages.map((message) => message.content).join('\n'));
+    const outputAllowance = route.request.maxOutputTokens ?? DEFAULT_OUTPUT_ALLOWANCE_TOKENS;
+    for (const [index, attempt] of route.attempts.entries()) {
+      // A released hold cannot be opened again, so the fallback is a request of its own. It keeps the charge key.
+      const attemptId = index === 0 ? requestId : `${requestId}:fallback`;
+      const creditHold = await this.options.credits?.reserve({
+        orgId: principal.orgId,
+        userId: principal.userId,
+        requestId: attemptId,
+        model: attempt.model,
+        rates: attempt.rates,
+        tier,
+        charge: options.charge ?? promptChargeFor(requestId),
+        inputTokens: promptTokens,
+        maxOutputTokens: outputAllowance,
+      });
+      let upstream: ReadableStream<InferenceEvent>;
+      try {
+        upstream = await started(await attempt.stream({ ...route.request, requestId: attemptId, maxOutputTokens: outputAllowance }));
+      } catch (error) {
+        if (creditHold !== undefined) await this.options.credits?.release(creditHold);
+        if (index + 1 < route.attempts.length && isTransientModelError(error)) continue;
+        throw error;
+      }
+      return this.meter(upstream, { requestId: attemptId, principal, tier, model: attempt.model, promptEstimate: promptTokens }, creditHold);
+    }
+    throw new GalelightError('INVALID_STATE', 'no model is configured for this call');
   }
 
   /**
@@ -294,6 +353,21 @@ export class MeteredInferenceDecorator {
       console.error(`usage row write failed for ${call.requestId}: ${error instanceof Error ? error.message : String(error)}`);
     }
   }
+}
+
+/** The same stream, once its first event has arrived, so a model that fails at once fails this call. */
+async function started(stream: ReadableStream<InferenceEvent>): Promise<ReadableStream<InferenceEvent>> {
+  const reader = stream.getReader();
+  let first: ReadableStreamReadResult<InferenceEvent> | undefined = await reader.read();
+  return new ReadableStream<InferenceEvent>({
+    async pull(controller) {
+      const next = first ?? (await reader.read());
+      first = undefined;
+      if (next.done) controller.close();
+      else controller.enqueue(next.value);
+    },
+    cancel: (reason) => reader.cancel(reason),
+  });
 }
 
 /**

@@ -1,3 +1,4 @@
+import { isSquadMember, type SquadMemberId } from '@galelight/flow/agent-config';
 import {
   GalelightError,
   INFERENCE_TIERS,
@@ -139,12 +140,19 @@ export function inferenceRequestOf(value: unknown, readCharge = false): MeteredI
     tier,
     messages,
     billing,
+    // Whose saved model and instructions the call runs on. The model itself is never taken from the caller.
+    ...(body['memberId'] === undefined ? {} : { memberId: memberOf(body['memberId']) }),
     ...(body['maxOutputTokens'] === undefined
       ? {}
       : { maxOutputTokens: intField(body['maxOutputTokens'], 'maxOutputTokens', 1, 1_000_000) }),
     ...(body['temperature'] === undefined ? {} : { temperature: temperatureOf(body['temperature']) }),
     ...(tools.length === 0 ? {} : { tools }),
   };
+}
+
+function memberOf(value: unknown): SquadMemberId {
+  if (typeof value !== 'string' || !isSquadMember(value)) throw invalid('memberId is not a teammate');
+  return value;
 }
 
 export function embeddingRequestOf(value: unknown): MeteredEmbeddingRequest {

@@ -106,6 +106,8 @@ export interface ReservePromptInput {
   readonly model: string;
   readonly tier: string;
   readonly charge: PromptCharge;
+  /** The rates to charge at, when the model has no row of its own: a call on the workspace's own provider key. */
+  readonly rates?: TokenRates | undefined;
   /** Input tokens, counted high. Used for the hold only, never for the charge. */
   readonly inputTokens: number;
   readonly maxOutputTokens: number;
@@ -128,7 +130,7 @@ export class PromptCredits {
    * freeze blocks it, and refuses a model that has no rate. The provider must not be called unless this returns.
    */
   async reserve(input: ReservePromptInput): Promise<PromptHold> {
-    const rates = this.ratesFor(input.model);
+    const rates = input.rates ?? this.ratesFor(input.model);
     if (rates === undefined) {
       throw new GalelightError('TIER_UNAVAILABLE', `model ${input.model} has no Usage Credits rate, so it cannot be charged`);
     }
