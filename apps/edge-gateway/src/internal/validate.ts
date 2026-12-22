@@ -12,6 +12,13 @@ import {
   type JsonValue,
   type RealtimeRoomRef,
 } from '@galelight/core';
+import {
+  MAX_CHARGE_PART,
+  PROMPT_CHARGE_TYPES,
+  isPromptChargeKey,
+  type PromptCharge,
+  type PromptChargeType,
+} from '../billing/usage-credits';
 
 /**
  * Hand-written validation for the `/internal/*` bodies. The gateway has no schema library, so every field the
@@ -115,11 +122,14 @@ export type MeteredEmbeddingRequest = InferenceEmbeddingRequest & { readonly bil
 export interface Billing {
   readonly organizationId: string;
   readonly userId: string;
+  /** What the call is charged as in Usage Credits. Left out, the call is a prompt keyed by its request id. */
+  readonly charge?: PromptCharge;
 }
 
-export function inferenceRequestOf(value: unknown): MeteredInferenceRequest {
+/** `readCharge` is on only while Usage Credits are enforced. Off, `billing.charge` is not read at all. */
+export function inferenceRequestOf(value: unknown, readCharge = false): MeteredInferenceRequest {
   const body = objectBody(value, 'request');
-  const billing = billingOf(body['billing']);
+  const billing = billingOf(body['billing'], readCharge);
   const requestId = stringField(body['requestId'], 'requestId', 200);
   const tier = tierOf(body['tier']);
   const messages = messagesOf(body['messages']);
@@ -156,11 +166,35 @@ export function embeddingRequestOf(value: unknown): MeteredEmbeddingRequest {
   };
 }
 
-export function billingOf(value: unknown): Billing {
+export function billingOf(value: unknown, readCharge = false): Billing {
   const billing = objectBody(value, 'billing');
+  const charge = readCharge ? chargeOf(billing['charge']) : undefined;
   return {
     organizationId: stringField(billing['organizationId'], 'billing.organizationId', 128),
     userId: stringField(billing['userId'], 'billing.userId', 128),
+    ...(charge === undefined ? {} : { charge }),
+  };
+}
+
+/**
+ * The charge a build step names: `run_id:step_number`, its ledger type, and which model call of the step this is.
+ * A key that another kind of posting owns (a deposit, a refund, container time) is refused.
+ */
+function chargeOf(value: unknown): PromptCharge | undefined {
+  if (value === undefined) return undefined;
+  const charge = objectBody(value, 'billing.charge');
+  const key = charge['key'];
+  if (typeof key !== 'string' || !isPromptChargeKey(key)) {
+    throw invalid('billing.charge.key must be run_id:step_number');
+  }
+  const type = charge['type'];
+  if (typeof type !== 'string' || !(PROMPT_CHARGE_TYPES as readonly string[]).includes(type)) {
+    throw invalid(`billing.charge.type must be one of ${PROMPT_CHARGE_TYPES.join(', ')}`);
+  }
+  return {
+    key,
+    type: type as PromptChargeType,
+    part: charge['part'] === undefined ? 0 : intField(charge['part'], 'billing.charge.part', 0, MAX_CHARGE_PART),
   };
 }
 

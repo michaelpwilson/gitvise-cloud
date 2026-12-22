@@ -12,6 +12,7 @@ import {
 import type { GatewayEnv } from './env';
 import { DirectInferenceDisabled, MeteredInferenceDecorator } from './billing/metered-inference';
 import { recordUsage } from './billing/ledger';
+import { PromptCredits, createUsageCreditsStore, usageCreditsEnforced } from './billing/usage-credits';
 import { CHECK_IMAGE } from './checks/check-image';
 
 /**
@@ -35,7 +36,10 @@ export interface EdgeServices {
   readonly swarmQueue: CloudflareWorkflowQueueAdapter;
   readonly snapshots: D1CommitSnapshots;
   readonly blobs: CloudflareR2BlobStorageAdapter;
-  /** The only way to run inference. Every call reserves credit and settles it on the final usage event. */
+  /**
+   * The only way to run inference. Every call is metered. With `USAGE_CREDITS_ENFORCED` on, every call also reserves
+   * Galelight Usage Credits before the model is called and settles the exact charge after.
+   */
   readonly metered: MeteredInferenceDecorator;
   /** The room adapter itself, with agent events. The engine's realtime service wraps it and omits those. */
   readonly realtime: CloudflareDurableRealtimeAdapter;
@@ -89,6 +93,7 @@ export function createEdgeServices(env: GatewayEnv): EdgeServices {
     describeModel: (tier, external) => (external ? `external:${fallback?.model ?? ''}` : (models[tier] ?? tier)),
     embeddingModel,
     onSettled: (record) => recordUsage(env.D1, record),
+    credits: usageCreditsEnforced(env) ? new PromptCredits(createUsageCreditsStore(env.D1)) : undefined,
   });
 
   const realtime = new CloudflareDurableRealtimeAdapter(env.REALTIME_ROOMS);

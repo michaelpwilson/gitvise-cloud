@@ -204,28 +204,6 @@ describe('HTTP routes', () => {
     expect(((await spoofed.json()) as { orgId: string }).orgId).toBe(account.orgId);
   });
 
-  it('the inference route answers 402 with a top-up hint when the organisation has no credit', async () => {
-    const account = await registerAccount(env);
-    const key = await mintKey(env, account);
-    const response = await app.request(
-      '/v1/inference/fast-3b',
-      {
-        method: 'POST',
-        headers: { ...bearer(key.key), 'content-type': 'application/json' },
-        body: JSON.stringify({
-          requestId: uniqueId('req'),
-          messages: [{ role: 'user', content: 'hello' }],
-        }),
-      },
-      env,
-    );
-
-    expect(response.status).toBe(402);
-    const body = (await response.json()) as { error: { code: string }; topUp: { path: string; body: { kind: string } } };
-    expect(body.error.code).toBe('CREDITS_EXHAUSTED');
-    expect(body.topUp).toMatchObject({ path: '/api/billing/checkout', body: { kind: 'topup' } });
-  });
-
   it('the webhook accepts a correctly signed event, applies it once, and acknowledges replays', async () => {
     const orgId = uniqueId('org');
     const payload = JSON.stringify(topupCheckout(uniqueId('evt'), orgId));

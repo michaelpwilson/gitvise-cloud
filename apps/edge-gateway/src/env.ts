@@ -89,6 +89,14 @@ export interface GatewayEnv extends GitViseBindings {
   readonly APP_COMMIT?: string | undefined;
   readonly GATEWAY_COMMIT?: string | undefined;
 
+  /**
+   * The Usage Credits switch. Plain var in wrangler.jsonc. Only the exact text `true` turns it on: every metered
+   * model call then reserves Galelight Usage Credits in D1 before the provider is called, and an organisation with
+   * too little credit is refused with 402. Any other value, or none, keeps the earlier behaviour. See
+   * ./billing/usage-credits.ts.
+   */
+  readonly USAGE_CREDITS_ENFORCED?: string | undefined;
+
   /** Secret. Stripe API key used for Checkout sessions. */
   readonly STRIPE_SECRET_KEY?: string | undefined;
   /** Secret. Signing secret for webhook endpoints (`whsec_...`). Without it, the webhook route refuses everything. */

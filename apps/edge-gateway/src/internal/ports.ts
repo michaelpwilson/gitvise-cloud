@@ -26,6 +26,7 @@ import {
 } from '@galelight/adapter-cloudflare';
 import type { AppEnv } from '../app-env';
 import { createEdgeServices } from '../composition';
+import { usageCreditsEnforced } from '../billing/usage-credits';
 import { readJson } from '../http';
 import { ndjsonResponse } from './ndjson';
 import {
@@ -47,7 +48,8 @@ import {
  * `apps/api/src/adapter-registry/cloud/*.bridge.ts`.
  *
  * Inference needs `billing` in every request. The gateway debits the organisation, so an unattributed call is
- * refused with 400 before any credit is reserved.
+ * refused with 400 before any credit is reserved. With `USAGE_CREDITS_ENFORCED` on, a call the organisation's
+ * Galelight Usage Credits cannot cover is refused with 402 before the model is called.
  */
 
 const MAX_SANDBOX_COMMAND = 64;
@@ -101,7 +103,7 @@ portRoutes.post('/ports/realtime/subscribe', async (c) => {
 // Inference. Metered on the gateway. `billing` is required, and the stream is NDJSON of token, tool-call, and usage.
 
 portRoutes.post('/ports/inference/stream', async (c) => {
-  const request = inferenceRequestOf(await readJson<unknown>(c.req.raw));
+  const request = inferenceRequestOf(await readJson<unknown>(c.req.raw), usageCreditsEnforced(c.env));
   const { metered } = createEdgeServices(c.env);
   const events = await metered.open(
     request,
@@ -109,7 +111,7 @@ portRoutes.post('/ports/inference/stream', async (c) => {
       orgId: request.billing.organizationId,
       userId: request.billing.userId,
     },
-    { wallet: 'meter' },
+    { wallet: 'meter', ...(request.billing.charge === undefined ? {} : { charge: request.billing.charge }) },
   );
   return ndjsonResponse(events);
 });
