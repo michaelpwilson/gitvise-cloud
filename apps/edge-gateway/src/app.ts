@@ -29,7 +29,6 @@ import { changeSeats } from './billing/seats';
 import { refuseCrossSiteWrite, requireOperator, requireOwner, requirePrincipal, resolvePrincipal } from './auth/principal';
 import { limitForwardedRequest, limitSignIn } from './rate-limit';
 import { CLIENT_ADDRESS_HEADER, FORWARDED_CLIENT_ADDRESS_HEADER, forwardedClientAddress } from './client-address';
-import { PULL_PREVIEW_ROUTE, servePullRequestPreview } from './previews/pull-request-preview';
 import { GATEWAY_IDENTITY_HEADERS, setGatewayIdentity } from './auth/gateway-identity';
 import { authRoutes } from './routes/auth';
 import { keyRoutes } from './routes/keys';
@@ -593,9 +592,11 @@ function startsGithubSignIn(pathname: string): boolean {
   }
 }
 
-// A pull request's preview, at the link apps/api stores on the pull request. The link is the credential, so no
-// principal is resolved and nothing of the visitor's identity is forwarded (src/previews/pull-request-preview.ts).
-app.all(PULL_PREVIEW_ROUTE, (c) => servePullRequestPreview(c.req.raw, c.env));
+// Previews are never served here. They are a tenant's own code, so they answer only on the preview host Worker,
+// which reaches the gateway through PreviewHostEntry (src/previews/preview-host-entry.ts). A preview path on any host
+// of this Worker is 404, and is not handed to apps/api.
+app.all('/pr-preview/*', (c) => c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404));
+app.all('/repo-preview/*', (c) => c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404));
 
 app.all('*', async (c) => {
   const incoming = new URL(c.req.url);

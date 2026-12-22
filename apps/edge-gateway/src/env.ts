@@ -54,11 +54,11 @@ export interface GatewayEnv extends GitViseBindings {
   readonly CLOUDFLARE_GATEWAY_URL?: string | undefined;
 
   /**
-   * The origin pull request previews are served on, with no trailing slash, for example this Worker's workers.dev URL
-   * or a host kept only for previews. It must reach this Worker. The pages served there are a tenant's own app, so do
-   * not use a host people sign in on. Plain var in wrangler.jsonc. Pull request previews are on only when this,
-   * SCREENSHOT_WORKER_URL and SCREENSHOT_SIGNING_SECRET are all set (`pullRequestPreviewSettings` in ./api-container.ts);
-   * with any one empty or unset they are off.
+   * The origin hosted previews are served on, with no trailing slash: the address of the preview host Worker
+   * (apps/preview-host), which serves previews and nothing else. The pages served there are a tenant's own app, so it
+   * is never this Worker's host, the web app's, or a passkey origin: any of those leaves previews off. Plain var in
+   * wrangler.jsonc. Previews are on only when this, SCREENSHOT_WORKER_URL and SCREENSHOT_SIGNING_SECRET are all set
+   * (`pullRequestPreviewSettings` in ./api-container.ts); with any one empty or unset they are off.
    */
   readonly PREVIEW_PUBLIC_ORIGIN?: string | undefined;
 

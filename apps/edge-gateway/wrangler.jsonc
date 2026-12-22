@@ -368,15 +368,19 @@
 		"AI_MODEL_EMBED": "@cf/baai/bge-large-en-v1.5",
 		// Public origin of this gateway, no trailing slash. The apps/api container calls its /internal/* routes here.
 		"CLOUDFLARE_GATEWAY_URL": "https://api.gitvise.com",
-		// Pull request previews. PREVIEW_PUBLIC_ORIGIN is the origin a preview is served on (no trailing slash), under
-		// /pr-preview/<pull request id>/<token>/. It must reach this Worker. What is served there is a tenant's own app,
-		// so do not use a host people sign in on: this Worker's workers.dev URL, or a domain kept only for previews.
+		// Hosted previews (a pull request's, and a repository's default branch). PREVIEW_PUBLIC_ORIGIN is the origin a
+		// preview is served on (no trailing slash), under /pr-preview/<id>/<token>/ and /repo-preview/<id>/<token>/.
+		// What is served there is a tenant's own app, so it is never this Worker's host or the web app's: it is the
+		// address of the preview host Worker (../preview-host), which holds nothing and reaches this Worker only through
+		// the PreviewHostEntry service binding. An origin that is this gateway's host, the web app's, or a passkey
+		// origin leaves previews off (pullRequestPreviewSettings in src/api-container.ts).
+		// PRODUCTION: the owner chooses a domain kept only for previews (not a subdomain of gitvise.com), routes the
+		// preview host Worker to it (../preview-host/wrangler.jsonc), and sets it here as https://<that domain>.
 		// SCREENSHOT_WORKER_URL is the deployed gitvise/apps/screenshot-worker, which holds the Browser Rendering binding
 		// and takes each preview's screenshot and console check. It needs the secret SCREENSHOT_SIGNING_SECRET set to the
 		// same value here and on that Worker.
-		// Pull request previews are OFF unless all three are set (pullRequestPreviewSettings in src/api-container.ts).
-		// Off means nothing is queued, built, served or reported, and /pr-preview/* answers 404. Both values stay empty
-		// here until the previews' security gates are met: scripts/staging-config.test.mjs fails if either is filled in.
+		// Previews are OFF unless all three are set. Off means nothing is queued, built, served or reported. Both values
+		// stay empty here until then: scripts/staging-config.test.mjs fails if either is filled in.
 		"PREVIEW_PUBLIC_ORIGIN": "",
 		"SCREENSHOT_WORKER_URL": "",
 		"ARCHITECT_FALLBACK_URL": "",

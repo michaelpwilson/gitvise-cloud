@@ -28,6 +28,10 @@ export { BillingGuardDurableObject } from './billing/billing-guard';
 export { GatewayKvEntry } from './kv/gateway-kv-entry';
 export { GitViseApiContainer } from './api-container';
 export { PreviewContainer } from './previews/preview-container';
+// The Containers library's egress proxy. PreviewContainer's host allowlist is enforced through it.
+export { ContainerProxy } from '@cloudflare/containers';
+// The preview host Worker's way in (gitvise-cloud apps/preview-host). It serves previews and nothing else, and has no URL.
+export { PreviewHostEntry } from './previews/preview-host-entry';
 export { GitViseCheckSandbox } from './checks/check-sandbox';
 export { UserNotificationDO } from './realtime/user-notification.do';
 export { ChatRoomDO } from './realtime/chat-room.do';

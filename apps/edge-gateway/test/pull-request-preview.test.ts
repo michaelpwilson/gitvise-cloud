@@ -3,24 +3,37 @@ import { app } from '../src/app';
 import { apiContainerEnv } from '../src/api-container';
 import type { GatewayEnv } from '../src/env';
 import { verifyInternalSignature } from '../src/internal/signature';
+import { createUsageCreditsStore } from '../src/billing/usage-credits';
+import { fetchFromPreviewHost } from '../src/previews/preview-host-entry';
+import { durableLinkToken, openPreviewLink, previewLinkKey, viewerLinkToken, VIEWER_LINK_TTL_SECONDS } from '../src/previews/preview-link';
+import { PreviewMeter, d1PreviewUsageWriter, type BeginRun, type PreviewEndReason, type PreviewRunStart, type PreviewRunState } from '../src/previews/preview-meter';
+import { PREVIEW_REQUESTS_PER_MINUTE, servePreview } from '../src/previews/preview-serve';
+import { PREVIEWS_PER_REPOSITORY, releasePreviewSlot } from '../src/previews/preview-slots';
 import {
+  previewTiming,
   pullPreviewContainerName,
   pullPreviewJobOf,
   pullPreviewUrl,
   runPullRequestPreview,
   stopPullRequestPreview,
 } from '../src/previews/pull-request-preview';
-import { PreviewUnrecoverable } from '../src/previews/repository-preview';
+import { PreviewUnrecoverable, runRepositoryPreview } from '../src/previews/repository-preview';
 import type { ApiJobMessage } from '../src/queues/api-job-message';
 import { deliverApiJobs } from '../src/queues/api-jobs';
-import { httpEnv, TEST_SECRETS, uniqueId } from './support/bindings';
+import { httpEnv, TEST_SECRETS, testEnv, uniqueId } from './support/bindings';
 
-const REPO = '7c9e4dd8-174a-473e-b6d8-56ed2e6ddef6';
+// A burst of pushes is debounced in production. Tests build at once.
+previewTiming.debounceMs = 0;
+
 const HEAD = 'a'.repeat(40);
 const ORIGIN = 'https://previews.gitvise.test';
 const START = '/internal/previews/pull/start';
 const STATE = '/internal/previews/pull/state';
 const ARCHIVE = '/internal/previews/archive';
+const REPO_STATE = '/internal/previews/state';
+/** The gateway's own public host, and the web app's. A preview is never served on either. */
+const GATEWAY = 'https://api.gitvise.test';
+const WEB = 'https://web.gitvise.test';
 const SHOTS = 'https://shots.gitvise.test';
 const SHOTS_SECRET = 'screenshot-signing-secret-0123456789abcdef';
 
@@ -33,6 +46,8 @@ const OFF: ReadonlyArray<readonly [string, PreviewSettings]> = [
   ['the preview origin is missing', { SCREENSHOT_WORKER_URL: SHOTS, SCREENSHOT_SIGNING_SECRET: SHOTS_SECRET }],
   ['the preview origin is blank', { PREVIEW_PUBLIC_ORIGIN: '  ', SCREENSHOT_WORKER_URL: SHOTS, SCREENSHOT_SIGNING_SECRET: SHOTS_SECRET }],
   ['the preview origin is not an http address', { PREVIEW_PUBLIC_ORIGIN: 'ftp://previews.gitvise.test', SCREENSHOT_WORKER_URL: SHOTS, SCREENSHOT_SIGNING_SECRET: SHOTS_SECRET }],
+  ['the preview origin is the gateway’s own host', { PREVIEW_PUBLIC_ORIGIN: GATEWAY, SCREENSHOT_WORKER_URL: SHOTS, SCREENSHOT_SIGNING_SECRET: SHOTS_SECRET }],
+  ['the preview origin is the web app’s host', { PREVIEW_PUBLIC_ORIGIN: `${WEB}/`, SCREENSHOT_WORKER_URL: SHOTS, SCREENSHOT_SIGNING_SECRET: SHOTS_SECRET }],
 ];
 
 interface ApiCall {
@@ -53,10 +68,14 @@ interface SupervisorCall {
 
 type PreviewSettings = Partial<Pick<GatewayEnv, 'PREVIEW_PUBLIC_ORIGIN' | 'SCREENSHOT_WORKER_URL' | 'SCREENSHOT_SIGNING_SECRET'>>;
 
-type Begin = { run: false; reason: string } | { run: true; repoId: string; commitSha: string; workflowFilePath: string };
+type Begin =
+  | { run: false; reason: string }
+  | { run: true; repoId: string; commitSha: string; workflowFilePath: string; private: boolean; payer: { type: 'org' | 'user'; id: string } };
 
 interface World {
   readonly env: GatewayEnv;
+  readonly repoId: string;
+  readonly orgId: string;
   readonly api: ApiCall[];
   readonly containers: Map<string, FakePreviewContainer>;
   container(pullRequestId: string): FakePreviewContainer;
@@ -67,6 +86,47 @@ class FakePreviewContainer {
   status: 'running' | 'healthy' | 'stopped' = 'stopped';
   started = 0;
   destroyed = 0;
+  /** What `beginRun` was asked, in order. */
+  readonly runs: PreviewRunStart[] = [];
+  /** The reasons `endRun` was given, in order. */
+  readonly ended: PreviewEndReason[] = [];
+  visitors = 0;
+  private run: PreviewRunState | undefined;
+  readonly meter: PreviewMeter;
+
+  constructor(enforced: boolean) {
+    this.meter = new PreviewMeter({
+      load: () => this.run,
+      save: (state) => {
+        this.run = state;
+      },
+      now: () => Date.now(),
+      credits: enforced ? createUsageCreditsStore(testEnv.D1) : undefined,
+      recordUsage: d1PreviewUsageWriter(testEnv.D1),
+      releaseSlot: (name) => releasePreviewSlot(testEnv.D1, name),
+    });
+  }
+
+  async beginRun(start: PreviewRunStart): Promise<BeginRun> {
+    this.runs.push(start);
+    return this.meter.begin(start);
+  }
+
+  async admit(visitor: boolean): Promise<{ running: boolean; reason: PreviewEndReason | null }> {
+    if (this.status === 'stopped') return { running: false, reason: this.meter.lastEndReason() };
+    if (visitor) {
+      this.visitors += 1;
+      this.meter.visitor();
+    }
+    return { running: true, reason: null };
+  }
+
+  async endRun(reason: PreviewEndReason): Promise<void> {
+    this.ended.push(reason);
+    await this.meter.end(reason);
+    this.destroyed += 1;
+    this.status = 'stopped';
+  }
   ready: () => Response = () => Response.json({ ready: true });
   app: (call: SupervisorCall) => Response = () => new Response('<h1>preview</h1>', { headers: { 'content-type': 'text/html' } });
   beforeReady: (() => void | Promise<void>) | undefined;
@@ -78,11 +138,6 @@ class FakePreviewContainer {
 
   async getState(): Promise<{ status: string; lastChange: number }> {
     return { status: this.status, lastChange: 0 };
-  }
-
-  async destroy(): Promise<void> {
-    this.destroyed += 1;
-    this.status = 'stopped';
   }
 
   async containerFetch(request: Request, port: number): Promise<Response> {
@@ -114,18 +169,27 @@ function world(options: {
   state?: (report: Record<string, unknown>) => Record<string, unknown>;
   /** The three settings that turn pull request previews on. Left out, all three are set. */
   settings?: PreviewSettings;
+  /** Whether the repository is private. Left out, it is public. */
+  private?: boolean;
+  /** USAGE_CREDITS_ENFORCED. Left out, off. */
+  enforced?: boolean;
+  /** What apps/api answers a repository preview's `starting` report. */
+  repoStarting?: Record<string, unknown>;
 } = {}): World {
   const api: ApiCall[] = [];
   const containers = new Map<string, FakePreviewContainer>();
+  const repoId = crypto.randomUUID();
+  const orgId = uniqueId('org');
   const container = (name: string): FakePreviewContainer => {
     let found = containers.get(name);
     if (found === undefined) {
-      found = new FakePreviewContainer();
+      found = new FakePreviewContainer(options.enforced === true);
       containers.set(name, found);
     }
     return found;
   };
-  const begin = options.begin ?? { run: true, repoId: REPO, commitSha: HEAD, workflowFilePath: '.gitvise/workflows.yml' };
+  const payer = { type: 'org' as const, id: orgId };
+  const begin = options.begin ?? { run: true, repoId, commitSha: HEAD, workflowFilePath: '.gitvise/workflows.yml', private: options.private === true, payer };
   const apiContainer = {
     getByName: () => ({
       fetch: async (request: Request): Promise<Response> => {
@@ -137,6 +201,9 @@ function world(options: {
         if (url.pathname === START) return typeof begin === 'function' ? begin() : Response.json(begin);
         if (url.pathname === ARCHIVE) return new Response('tar-bytes', { headers: { 'content-type': 'application/x-tar' } });
         if (url.pathname === STATE) return Response.json(options.state?.(json ?? {}) ?? { stored: true });
+        if (url.pathname === REPO_STATE) {
+          return Response.json(json?.['phase'] === 'starting' ? (options.repoStarting ?? { stored: false, private: options.private === true, payer }) : { stored: true });
+        }
         return new Response(null, { status: 404 });
       },
     }),
@@ -144,10 +211,21 @@ function world(options: {
   const env = httpEnv({
     GitViseApiContainer: apiContainer as unknown as GatewayEnv['GitViseApiContainer'],
     PREVIEW_CONTAINER: { getByName: container } as unknown as GatewayEnv['PREVIEW_CONTAINER'],
+    CLOUDFLARE_GATEWAY_URL: GATEWAY,
+    PUBLIC_APP_URL: WEB,
+    USAGE_CREDITS_ENFORCED: options.enforced === true ? 'true' : 'false',
     ...(options.settings ?? { PREVIEW_PUBLIC_ORIGIN: ORIGIN, SCREENSHOT_WORKER_URL: SHOTS, SCREENSHOT_SIGNING_SECRET: SHOTS_SECRET }),
   });
-  return { env, api, containers, container: (pullRequestId) => container(pullPreviewContainerName(pullRequestId)) };
+  return { env, repoId, orgId, api, containers, container: (pullRequestId) => container(pullPreviewContainerName(pullRequestId)) };
 }
+
+/** A visitor's request, as the preview host Worker hands it to the gateway: on the preview host, with the browser's address. */
+function visit(w: World, url: string, init: RequestInit = {}, address = '203.0.113.9'): Promise<Response> {
+  return servePreview(new Request(url, init), w.env, { address });
+}
+
+const usageRows = async (containerName: string) =>
+  (await testEnv.D1.prepare('SELECT duration_ms, charge_micro, charged, end_reason FROM preview_usage WHERE container = ?').bind(containerName).all()).results;
 
 const reports = (w: World) => w.api.filter((call) => call.path === STATE).map((call) => call.json);
 
@@ -169,7 +247,7 @@ describe('runPullRequestPreview', () => {
 
     expect(w.api.map((call) => `${call.method} ${call.path}`)).toEqual([
       `POST ${START}`,
-      `GET ${ARCHIVE}?repoId=${REPO}&commit=${HEAD}`,
+      `GET ${ARCHIVE}?repoId=${w.repoId}&commit=${HEAD}`,
       `POST ${STATE}`,
     ]);
     expect(w.api[0]?.json).toEqual({ pullRequestId });
@@ -349,7 +427,7 @@ describe('the preview address', () => {
 
   it('serves the app at the link, with the link’s prefix taken off the path', async () => {
     const { w, pullRequestId, url } = await running();
-    const response = await app.request(`${url}assets/app.js?v=2`, {}, w.env);
+    const response = await visit(w, `${url}assets/app.js?v=2`);
     expect(response.status).toBe(200);
     expect(await response.text()).toBe('<h1>preview</h1>');
     const forwarded = w.container(pullRequestId).calls.filter((call) => call.port === 3000);
@@ -359,25 +437,23 @@ describe('the preview address', () => {
   it('answers 404 for a link whose token is wrong, and for a pull request that was never given one', async () => {
     const { w, pullRequestId, url } = await running();
     const wrong = url.replace(/[0-9a-f]{32}\/$/, `${'0'.repeat(32)}/`);
-    expect((await app.request(wrong, {}, w.env)).status).toBe(404);
+    expect((await visit(w, wrong)).status).toBe(404);
     const other = crypto.randomUUID();
-    expect((await app.request(url.replace(pullRequestId, other), {}, w.env)).status).toBe(404);
+    expect((await visit(w, url.replace(pullRequestId, other))).status).toBe(404);
     expect(w.container(pullRequestId).calls.filter((call) => call.port === 3000)).toEqual([]);
     expect(w.containers.has(pullPreviewContainerName(other))).toBe(false);
   });
 
   it('answers 404 on any host other than the configured preview origin', async () => {
     const { w, pullRequestId, url } = await running();
-    const elsewhere = url.replace(ORIGIN, 'https://api.gitvise.com');
-    expect((await app.request(elsewhere, {}, w.env)).status).toBe(404);
+    const elsewhere = url.replace(ORIGIN, GATEWAY);
+    expect((await visit(w, elsewhere)).status).toBe(404);
     expect(w.container(pullRequestId).calls.filter((call) => call.port === 3000)).toEqual([]);
   });
 
   it('never sends the visitor’s cookies, credentials or gateway identity to the app', async () => {
     const { w, pullRequestId, url } = await running();
-    await app.request(
-      url,
-      {
+    await visit(w, url, {
         headers: {
           cookie: 'gitvise_session=secret',
           authorization: 'Bearer gv_pat_secret',
@@ -385,9 +461,7 @@ describe('the preview address', () => {
           'x-gitvise-user-id': 'usr-forged',
           accept: 'text/html',
         },
-      },
-      w.env,
-    );
+      });
     const [forwarded] = w.container(pullRequestId).calls.filter((call) => call.port === 3000);
     expect(forwarded?.headers.get('accept')).toBe('text/html');
     expect(forwarded?.headers.get('cookie')).toBeNull();
@@ -401,7 +475,7 @@ describe('the preview address', () => {
       new Response('<script>document.cookie</script>', {
         headers: { 'content-type': 'text/html', 'set-cookie': 'gitvise_session=stolen; Domain=gitvise.com; Path=/' },
       });
-    const response = await app.request(url, {}, w.env);
+    const response = await visit(w, url);
     expect(response.headers.get('set-cookie')).toBeNull();
     const csp = response.headers.get('content-security-policy') ?? '';
     expect(csp).toMatch(/(^|;\s*)sandbox /);
@@ -413,28 +487,29 @@ describe('the preview address', () => {
   it('keeps an app’s own redirect inside the link', async () => {
     const { w, pullRequestId, url } = await running();
     w.container(pullRequestId).app = () => new Response(null, { status: 302, headers: { location: '/login?next=%2F' } });
-    const response = await app.request(url, { redirect: 'manual' }, w.env);
+    const response = await visit(w, url, { redirect: 'manual' });
     expect(response.status).toBe(302);
     expect(response.headers.get('location')).toBe(`${new URL(url).pathname}login?next=%2F`);
   });
 
   it('redirects the link without its trailing slash to the link', async () => {
     const { w, url } = await running();
-    const response = await app.request(url.slice(0, -1), { redirect: 'manual' }, w.env);
+    const response = await visit(w, url.slice(0, -1), { redirect: 'manual' });
     expect(response.status).toBe(308);
     expect(response.headers.get('location')).toBe(new URL(url).pathname);
   });
 
-  it('answers 503 and tells apps/api when the container has gone to sleep, and does not wake it', async () => {
+  it('answers 503 when the container has gone to sleep, does not wake it, and asks apps/api nothing', async () => {
     const { w, pullRequestId, url } = await running();
     const container = w.container(pullRequestId);
     container.status = 'stopped';
-    const response = await app.request(url, {}, w.env);
+    const response = await visit(w, url);
     expect(response.status).toBe(503);
     expect(await response.text()).toMatch(/asleep/i);
     expect(container.started).toBe(1);
     expect(container.calls.filter((call) => call.port === 3000)).toEqual([]);
-    expect(reports(w)).toEqual([{ pullRequestId, phase: 'asleep' }]);
+    // The container reports its own stop once (PreviewContainer.onStop). A visit, however many, calls nothing.
+    expect(w.api).toEqual([]);
   });
 });
 
@@ -444,13 +519,17 @@ describe.each(OFF)('with pull request previews off because %s', (_why, settings)
 
   /** The link the pull request would have if previews were on: same secret, so its token is the right one. */
   async function validLink(pullRequestId: string): Promise<string> {
-    const url = await pullPreviewUrl(world().env, pullRequestId);
+    const on = world();
+    await openPreviewLink(on.env, { kind: 'pull', id: pullRequestId }, { container: pullPreviewContainerName(pullRequestId), private: false });
+    const url = await pullPreviewUrl(on.env, pullRequestId);
     if (url === undefined) throw new Error('no preview url');
     return url;
   }
 
   it('gives a pull request no link', async () => {
-    expect(await pullPreviewUrl(world({ settings }).env, crypto.randomUUID())).toBeUndefined();
+    const pullRequestId = crypto.randomUUID();
+    await validLink(pullRequestId);
+    expect(await pullPreviewUrl(world({ settings }).env, pullRequestId)).toBeUndefined();
   });
 
   it('builds nothing: no call to apps/api, no container, no report, and no error to retry', async () => {
@@ -493,7 +572,8 @@ describe.each(OFF)('with pull request previews off because %s', (_why, settings)
     const link = await validLink(pullRequestId);
     for (const url of [link, `${link}assets/app.js`, link.slice(0, -1), `${ORIGIN}/pr-preview/${pullRequestId}/${'0'.repeat(32)}/`, `${ORIGIN}/pr-preview/anything`]) {
       for (const method of ['GET', 'POST']) {
-        expect((await app.request(url, { method }, w.env)).status, `${method} ${url}`).toBe(404);
+        expect((await visit(w, url, { method })).status, `${method} ${url}`).toBe(404);
+        expect((await app.request(url, { method }, w.env)).status, `gateway ${method} ${url}`).toBe(404);
       }
     }
     expect(w.api).toEqual([]);
@@ -501,7 +581,7 @@ describe.each(OFF)('with pull request previews off because %s', (_why, settings)
   });
 
   it('does not tell apps/api that previews are on', () => {
-    expect('PULL_REQUEST_PREVIEWS_ENABLED' in apiContainerEnv({ ...TEST_SECRETS, ...settings } as unknown as GatewayEnv)).toBe(false);
+    expect('PULL_REQUEST_PREVIEWS_ENABLED' in apiContainerEnv({ ...TEST_SECRETS, CLOUDFLARE_GATEWAY_URL: GATEWAY, PUBLIC_APP_URL: WEB, ...settings } as unknown as GatewayEnv)).toBe(false);
   });
 });
 
@@ -543,5 +623,393 @@ describe('apiContainerEnv and visual capture', () => {
       expect(env.SCREENSHOT_SIGNING_SECRET).toBeUndefined();
       expect(env.SCREENSHOT_ALLOWED_HOSTS).toBeUndefined();
     }
+  });
+});
+
+describe('the preview host (item 8)', () => {
+  async function running(options: Parameters<typeof world>[0] = {}): Promise<{ w: World; pullRequestId: string; url: string }> {
+    const w = world(options);
+    const pullRequestId = crypto.randomUUID();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    const url = await pullPreviewUrl(w.env, pullRequestId);
+    if (url === undefined) throw new Error('no preview url');
+    w.api.length = 0;
+    return { w, pullRequestId, url };
+  }
+
+  it('is the only way in: the gateway’s own app answers 404 for a working link, on any host, and touches no container', async () => {
+    const { w, pullRequestId, url } = await running();
+    for (const address of [url, url.replace(ORIGIN, GATEWAY), `${url}assets/app.js`]) {
+      expect((await app.request(address, {}, w.env)).status, address).toBe(404);
+    }
+    expect(w.container(pullRequestId).calls.filter((call) => call.port === 3000)).toEqual([]);
+    expect(w.api).toEqual([]);
+  });
+
+  it('serves a request the preview host Worker hands over, and counts it against the browser’s address it names', async () => {
+    const { w, pullRequestId, url } = await running();
+    const response = await fetchFromPreviewHost(new Request(url, { headers: { 'x-gitvise-client-ip': '198.51.100.7', 'cf-connecting-ip': '2a06:98c0:3600::103' } }), w.env);
+    expect(response.status).toBe(200);
+    const [forwarded] = w.container(pullRequestId).calls.filter((call) => call.port === 3000);
+    expect(forwarded?.headers.get('x-gitvise-client-ip')).toBeNull();
+    expect(await w.env.KV_ENTRIES.getByName('gateway:preview:198.51.100.7').get()).toBe('1');
+  });
+
+  it('refuses anything that is not a preview link, without a container or apps/api', async () => {
+    const { w } = await running();
+    for (const path of ['/', '/api/health', '/v1/auth/login', '/internal/previews/pull/state', '/pr-preview/x']) {
+      expect((await fetchFromPreviewHost(new Request(`${ORIGIN}${path}`, { method: 'POST' }), w.env)).status, path).toBe(404);
+    }
+    expect(w.api).toEqual([]);
+  });
+});
+
+describe('metering and lifetime (item 1)', () => {
+  it('begins a run for the repository’s owner before the container starts, for a pull request preview', async () => {
+    const w = world();
+    const pullRequestId = crypto.randomUUID();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    const container = w.container(pullRequestId);
+    expect(container.runs).toEqual([
+      { kind: 'pull', targetId: pullRequestId, repoId: w.repoId, payer: { type: 'org', id: w.orgId }, container: pullPreviewContainerName(pullRequestId) },
+    ]);
+  });
+
+  it('with credits enforced and none to hold, starts no container and reports the preview refused for no credits', async () => {
+    const w = world({ enforced: true });
+    const pullRequestId = crypto.randomUUID();
+    await expect(runPullRequestPreview(w.env, { pullRequestId })).resolves.toBeUndefined();
+    const container = w.container(pullRequestId);
+    expect([container.started, container.calls.length]).toEqual([0, 0]);
+    expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'refused', reason: 'no-credits' }]);
+    expect(await pullPreviewUrl(w.env, pullRequestId)).toBeUndefined();
+  });
+
+  it('with credits enforced and a balance, builds, and charges the runtime when the pull request closes', async () => {
+    const w = world({ enforced: true });
+    const credits = createUsageCreditsStore(testEnv.D1);
+    const wallet = await credits.ensureWallet('org', w.orgId);
+    await credits.creditDeposit({ walletId: wallet.id, userId: null, amountMicro: 5_000_000, idempotencyKey: `stripe:${uniqueId('pi')}` });
+    const pullRequestId = crypto.randomUUID();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    expect(reports(w)).toHaveLength(1);
+    expect(reports(w)[0]?.['phase']).toBe('ready');
+    expect((await credits.readWallet(wallet.id))?.heldMicro).toBeGreaterThan(0);
+    await stopPullRequestPreview(w.env, { pullRequestId });
+    expect(w.container(pullRequestId).ended).toEqual(['closed']);
+    expect((await credits.readWallet(wallet.id))?.heldMicro).toBe(0);
+    expect(await usageRows(pullPreviewContainerName(pullRequestId))).toMatchObject([{ end_reason: 'closed' }]);
+  });
+
+  it('with credits off, still writes the usage row, and charges nothing', async () => {
+    const w = world();
+    const pullRequestId = crypto.randomUUID();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    await stopPullRequestPreview(w.env, { pullRequestId });
+    expect(await usageRows(pullPreviewContainerName(pullRequestId))).toMatchObject([{ charged: 0, end_reason: 'closed' }]);
+  });
+
+  it('stops the container, so its runtime stops being charged, when the build fails', async () => {
+    const w = world();
+    const pullRequestId = crypto.randomUUID();
+    w.container(pullRequestId).ready = () => Response.json({ ready: false, exitCode: 1 }, { status: 500 });
+    await expect(runPullRequestPreview(w.env, { pullRequestId })).rejects.toThrow(/exited/);
+    expect(w.container(pullRequestId).ended).toEqual(['failed']);
+  });
+
+  it('counts a visit to the link as a visitor, and the gateway’s own readiness polls as none', async () => {
+    const w = world();
+    const pullRequestId = crypto.randomUUID();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    const container = w.container(pullRequestId);
+    expect(container.calls.some((call) => call.path === '/ready')).toBe(true);
+    expect(container.visitors).toBe(0);
+    await visit(w, (await pullPreviewUrl(w.env, pullRequestId)) ?? '');
+    expect(container.visitors).toBe(1);
+  });
+
+  it('serves a request that names no browser address, and does not count it as a visitor: it cannot keep a preview awake', async () => {
+    const w = world();
+    const pullRequestId = crypto.randomUUID();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    const url = (await pullPreviewUrl(w.env, pullRequestId)) ?? '';
+    expect((await servePreview(new Request(url), w.env, { address: undefined })).status).toBe(200);
+    expect((await visit(w, url, {}, 'not an address')).status).toBe(200);
+    expect(w.container(pullRequestId).visitors).toBe(0);
+  });
+
+  it('tells a visitor why a stopped preview stopped', async () => {
+    const w = world();
+    const pullRequestId = crypto.randomUUID();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    const url = (await pullPreviewUrl(w.env, pullRequestId)) ?? '';
+    await w.container(pullRequestId).endRun('lifetime');
+    const response = await visit(w, url);
+    expect(response.status).toBe(503);
+    expect(await response.text()).toMatch(/60 minutes/);
+    await w.container(pullRequestId).meter.begin(w.container(pullRequestId).runs[0] as PreviewRunStart);
+    await w.container(pullRequestId).endRun('out-of-credits');
+    expect(await (await visit(w, url)).text()).toMatch(/Usage Credits/);
+  });
+});
+
+describe('concurrency limits (item 2)', () => {
+  it(`runs ${PREVIEWS_PER_REPOSITORY} previews of one repository, and tells the next one “limit reached” instead of leaving it starting`, async () => {
+    const w = world();
+    const pulls = Array.from({ length: PREVIEWS_PER_REPOSITORY + 1 }, () => crypto.randomUUID());
+    for (const pullRequestId of pulls) await runPullRequestPreview(w.env, { pullRequestId });
+    const last = pulls[pulls.length - 1] ?? '';
+    expect(w.container(last).started).toBe(0);
+    expect(reports(w).filter((report) => report?.['pullRequestId'] === last)).toEqual([
+      { pullRequestId: last, commitSha: HEAD, phase: 'refused', reason: 'limit-reached' },
+    ]);
+    // A place frees when one closes, and the refused pull request's next build runs.
+    await stopPullRequestPreview(w.env, { pullRequestId: pulls[0] ?? '' });
+    await runPullRequestPreview(w.env, { pullRequestId: last });
+    expect(w.container(last).started).toBe(1);
+  });
+
+  it('settles a refused start job as done: it is not retried', async () => {
+    const w = world();
+    for (let index = 0; index < PREVIEWS_PER_REPOSITORY; index += 1) await runPullRequestPreview(w.env, { pullRequestId: crypto.randomUUID() });
+    const start = message({ queue: 'ci-jobs', jobName: 'pull-request-preview-start', jobId: uniqueId('pr-limit'), data: { pullRequestId: crypto.randomUUID() }, maxAttempts: 5 });
+    previewTiming.debounceMs = 0;
+    await deliverApiJobs({ messages: [start] } as unknown as MessageBatch<ApiJobMessage>, w.env);
+    expect(start.ack).toHaveBeenCalledTimes(1);
+    expect(start.retry).not.toHaveBeenCalled();
+  });
+
+  it('does not build a head twice: a second job for the head that is already running reports it ready again', async () => {
+    const w = world();
+    const pullRequestId = crypto.randomUUID();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    await runPullRequestPreview(w.env, { pullRequestId });
+    const container = w.container(pullRequestId);
+    expect(container.started).toBe(1);
+    expect(w.api.filter((call) => call.path.startsWith(ARCHIVE))).toHaveLength(1);
+    expect(reports(w).map((report) => report?.['phase'])).toEqual(['ready', 'ready']);
+    // Once it has stopped, the same head builds again.
+    await container.endRun('lifetime');
+    await runPullRequestPreview(w.env, { pullRequestId });
+    expect(container.started).toBe(2);
+  });
+
+  it('a push during the debounce supersedes the build before it: only the newest head is fetched and built', async () => {
+    const w = world();
+    const pullRequestId = crypto.randomUUID();
+    previewTiming.debounceMs = 40;
+    try {
+      const first = runPullRequestPreview(w.env, { pullRequestId });
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      const second = runPullRequestPreview(w.env, { pullRequestId });
+      await Promise.all([first, second]);
+    } finally {
+      previewTiming.debounceMs = 0;
+    }
+    expect(w.api.filter((call) => call.path.startsWith(ARCHIVE))).toHaveLength(1);
+    expect(w.container(pullRequestId).started).toBe(1);
+    expect(reports(w)).toHaveLength(1);
+  });
+});
+
+describe('links (item 5)', () => {
+  async function running(options: Parameters<typeof world>[0] = {}): Promise<{ w: World; pullRequestId: string; url: string }> {
+    const w = world(options);
+    const pullRequestId = crypto.randomUUID();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    const url = (await pullPreviewUrl(w.env, pullRequestId)) ?? '';
+    w.api.length = 0;
+    return { w, pullRequestId, url };
+  }
+
+  it('keeps the link across a new push, and kills it when the pull request closes: a reopen gets a new one', async () => {
+    const { w, pullRequestId, url } = await running();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    expect(await pullPreviewUrl(w.env, pullRequestId)).toBe(url);
+    await stopPullRequestPreview(w.env, { pullRequestId });
+    expect(await pullPreviewUrl(w.env, pullRequestId)).toBeUndefined();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    const reopened = await pullPreviewUrl(w.env, pullRequestId);
+    expect(reopened).not.toBe(url);
+    w.api.length = 0;
+    expect((await visit(w, url)).status).toBe(404);
+    expect((await visit(w, reopened ?? '')).status).toBe(200);
+  });
+
+  it('is not signed with the raw internal secret', async () => {
+    const { pullRequestId, url } = await running();
+    const raw = await crypto.subtle.importKey('raw', new TextEncoder().encode(TEST_SECRETS.INTERNAL_GATEWAY_SECRET), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+    const mac = await crypto.subtle.sign('HMAC', raw, new TextEncoder().encode(`pull-request-preview-link-v1\n${pullRequestId}`));
+    const legacy = [...new Uint8Array(mac)].map((byte) => byte.toString(16).padStart(2, '0')).join('').slice(0, 32);
+    expect(url).not.toContain(legacy);
+  });
+
+  it('asks apps/api nothing and touches no container for a link that fails, however often it is tried', async () => {
+    const { w, pullRequestId, url } = await running();
+    const container = w.container(pullRequestId);
+    container.status = 'stopped';
+    const wrong = url.replace(/[0-9a-f]{32}\/$/, `${'0'.repeat(32)}/`);
+    for (let index = 0; index < 5; index += 1) {
+      expect((await visit(w, wrong, {}, '203.0.113.50')).status).toBe(404);
+      expect((await visit(w, url, {}, '203.0.113.51')).status).toBe(503);
+    }
+    expect(w.api).toEqual([]);
+    expect(container.started).toBe(1);
+  });
+
+  it(`limits one client address to ${PREVIEW_REQUESTS_PER_MINUTE} requests a minute, and wrong links cost far more than right ones`, async () => {
+    const { w, url } = await running();
+    const wrong = url.replace(/[0-9a-f]{32}\/$/, `${'0'.repeat(32)}/`);
+    const statuses: number[] = [];
+    for (let index = 0; index < 40; index += 1) statuses.push((await visit(w, wrong, {}, '203.0.113.77')).status);
+    expect(statuses.slice(0, 20).every((status) => status === 404)).toBe(true);
+    expect(statuses[statuses.length - 1]).toBe(429);
+    const limited = await visit(w, url, {}, '203.0.113.77');
+    expect(limited.status).toBe(429);
+    expect(Number(limited.headers.get('retry-after'))).toBeGreaterThan(0);
+    // Another address is not held back.
+    expect((await visit(w, url, {}, '203.0.113.78')).status).toBe(200);
+  });
+});
+
+describe('private repositories (item 7)', () => {
+  async function running(): Promise<{ w: World; pullRequestId: string; url: string; viewer: (expiresAtSeconds: number) => Promise<string> }> {
+    const w = world({ private: true });
+    const pullRequestId = crypto.randomUUID();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    const url = (await pullPreviewUrl(w.env, pullRequestId)) ?? '';
+    const durable = /\/([0-9a-f]{32})\/$/.exec(url)?.[1] ?? '';
+    const key = await previewLinkKey(TEST_SECRETS.INTERNAL_GATEWAY_SECRET);
+    const viewer = async (expiresAtSeconds: number) => url.replace(durable, await viewerLinkToken(key, { kind: 'pull', id: pullRequestId }, durable, expiresAtSeconds));
+    w.api.length = 0;
+    return { w, pullRequestId, url, viewer };
+  }
+  const nowSeconds = () => Math.floor(Date.now() / 1000);
+
+  it('does not open with the stored link alone', async () => {
+    const { w, pullRequestId, url } = await running();
+    const response = await visit(w, url);
+    expect(response.status).toBe(403);
+    expect(await response.text()).toMatch(/private repository/i);
+    expect(w.container(pullRequestId).calls.filter((call) => call.port === 3000)).toEqual([]);
+  });
+
+  it('opens with a viewer link apps/api minted, and keeps the app’s paths and redirects inside that link', async () => {
+    const { w, pullRequestId, viewer } = await running();
+    const link = await viewer(nowSeconds() + VIEWER_LINK_TTL_SECONDS);
+    w.container(pullRequestId).app = (call) => (call.path === '/go' ? new Response(null, { status: 302, headers: { location: '/login' } }) : new Response('ok'));
+    expect((await visit(w, `${link}assets/app.js`)).status).toBe(200);
+    const redirect = await visit(w, `${link}go`, { redirect: 'manual' });
+    expect(redirect.headers.get('location')).toBe(`${new URL(link).pathname}login`);
+  });
+
+  it('stops opening when the viewer link has expired, and says to open it again from the pull request', async () => {
+    const { w, pullRequestId, viewer } = await running();
+    const response = await visit(w, await viewer(nowSeconds() - 1));
+    expect(response.status).toBe(410);
+    expect(await response.text()).toMatch(/expired/i);
+    expect(w.container(pullRequestId).calls.filter((call) => call.port === 3000)).toEqual([]);
+  });
+
+  it('a public repository’s preview still opens with the stored link', async () => {
+    const w = world();
+    const pullRequestId = crypto.randomUUID();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    expect((await visit(w, (await pullPreviewUrl(w.env, pullRequestId)) ?? '')).status).toBe(200);
+    expect(durableLinkToken).toBeTypeOf('function');
+  });
+});
+
+describe('what the app may send back (items 4 and 6)', () => {
+  async function running(): Promise<{ w: World; pullRequestId: string; url: string }> {
+    const w = world();
+    const pullRequestId = crypto.randomUUID();
+    await runPullRequestPreview(w.env, { pullRequestId });
+    return { w, pullRequestId, url: (await pullPreviewUrl(w.env, pullRequestId)) ?? '' };
+  }
+
+  it.each(['https://evil.example/phish', '//evil.example/phish', 'http://169.254.169.254/latest/meta-data', `${GATEWAY}/v1/auth/login`, 'javascript:alert(1)'])(
+    'drops a redirect that leaves the preview: %s',
+    async (location) => {
+      const { w, pullRequestId, url } = await running();
+      w.container(pullRequestId).app = () => new Response(null, { status: 302, headers: { location } });
+      const response = await visit(w, url, { redirect: 'manual' });
+      expect(response.headers.get('location')).toBeNull();
+    },
+  );
+
+  it('keeps a redirect to the preview’s own absolute address inside the link, and leaves a relative one alone', async () => {
+    const { w, pullRequestId, url } = await running();
+    w.container(pullRequestId).app = () => new Response(null, { status: 302, headers: { location: 'http://preview/next?x=1#top' } });
+    expect((await visit(w, url, { redirect: 'manual' })).headers.get('location')).toBe(`${new URL(url).pathname}next?x=1#top`);
+    w.container(pullRequestId).app = () => new Response(null, { status: 302, headers: { location: 'sibling/page' } });
+    expect((await visit(w, url, { redirect: 'manual' })).headers.get('location')).toBe('sibling/page');
+  });
+
+  it('passes only the response headers a page needs, and none that act on the host', async () => {
+    const { w, pullRequestId, url } = await running();
+    w.container(pullRequestId).app = () =>
+      new Response('body', {
+        headers: {
+          'content-type': 'text/css',
+          'cache-control': 'max-age=60',
+          etag: '"v1"',
+          'clear-site-data': '"*"',
+          'set-cookie': 'a=b',
+          'service-worker-allowed': '/',
+          'content-security-policy': "default-src *",
+          'access-control-allow-credentials': 'true',
+          'strict-transport-security': 'max-age=0',
+          refresh: '0; url=https://evil.example',
+          link: '<https://evil.example>; rel=preload',
+          'x-custom-app-header': 'kept-out',
+        },
+      });
+    const response = await visit(w, url);
+    expect(response.headers.get('content-type')).toBe('text/css');
+    expect(response.headers.get('cache-control')).toBe('max-age=60');
+    expect(response.headers.get('etag')).toBe('"v1"');
+    for (const name of ['clear-site-data', 'set-cookie', 'service-worker-allowed', 'access-control-allow-credentials', 'strict-transport-security', 'refresh', 'link', 'x-custom-app-header']) {
+      expect(response.headers.get(name), name).toBeNull();
+    }
+    expect(response.headers.get('content-security-policy')).toMatch(/^sandbox /);
+  });
+});
+
+describe('a repository’s default-branch preview (item 9)', () => {
+  const job = (w: World) => ({ repoId: w.repoId, previewId: crypto.randomUUID(), commitSha: HEAD, workflowFilePath: '.gitvise/workflows.yml' });
+
+  it('reports its state on the path apps/api serves, and a link on the preview host that opens the app', async () => {
+    const w = world();
+    const preview = job(w);
+    await runRepositoryPreview(w.env, preview);
+    const states = w.api.filter((call) => call.path === REPO_STATE).map((call) => call.json);
+    expect(states[0]).toEqual({ repoId: w.repoId, port: null, phase: 'starting', commitSha: HEAD });
+    const ready = states[states.length - 1];
+    expect(ready?.['port']).toBe(3000);
+    const url = String(ready?.['url']);
+    expect(url).toMatch(new RegExp(`^${ORIGIN}/repo-preview/${w.repoId}/[0-9a-f]{32}/$`));
+    expect(url).not.toContain('local.gitvise');
+    const container = w.containers.get(preview.previewId);
+    expect(container?.runs[0]).toMatchObject({ kind: 'repo', targetId: w.repoId, payer: { type: 'org', id: w.orgId } });
+    const response = await visit(w, `${url}index.html`);
+    expect(response.status).toBe(200);
+    expect(container?.calls.filter((call) => call.port === 3000).map((call) => call.path)).toEqual(['/index.html']);
+  });
+
+  it('is refused, with the reason, when the account’s credits cannot cover it', async () => {
+    const w = world({ enforced: true });
+    const preview = job(w);
+    await expect(runRepositoryPreview(w.env, preview)).resolves.toBeUndefined();
+    const states = w.api.filter((call) => call.path === REPO_STATE).map((call) => call.json);
+    expect(states[states.length - 1]).toEqual({ repoId: w.repoId, port: null, phase: 'failed', reason: 'no-credits' });
+    expect(w.containers.get(preview.previewId)?.started ?? 0).toBe(0);
+  });
+
+  it.each(OFF)('does nothing while previews are off because %s', async (_why, settings) => {
+    const w = world({ settings });
+    await expect(runRepositoryPreview(w.env, job(w))).resolves.toBeUndefined();
+    expect(w.api).toEqual([]);
+    expect(w.containers.size).toBe(0);
   });
 });

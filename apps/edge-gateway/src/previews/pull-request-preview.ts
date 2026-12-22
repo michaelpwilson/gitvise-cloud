@@ -1,49 +1,36 @@
 import { pullRequestPreviewSettings } from '../api-container';
 import type { GatewayEnv } from '../env';
-import { signedInternalHeaders } from '../internal/outbound';
-import { PREVIEW_APP_PORT, PREVIEW_SUPERVISOR_PORT } from './preview-container';
-import {
-  CONTAINER_ORIGIN,
-  PreviewApiError,
-  PreviewUnrecoverable,
-  apiContainer,
-  fetchArchive,
-  requireSecret,
-  supervisorCall,
-  waitForApp,
-  type PreviewStub,
-} from './repository-preview';
+import { PULL_PREVIEW_STATE_PATH, PreviewApiError, requireSecret, signedPost } from './preview-api';
+import { PREVIEW_SUPERVISOR_PORT, type PreviewStub } from './preview-container';
+import { closePreviewLink, durablePreviewUrl, openPreviewLink, readPreviewLink, type PreviewTarget } from './preview-link';
+import type { PreviewPayer, PreviewRefusal } from './preview-meter';
+import { claimPreviewSlot, releasePreviewSlot } from './preview-slots';
+import { PreviewUnrecoverable, fetchArchive, supervisorCall, waitForApp } from './repository-preview';
 
 /**
  * A pull request's preview in the cloud. apps/api queues `pull-request-preview-start` on `ci-jobs` when a pull
  * request opens, reopens, or its head branch is pushed, and `preview-stop` when it closes or merges. No container
  * processes either name here, so the gateway runs them: it builds the head commit in the pull request's own
- * PreviewContainer, the same image and supervisor a repository's preview uses, and serves the app at a link only the
- * pull request's readers are given.
+ * PreviewContainer, the same image and supervisor a repository's preview uses. The app is served by the preview host
+ * Worker, at a link bound to this opening of the pull request (see preview-link.ts and preview-serve.ts).
  */
 export const PULL_PREVIEW_START_JOB = 'pull-request-preview-start';
 export const PULL_PREVIEW_STOP_JOB = 'preview-stop';
 
-/** Must match apps/api's PULL_PREVIEW_START_PATH and PULL_PREVIEW_STATE_PATH. */
+/** Must match apps/api's PULL_PREVIEW_START_PATH. */
 const START_PATH = '/internal/previews/pull/start';
-const STATE_PATH = '/internal/previews/pull/state';
+const STATE_PATH = PULL_PREVIEW_STATE_PATH;
 
-/** Where a preview is served: `/pr-preview/<pull request id>/<token>/`, on the configured preview origin only. */
-export const PULL_PREVIEW_ROUTE = '/pr-preview/*';
-const PATH_PREFIX = '/pr-preview/';
-const TOKEN_HEX_CHARS = 32;
 /** How long a build's claim on its pull request is remembered. Longer than any build runs. */
 const GENERATION_TTL_MS = 60 * 60 * 1000;
 
-const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const LINK = /^\/pr-preview\/([0-9a-f-]{36})\/([0-9a-f]{32})(\/.*)?$/i;
-
 /**
- * What the page a preview serves may do. `sandbox` without `allow-same-origin` gives it an opaque origin: it has no
- * cookies and no storage, and cannot act as the host it is served from, so one tenant's preview cannot read another's
- * or anything else on this host.
+ * How long a build waits before it starts, to see whether a newer push has replaced it. A burst of pushes then
+ * builds once, at the last head. Tests set it to zero.
  */
-const PREVIEW_CSP = 'sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads';
+export const previewTiming = { debounceMs: 3_000 };
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The supervisor answers 422 to `/start` when the commit declares no preview and has no package.json start script. */
 const NOTHING_TO_START = /^preview \/start answered 422\b/;
@@ -68,47 +55,62 @@ export function pullPreviewContainerName(pullRequestId: string): string {
 
 /**
  * The origin previews are served on, or undefined while pull request previews are off (see
- * `pullRequestPreviewSettings`). Nothing in this file builds, stops, serves or reports a preview without one: the
- * app's pages are untrusted, so the operator chooses the host they appear under, and turns the feature on by doing so.
+ * `pullRequestPreviewSettings`). Nothing in this file builds, stops or reports a preview without one: the app's
+ * pages are untrusted, so the operator chooses the host they appear under, and turns the feature on by doing so.
  */
 function previewOrigin(env: GatewayEnv): URL | undefined {
   return pullRequestPreviewSettings(env)?.origin;
 }
 
-/**
- * The token in a pull request's preview link: an HMAC of the pull request id under the gateway's internal secret.
- * It cannot be guessed, and it is only ever written into the pull request, which only the repository's readers see.
- */
-async function pullPreviewToken(secret: string, pullRequestId: string): Promise<string> {
-  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(`pull-request-preview-link-v1\n${pullRequestId.toLowerCase()}`));
-  return [...new Uint8Array(mac)]
-    .map((byte) => byte.toString(16).padStart(2, '0'))
-    .join('')
-    .slice(0, TOKEN_HEX_CHARS);
-}
+const targetOf = (pullRequestId: string): PreviewTarget => ({ kind: 'pull', id: pullRequestId.toLowerCase() });
 
-/** The link a pull request's preview answers on, or undefined while pull request previews are off. */
+/**
+ * The link a pull request's preview answers on: undefined while pull request previews are off, and while the pull
+ * request has no preview (never built, or closed since). For a private repository this link alone opens nothing.
+ */
 export async function pullPreviewUrl(env: GatewayEnv, pullRequestId: string): Promise<string | undefined> {
   const origin = previewOrigin(env);
   if (origin === undefined) return undefined;
-  const token = await pullPreviewToken(requireSecret(env), pullRequestId);
-  return `${origin.origin}${PATH_PREFIX}${pullRequestId.toLowerCase()}/${token}/`;
+  const record = await readPreviewLink(env, targetOf(pullRequestId));
+  if (record === undefined) return undefined;
+  return durablePreviewUrl(requireSecret(env), origin, targetOf(pullRequestId), record);
 }
 
 type BeginReply =
   | { readonly run: false; readonly reason?: string }
-  | { readonly run: true; readonly repoId: string; readonly commitSha: string; readonly workflowFilePath: string };
+  | {
+      readonly run: true;
+      readonly repoId: string;
+      readonly commitSha: string;
+      readonly workflowFilePath: string;
+      /** Whether the repository is private: its preview then needs a viewer link. */
+      readonly private: boolean;
+      /** Whose Usage Credits pay for the runtime: the repository's owner. */
+      readonly payer: PreviewPayer;
+    };
 
 type StateReport =
   | { readonly phase: 'ready'; readonly commitSha: string; readonly url: string }
   | { readonly phase: 'failed'; readonly commitSha: string }
-  | { readonly phase: 'asleep' };
+  | { readonly phase: 'refused'; readonly commitSha: string; readonly reason: PreviewRefusal };
+
+function payerOf(value: unknown): PreviewPayer | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const { type, id } = value as Record<string, unknown>;
+  if ((type !== 'org' && type !== 'user') || typeof id !== 'string' || id === '') return undefined;
+  return { type, id };
+}
 
 /**
  * Builds a pull request's preview. It asks apps/api what to build (the head as it is now, so a job that waited builds
- * the newest commit), unpacks that commit into the pull request's container, starts the app, and reports `ready` with
- * the link, or `failed`. apps/api marks the preview `starting` when it answers the first call.
+ * the newest commit), and apps/api answers only for a pull request that may have one: its author has write access,
+ * or a member approved this head. Then, in order:
+ *
+ *  - it waits a moment, and gives way if a newer push has queued a newer build;
+ *  - it claims a place, and reports `refused` (limit reached) when the repository or account has none left;
+ *  - it begins the metered run, and reports `refused` (no credits) when the owner's balance cannot cover it;
+ *  - it unpacks the commit into the pull request's container, starts the app, and reports `ready` with the link,
+ *    or `failed`.
  *
  * While pull request previews are off it does nothing and returns: no call to apps/api, no container, no report. A
  * start job that was queued before they were turned off therefore settles as done, and the pull request keeps the
@@ -118,19 +120,26 @@ type StateReport =
  * fails, so the queue retries it.
  */
 export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob): Promise<void> {
-  const url = await pullPreviewUrl(env, job.pullRequestId);
-  if (url === undefined) return;
+  const origin = previewOrigin(env);
+  if (origin === undefined) return;
+  const target = targetOf(job.pullRequestId);
   let begin: BeginReply;
   try {
     begin = (await signedPost(env, START_PATH, { pullRequestId: job.pullRequestId })) as BeginReply;
   } catch (error: unknown) {
     throw error instanceof PreviewApiError && error.status === 404 ? new PreviewUnrecoverable(error.message) : error;
   }
+  const name = pullPreviewContainerName(job.pullRequestId);
   const container = containerOf(env, job.pullRequestId);
   if (begin.run !== true) {
-    // Closed or merged: its container must not stay up. Any other reason started nothing, so there is nothing to stop.
-    if (begin.reason === 'closed') await container.destroy().catch(() => undefined);
+    // Closed or merged: its container must not stay up, and its link must stop working. Any other reason started
+    // nothing, so there is nothing to stop.
+    if (begin.reason === 'closed') await retire(env, job.pullRequestId);
     return;
+  }
+  const payer = payerOf(begin.payer);
+  if (payer === undefined || typeof begin.private !== 'boolean') {
+    throw new PreviewUnrecoverable('apps/api did not say who pays for this preview, or whether its repository is private');
   }
 
   // The newest build of a pull request owns its container and its status. An older one that is still running stops
@@ -138,6 +147,47 @@ export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob
   const generation = crypto.randomUUID();
   await generationEntry(env, job.pullRequestId).put(generation, { ttlMs: GENERATION_TTL_MS });
   const overtaken = async (): Promise<boolean> => (await generationEntry(env, job.pullRequestId).get()) !== generation;
+  if (previewTiming.debounceMs > 0) {
+    await new Promise((resolve) => setTimeout(resolve, previewTiming.debounceMs));
+  }
+  if (await overtaken()) return;
+
+  // This head is already built and still running: a second job for it (two pushes close together, a redelivery)
+  // builds nothing, and says ready again, because apps/api marked the preview starting when it was asked.
+  const existing = await readPreviewLink(env, target);
+  if (existing !== undefined && (await builtEntry(env, job.pullRequestId).get()) === begin.commitSha && (await isRunning(container))) {
+    const again = await report(env, job.pullRequestId, {
+      phase: 'ready',
+      commitSha: begin.commitSha,
+      url: await durablePreviewUrl(requireSecret(env), origin, target, existing),
+    });
+    if (again.reason === 'closed') await retire(env, job.pullRequestId);
+    return;
+  }
+
+  const refuse = async (reason: PreviewRefusal): Promise<void> => {
+    await report(env, job.pullRequestId, { phase: 'refused', commitSha: begin.commitSha, reason });
+  };
+  const claimed = await claimPreviewSlot(env.D1, {
+    container: name,
+    kind: 'pull',
+    targetId: target.id,
+    repoId: begin.repoId,
+    payerKey: `${payer.type}:${payer.id}`,
+    now: Date.now(),
+  });
+  if (!claimed) {
+    await refuse('limit-reached');
+    return;
+  }
+  const admitted = await container.beginRun({ kind: 'pull', targetId: target.id, repoId: begin.repoId, payer, container: name });
+  if (!admitted.ok) {
+    await releasePreviewSlot(env.D1, name);
+    await refuse(admitted.reason);
+    return;
+  }
+  const record = await openPreviewLink(env, target, { container: name, private: begin.private });
+  const url = await durablePreviewUrl(requireSecret(env), origin, target, record);
 
   try {
     const archive = await fetchArchive(env, begin);
@@ -152,97 +202,53 @@ export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob
     ).catch((error: unknown) => {
       throw NOTHING_TO_START.test(error instanceof Error ? error.message : '') ? new NothingToStart() : error;
     });
-    await waitForApp(container);
+    await waitForApp(container, overtaken);
   } catch (error: unknown) {
     if (!(await overtaken().catch(() => false))) {
       await report(env, job.pullRequestId, { phase: 'failed', commitSha: begin.commitSha }).catch(() => undefined);
+      // Nothing is served from a build that failed, so its container must not keep running, or keep being charged.
+      await container.endRun('failed').catch(() => undefined);
     }
     // The supervisor found no preview to run in this commit. The same commit fails the same way, so it is not retried.
     if (error instanceof NothingToStart) return;
     throw error;
   }
   if (await overtaken()) return;
+  await builtEntry(env, job.pullRequestId).put(begin.commitSha, { ttlMs: GENERATION_TTL_MS * 2 });
   const stored = await report(env, job.pullRequestId, { phase: 'ready', commitSha: begin.commitSha, url });
-  if (stored.reason === 'closed') await container.destroy().catch(() => undefined);
+  if (stored.reason === 'closed') await retire(env, job.pullRequestId);
 }
 
 /**
- * Removes a pull request's preview container. apps/api has already cleared the link. While pull request previews are
- * off it touches no container: none was started, and one left from before they were turned off sleeps on its own
- * after ten minutes without a visit.
+ * Removes a pull request's preview: its container, its place, and its link, which stops working from here on.
+ * apps/api has already cleared the link from the pull request. While pull request previews are off it touches
+ * nothing: no container was started, and one left from before they were turned off stops on its own.
  */
 export async function stopPullRequestPreview(env: GatewayEnv, job: PullPreviewJob): Promise<void> {
   if (previewOrigin(env) === undefined) return;
   await generationEntry(env, job.pullRequestId).delete().catch(() => false);
-  await containerOf(env, job.pullRequestId).destroy();
+  await retire(env, job.pullRequestId);
 }
 
-/**
- * Serves a pull request's preview at its link. The link is the credential: a wrong token, or any host other than the
- * configured preview origin, is 404. While pull request previews are off every link is 404, a rightly signed one
- * included, before any container is looked at. The visitor's cookies and credentials never reach the app, the app can set no
- * cookie, and its pages are sandboxed. A preview whose container has stopped is not woken by a visit: the visitor is
- * told it is asleep, and apps/api clears the link.
- */
-export async function servePullRequestPreview(request: Request, env: GatewayEnv): Promise<Response> {
-  const incoming = new URL(request.url);
-  const origin = previewOrigin(env);
-  const match = LINK.exec(incoming.pathname);
-  if (origin === undefined || incoming.host !== origin.host || match === null) return notFound();
-  const pullRequestId = (match[1] ?? '').toLowerCase();
-  const token = (match[2] ?? '').toLowerCase();
-  const rest = match[3];
-  const secret = env.INTERNAL_GATEWAY_SECRET ?? '';
-  if (secret === '' || !UUID.test(pullRequestId) || !sameText(token, await pullPreviewToken(secret, pullRequestId))) {
-    return notFound();
-  }
-  const base = `${PATH_PREFIX}${pullRequestId}/${token}/`;
-  if (rest === undefined) {
-    return new Response(null, { status: 308, headers: { location: `${base}${incoming.search}` } });
-  }
-
-  const container = containerOf(env, pullRequestId);
-  const state = await container.getState();
-  if (state.status !== 'running' && state.status !== 'healthy') {
-    await report(env, pullRequestId, { phase: 'asleep' }).catch(() => undefined);
-    return plain(503, 'This preview is asleep. It stops after ten minutes without a visit. Push a commit to the pull request, or close and reopen it, to start it again.');
-  }
-
-  const headers = new Headers(request.headers);
-  for (const name of [...headers.keys()]) {
-    const lower = name.toLowerCase();
-    if (lower === 'cookie' || lower === 'authorization' || lower === 'host' || lower.startsWith('x-gitvise-') || lower.startsWith('cf-')) {
-      headers.delete(name);
-    }
-  }
-  const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
-  let upstream: Response;
-  try {
-    upstream = await container.containerFetch(
-      new Request(`http://preview${rest}${incoming.search}`, { method: request.method, headers, body: hasBody ? request.body : null, redirect: 'manual' }),
-      PREVIEW_APP_PORT,
-    );
-  } catch {
-    return plain(503, 'This preview is not answering yet. Try again in a moment.');
-  }
-  if (upstream.status === 101) return upstream;
-
-  const outgoing = new Headers(upstream.headers);
-  outgoing.delete('set-cookie');
-  outgoing.set('content-security-policy', PREVIEW_CSP);
-  outgoing.set('x-robots-tag', 'noindex, nofollow');
-  outgoing.set('referrer-policy', 'no-referrer');
-  // A sandboxed page has no origin, so its own module scripts and fetches are cross-origin requests to this link.
-  outgoing.set('access-control-allow-origin', '*');
-  const location = outgoing.get('location');
-  if (location !== null && location.startsWith('/') && !location.startsWith('//')) {
-    outgoing.set('location', `${base}${location.slice(1)}`);
-  }
-  return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: outgoing });
+async function retire(env: GatewayEnv, pullRequestId: string): Promise<void> {
+  await closePreviewLink(env, targetOf(pullRequestId)).catch(() => undefined);
+  await builtEntry(env, pullRequestId).delete().catch(() => false);
+  await containerOf(env, pullRequestId).endRun('closed');
+  await releasePreviewSlot(env.D1, pullPreviewContainerName(pullRequestId)).catch(() => undefined);
 }
 
 function containerOf(env: GatewayEnv, pullRequestId: string): PreviewStub {
   return env.PREVIEW_CONTAINER.getByName(pullPreviewContainerName(pullRequestId));
+}
+
+/** The head commit the pull request's running preview was built from. */
+function builtEntry(env: GatewayEnv, pullRequestId: string) {
+  return env.KV_ENTRIES.getByName(`pull-preview-built:${pullRequestId.toLowerCase()}`);
+}
+
+async function isRunning(container: PreviewStub): Promise<boolean> {
+  const state = await container.getState();
+  return state.status === 'running' || state.status === 'healthy';
 }
 
 function generationEntry(env: GatewayEnv, pullRequestId: string) {
@@ -252,38 +258,4 @@ function generationEntry(env: GatewayEnv, pullRequestId: string) {
 /** Writes a preview's state through apps/api's signed route, and answers what apps/api did with it. */
 async function report(env: GatewayEnv, pullRequestId: string, state: StateReport): Promise<{ stored?: boolean; reason?: string }> {
   return (await signedPost(env, STATE_PATH, { pullRequestId, ...state })) as { stored?: boolean; reason?: string };
-}
-
-async function signedPost(env: GatewayEnv, path: string, payload: unknown): Promise<unknown> {
-  const body = new TextEncoder().encode(JSON.stringify(payload));
-  const headers = await signedInternalHeaders(requireSecret(env), 'POST', path, body);
-  const response = await apiContainer(env).fetch(
-    new Request(`${CONTAINER_ORIGIN}${path}`, { method: 'POST', headers: { ...headers, 'content-type': 'application/json' }, body }),
-  );
-  if (!response.ok) {
-    const detail = (await response.text().catch(() => '')).slice(0, 300);
-    throw new PreviewApiError(response.status, `${path} answered ${response.status}: ${detail}`);
-  }
-  return response.json();
-}
-
-/** Compares two short hex strings without stopping at the first difference. */
-function sameText(left: string, right: string): boolean {
-  if (left.length !== right.length) return false;
-  let difference = 0;
-  for (let index = 0; index < left.length; index += 1) {
-    difference |= left.charCodeAt(index) ^ right.charCodeAt(index);
-  }
-  return difference === 0;
-}
-
-function notFound(): Response {
-  return Response.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, { status: 404 });
-}
-
-function plain(status: number, message: string): Response {
-  return new Response(message, {
-    status,
-    headers: { 'content-type': 'text/plain; charset=utf-8', 'cache-control': 'no-store', 'x-robots-tag': 'noindex, nofollow' },
-  });
 }

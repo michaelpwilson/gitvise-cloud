@@ -210,15 +210,30 @@ export interface PullRequestPreviewSettings {
 }
 
 /**
- * The one switch for hosted pull request previews. They are on only when all three settings are set: the origin
- * previews are served on (PREVIEW_PUBLIC_ORIGIN, an http or https address), the screenshot Worker
- * (SCREENSHOT_WORKER_URL) and the secret shared with it (SCREENSHOT_SIGNING_SECRET). With any one missing or blank
- * this answers undefined and previews are off everywhere: apps/api is not told they are on, so it queues nothing; a
- * job already on the queue builds and stops nothing; and the preview address answers 404. Every part of the gateway
- * that touches a pull request preview asks here, so there is no half-on state.
+ * The one switch for hosted previews, a pull request's and a repository's alike. They are on only when all three
+ * settings are set: the origin previews are served on (PREVIEW_PUBLIC_ORIGIN, an http or https address), the
+ * screenshot Worker (SCREENSHOT_WORKER_URL) and the secret shared with it (SCREENSHOT_SIGNING_SECRET).
+ *
+ * The origin must be a host of its own: the preview host Worker's (gitvise-cloud apps/preview-host), which serves
+ * previews and nothing else. A preview is a tenant's own code, so it is never served on a host people sign in on or
+ * the API answers on: an origin that is this gateway's host (CLOUDFLARE_GATEWAY_URL), the web app's
+ * (PUBLIC_APP_URL, BILLING_RETURN_URL) or a passkey origin (WEBAUTHN_ORIGINS) leaves previews off.
+ *
+ * With any of that missing or wrong this answers undefined and previews are off everywhere: apps/api is not told
+ * they are on, so it queues nothing; a job already on the queue builds and stops nothing; and the preview address
+ * answers 404. Every part of the gateway that touches a preview asks here, so there is no half-on state.
  */
 export function pullRequestPreviewSettings(
-  env: Pick<GatewayEnv, 'PREVIEW_PUBLIC_ORIGIN' | 'SCREENSHOT_WORKER_URL' | 'SCREENSHOT_SIGNING_SECRET'>,
+  env: Pick<
+    GatewayEnv,
+    | 'PREVIEW_PUBLIC_ORIGIN'
+    | 'SCREENSHOT_WORKER_URL'
+    | 'SCREENSHOT_SIGNING_SECRET'
+    | 'CLOUDFLARE_GATEWAY_URL'
+    | 'PUBLIC_APP_URL'
+    | 'BILLING_RETURN_URL'
+    | 'WEBAUTHN_ORIGINS'
+  >,
 ): PullRequestPreviewSettings | undefined {
   const screenshotWorkerUrl = env.SCREENSHOT_WORKER_URL?.trim() ?? '';
   const screenshotSigningSecret = env.SCREENSHOT_SIGNING_SECRET?.trim() ?? '';
@@ -231,7 +246,19 @@ export function pullRequestPreviewSettings(
     return undefined;
   }
   if ((origin.protocol !== 'https:' && origin.protocol !== 'http:') || origin.hostname === '') return undefined;
+  const ownHosts = [env.CLOUDFLARE_GATEWAY_URL, env.PUBLIC_APP_URL, env.BILLING_RETURN_URL, ...(env.WEBAUTHN_ORIGINS ?? '').split(',')]
+    .map((value) => hostOf(value))
+    .filter((host) => host !== undefined);
+  if (ownHosts.includes(origin.host.toLowerCase())) return undefined;
   return { origin, screenshotWorkerUrl, screenshotSigningSecret };
+}
+
+function hostOf(value: string | undefined): string | undefined {
+  try {
+    return value === undefined || value.trim() === '' ? undefined : new URL(value.trim()).host.toLowerCase();
+  } catch {
+    return undefined;
+  }
 }
 
 type PullRequestPreviewContainerEnv = Pick<

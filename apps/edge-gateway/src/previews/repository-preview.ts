@@ -1,8 +1,21 @@
-import type { PreviewContainer } from './preview-container';
-import { API_CONTAINER_INSTANCE } from '../api-container';
+import { pullRequestPreviewSettings } from '../api-container';
 import type { GatewayEnv } from '../env';
 import { signedInternalHeaders } from '../internal/outbound';
-import { PREVIEW_APP_PORT, PREVIEW_SUPERVISOR_PORT } from './preview-container';
+import {
+  CONTAINER_ORIGIN,
+  PreviewApiError,
+  REPOSITORY_PREVIEW_STATE_PATH,
+  apiContainer,
+  requireSecret,
+  signedPost,
+} from './preview-api';
+import { PREVIEW_APP_PORT, PREVIEW_SUPERVISOR_PORT, type PreviewStub } from './preview-container';
+import { durablePreviewUrl, openPreviewLink, type PreviewTarget } from './preview-link';
+import type { PreviewPayer, PreviewRefusal } from './preview-meter';
+import { claimPreviewSlot, releasePreviewSlot } from './preview-slots';
+
+export { CONTAINER_ORIGIN, PreviewApiError, apiContainer, requireSecret } from './preview-api';
+export type { PreviewStub } from './preview-container';
 
 /**
  * The job apps/api queues for a repository's default-branch preview. It sits on the `ci-jobs` queue, which no
@@ -13,8 +26,7 @@ export const PREVIEW_JOB_NAME = 'repository-preview-start';
 
 /** Must match apps/api's PREVIEW_ARCHIVE_PATH and PREVIEW_STATE_PATH. */
 const ARCHIVE_PATH = '/internal/previews/archive';
-const STATE_PATH = '/internal/previews/state';
-export const CONTAINER_ORIGIN = 'http://api-container';
+const STATE_PATH = REPOSITORY_PREVIEW_STATE_PATH;
 /** Time for `npm install` and the dev server to answer. The queue's delivery budget is longer than this. */
 const READY_TIMEOUT_MS = 8 * 60 * 1000;
 const READY_POLL_MS = 3_000;
@@ -41,15 +53,6 @@ export function previewJobOf(data: unknown): PreviewJob | undefined {
   return { repoId, previewId, commitSha, workflowFilePath };
 }
 
-export type PreviewStub = DurableObjectStub<PreviewContainer>;
-
-/** apps/api answered a preview request with a non-2xx status. The status decides whether a retry can help. */
-export class PreviewApiError extends Error {
-  constructor(readonly status: number, message: string) {
-    super(message);
-  }
-}
-
 /**
  * The preview cannot succeed on any retry. apps/api answered 404 for it: the repository or its commit is gone. The
  * queue settles the job as unrecoverable and does not retry it.
@@ -64,21 +67,67 @@ function permanentIfNotFound(error: unknown): unknown {
   return error;
 }
 
+type StartingReply = { readonly private?: unknown; readonly payer?: unknown };
+
+type RepositoryState =
+  | { readonly port: null; readonly phase: 'starting'; readonly commitSha: string }
+  | { readonly port: null; readonly phase: 'failed'; readonly reason?: PreviewRefusal }
+  | { readonly port: number; readonly url: string };
+
+function payerOf(value: unknown): PreviewPayer | undefined {
+  if (typeof value !== 'object' || value === null) return undefined;
+  const { type, id } = value as Record<string, unknown>;
+  if ((type !== 'org' && type !== 'user') || typeof id !== 'string' || id === '') return undefined;
+  return { type, id };
+}
+
 /**
- * Starts a repository's default-branch preview at a commit. It reads the commit from apps/api, unpacks it into a
- * PreviewContainer, starts the preview command, and reports `starting`, then `running` on the app's port, or `failed`.
+ * Starts a repository's default-branch preview at a commit. It reports `starting`, and apps/api answers who pays
+ * and whether the repository is private. It then claims a place and begins the metered run, as a pull request's
+ * preview does, reads the commit from apps/api, unpacks it into a PreviewContainer, starts the preview command, and
+ * reports that the app answers, with the link on the preview host it is served at, or `failed`.
+ *
+ * While previews are off (`pullRequestPreviewSettings`, the one switch for both kinds) it does nothing and returns.
+ *
  * Throws `PreviewUnrecoverable` when apps/api says the repository or commit does not exist, and any other error when
  * the preview cannot start, so the queue retries it.
  */
 export async function runRepositoryPreview(env: GatewayEnv, job: PreviewJob): Promise<void> {
+  const origin = pullRequestPreviewSettings(env)?.origin;
+  if (origin === undefined) return;
+  let starting: StartingReply;
   try {
-    await reportState(env, job.repoId, { port: null, phase: 'starting', commitSha: job.commitSha });
+    starting = (await reportState(env, job.repoId, { port: null, phase: 'starting', commitSha: job.commitSha })) as StartingReply;
   } catch (error: unknown) {
     throw permanentIfNotFound(error);
   }
+  const payer = payerOf(starting.payer);
+  if (payer === undefined || typeof starting.private !== 'boolean') {
+    await reportState(env, job.repoId, { port: null, phase: 'failed' }).catch(() => undefined);
+    throw new PreviewUnrecoverable('apps/api did not say who pays for this preview, or whether its repository is private');
+  }
+  const target: PreviewTarget = { kind: 'repo', id: job.repoId.toLowerCase() };
+  const container = env.PREVIEW_CONTAINER.getByName(job.previewId);
+  const claimed = await claimPreviewSlot(env.D1, {
+    container: job.previewId,
+    kind: 'repo',
+    targetId: target.id,
+    repoId: job.repoId,
+    payerKey: `${payer.type}:${payer.id}`,
+    now: Date.now(),
+  });
+  if (!claimed) {
+    await reportState(env, job.repoId, { port: null, phase: 'failed', reason: 'limit-reached' });
+    return;
+  }
+  const admitted = await container.beginRun({ kind: 'repo', targetId: target.id, repoId: job.repoId, payer, container: job.previewId });
+  if (!admitted.ok) {
+    await releasePreviewSlot(env.D1, job.previewId);
+    await reportState(env, job.repoId, { port: null, phase: 'failed', reason: admitted.reason });
+    return;
+  }
   try {
     const archive = await fetchArchive(env, job);
-    const container = env.PREVIEW_CONTAINER.getByName(job.previewId);
     await container.startAndWaitForPorts(PREVIEW_SUPERVISOR_PORT);
     await supervisorCall(container, '/workspace', archive, 'application/x-tar');
     await supervisorCall(
@@ -88,9 +137,12 @@ export async function runRepositoryPreview(env: GatewayEnv, job: PreviewJob): Pr
       'application/json',
     );
     await waitForApp(container);
-    await reportState(env, job.repoId, { port: PREVIEW_APP_PORT });
+    const record = await openPreviewLink(env, target, { container: job.previewId, private: starting.private });
+    const url = await durablePreviewUrl(requireSecret(env), origin, target, record);
+    await reportState(env, job.repoId, { port: PREVIEW_APP_PORT, url });
   } catch (error: unknown) {
     await reportState(env, job.repoId, { port: null, phase: 'failed' }).catch(() => undefined);
+    await container.endRun('failed').catch(() => undefined);
     throw permanentIfNotFound(error);
   }
 }
@@ -107,24 +159,8 @@ export async function fetchArchive(env: GatewayEnv, job: Pick<PreviewJob, 'repoI
 }
 
 /** Writes the preview's state through apps/api's signed route. A failed write is an error, so the queue retries. */
-async function reportState(
-  env: GatewayEnv,
-  repoId: string,
-  state: { readonly port: number | null; readonly phase?: 'starting' | 'failed'; readonly commitSha?: string },
-): Promise<void> {
-  const body = new TextEncoder().encode(JSON.stringify({ repoId, ...state }));
-  const headers = await signedInternalHeaders(requireSecret(env), 'POST', STATE_PATH, body);
-  const response = await apiContainer(env).fetch(
-    new Request(`${CONTAINER_ORIGIN}${STATE_PATH}`, {
-      method: 'POST',
-      headers: { ...headers, 'content-type': 'application/json' },
-      body,
-    }),
-  );
-  if (!response.ok) {
-    await response.body?.cancel();
-    throw new PreviewApiError(response.status, `preview state answered ${response.status}`);
-  }
+function reportState(env: GatewayEnv, repoId: string, state: RepositoryState): Promise<unknown> {
+  return signedPost(env, STATE_PATH, { repoId, ...state });
 }
 
 export async function supervisorCall(
@@ -146,8 +182,11 @@ export async function supervisorCall(
   }
 }
 
-/** Polls the supervisor until the app answers. A preview that exits, or never answers in time, is an error. */
-export async function waitForApp(container: PreviewStub): Promise<void> {
+/**
+ * Polls the supervisor until the app answers. A preview that exits, or never answers in time, is an error. A build
+ * that a newer one has overtaken (`overtaken`) stops waiting at its next poll.
+ */
+export async function waitForApp(container: PreviewStub, overtaken?: () => Promise<boolean>): Promise<void> {
   const deadline = Date.now() + READY_TIMEOUT_MS;
   for (;;) {
     const response = await container.containerFetch(new Request('http://preview/ready'), PREVIEW_SUPERVISOR_PORT);
@@ -155,16 +194,7 @@ export async function waitForApp(container: PreviewStub): Promise<void> {
     const text = await response.text().catch(() => '');
     if (response.status === 500) throw new Error(`the preview exited: ${text.slice(0, 500)}`);
     if (Date.now() >= deadline) throw new Error('the preview did not answer in time');
+    if (overtaken !== undefined && (await overtaken())) return;
     await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
   }
-}
-
-export function apiContainer(env: GatewayEnv) {
-  return env.GitViseApiContainer.getByName(API_CONTAINER_INSTANCE);
-}
-
-export function requireSecret(env: GatewayEnv): string {
-  const secret = env.INTERNAL_GATEWAY_SECRET ?? '';
-  if (secret === '') throw new Error('preview is not configured: INTERNAL_GATEWAY_SECRET is unset');
-  return secret;
 }

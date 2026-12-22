@@ -317,8 +317,26 @@ function previewMessage(jobId: string, attempts = 1) {
 }
 
 describe('repository preview job settlement', () => {
-  it('settles a preview whose repository is gone as unrecoverable, and never retries it', async () => {
+  /** A repository preview runs only while previews are on (see `pullRequestPreviewSettings`). */
+  const previewsOn = (env: GatewayEnv): GatewayEnv => ({
+    ...env,
+    PREVIEW_PUBLIC_ORIGIN: 'https://previews.gitvise.test',
+    SCREENSHOT_WORKER_URL: 'https://screenshots.gitvise.test',
+    SCREENSHOT_SIGNING_SECRET: 'screenshot-signing-secret-test-0123456789',
+  });
+
+  it('settles a preview job as done, and asks apps/api nothing, while previews are off', async () => {
     const { env } = fakeJobQueue();
+    const calls = stubContainer(() => new Response('{}', { status: 200 }));
+    const msg = previewMessage(uniqueId('preview-off'));
+    await deliver(env, [msg]);
+    expect(msg.ack).toHaveBeenCalledTimes(1);
+    expect(msg.retry).not.toHaveBeenCalled();
+    expect(calls).toHaveLength(0);
+  });
+
+  it('settles a preview whose repository is gone as unrecoverable, and never retries it', async () => {
+    const env = previewsOn(fakeJobQueue().env);
     const calls = stubContainer(() => new Response(JSON.stringify({ message: 'Repository not found' }), { status: 404 }));
     const jobId = uniqueId('preview-404');
 
@@ -339,7 +357,7 @@ describe('repository preview job settlement', () => {
   });
 
   it('still retries a preview when apps/api fails with a server error', async () => {
-    const { env } = fakeJobQueue();
+    const env = previewsOn(fakeJobQueue().env);
     stubContainer(() => new Response('database unavailable', { status: 503 }));
     const msg = previewMessage(uniqueId('preview-503'));
     await deliver(env, [msg]);
