@@ -53,7 +53,9 @@ export interface GatewayEnv extends GitViseBindings {
   /**
    * The origin pull request previews are served on, with no trailing slash, for example this Worker's workers.dev URL
    * or a host kept only for previews. It must reach this Worker. The pages served there are a tenant's own app, so do
-   * not use a host people sign in on. Empty or unset turns pull request previews off. Plain var in wrangler.jsonc.
+   * not use a host people sign in on. Plain var in wrangler.jsonc. Pull request previews are on only when this,
+   * SCREENSHOT_WORKER_URL and SCREENSHOT_SIGNING_SECRET are all set (`pullRequestPreviewSettings` in ./api-container.ts);
+   * with any one empty or unset they are off.
    */
   readonly PREVIEW_PUBLIC_ORIGIN?: string | undefined;
 

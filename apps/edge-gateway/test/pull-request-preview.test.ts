@@ -21,6 +21,19 @@ const ORIGIN = 'https://previews.gitvise.test';
 const START = '/internal/previews/pull/start';
 const STATE = '/internal/previews/pull/state';
 const ARCHIVE = '/internal/previews/archive';
+const SHOTS = 'https://shots.gitvise.test';
+const SHOTS_SECRET = 'screenshot-signing-secret-0123456789abcdef';
+
+/** Every way the three settings can leave pull request previews off: none set, or any one of them missing or blank. */
+const OFF: ReadonlyArray<readonly [string, PreviewSettings]> = [
+  ['nothing is set', {}],
+  ['only the preview origin is set', { PREVIEW_PUBLIC_ORIGIN: ORIGIN }],
+  ['the screenshot secret is missing', { PREVIEW_PUBLIC_ORIGIN: ORIGIN, SCREENSHOT_WORKER_URL: SHOTS }],
+  ['the screenshot Worker is missing', { PREVIEW_PUBLIC_ORIGIN: ORIGIN, SCREENSHOT_SIGNING_SECRET: SHOTS_SECRET }],
+  ['the preview origin is missing', { SCREENSHOT_WORKER_URL: SHOTS, SCREENSHOT_SIGNING_SECRET: SHOTS_SECRET }],
+  ['the preview origin is blank', { PREVIEW_PUBLIC_ORIGIN: '  ', SCREENSHOT_WORKER_URL: SHOTS, SCREENSHOT_SIGNING_SECRET: SHOTS_SECRET }],
+  ['the preview origin is not an http address', { PREVIEW_PUBLIC_ORIGIN: 'ftp://previews.gitvise.test', SCREENSHOT_WORKER_URL: SHOTS, SCREENSHOT_SIGNING_SECRET: SHOTS_SECRET }],
+];
 
 interface ApiCall {
   readonly method: string;
@@ -37,6 +50,8 @@ interface SupervisorCall {
   readonly headers: Headers;
   readonly body: string;
 }
+
+type PreviewSettings = Partial<Pick<GatewayEnv, 'PREVIEW_PUBLIC_ORIGIN' | 'SCREENSHOT_WORKER_URL' | 'SCREENSHOT_SIGNING_SECRET'>>;
 
 type Begin = { run: false; reason: string } | { run: true; repoId: string; commitSha: string; workflowFilePath: string };
 
@@ -97,7 +112,8 @@ class FakePreviewContainer {
 function world(options: {
   begin?: Begin | (() => Response);
   state?: (report: Record<string, unknown>) => Record<string, unknown>;
-  origin?: string | undefined;
+  /** The three settings that turn pull request previews on. Left out, all three are set. */
+  settings?: PreviewSettings;
 } = {}): World {
   const api: ApiCall[] = [];
   const containers = new Map<string, FakePreviewContainer>();
@@ -128,7 +144,7 @@ function world(options: {
   const env = httpEnv({
     GitViseApiContainer: apiContainer as unknown as GatewayEnv['GitViseApiContainer'],
     PREVIEW_CONTAINER: { getByName: container } as unknown as GatewayEnv['PREVIEW_CONTAINER'],
-    ...('origin' in options ? (options.origin === undefined ? {} : { PREVIEW_PUBLIC_ORIGIN: options.origin }) : { PREVIEW_PUBLIC_ORIGIN: ORIGIN }),
+    ...(options.settings ?? { PREVIEW_PUBLIC_ORIGIN: ORIGIN, SCREENSHOT_WORKER_URL: SHOTS, SCREENSHOT_SIGNING_SECRET: SHOTS_SECRET }),
   });
   return { env, api, containers, container: (pullRequestId) => container(pullPreviewContainerName(pullRequestId)) };
 }
@@ -253,13 +269,6 @@ describe('runPullRequestPreview', () => {
     await runPullRequestPreview(w.env, { pullRequestId });
     // Only the newer build reported. The older one saw it had been overtaken and stayed silent.
     expect(reports(w)).toHaveLength(1);
-  });
-
-  it('is unrecoverable, and calls nothing, while no preview origin is configured', async () => {
-    const w = world({ origin: undefined });
-    await expect(runPullRequestPreview(w.env, { pullRequestId: crypto.randomUUID() })).rejects.toBeInstanceOf(PreviewUnrecoverable);
-    expect(w.api).toEqual([]);
-    expect(w.containers.size).toBe(0);
   });
 
   it('is unrecoverable when apps/api does not know the pull request', async () => {
@@ -426,6 +435,85 @@ describe('the preview address', () => {
     expect(container.started).toBe(1);
     expect(container.calls.filter((call) => call.port === 3000)).toEqual([]);
     expect(reports(w)).toEqual([{ pullRequestId, phase: 'asleep' }]);
+  });
+});
+
+describe.each(OFF)('with pull request previews off because %s', (_why, settings) => {
+  const job = (jobName: string, pullRequestId: string) =>
+    message({ queue: 'ci-jobs', jobName, jobId: uniqueId('pr-off'), data: { pullRequestId }, maxAttempts: 5 });
+
+  /** The link the pull request would have if previews were on: same secret, so its token is the right one. */
+  async function validLink(pullRequestId: string): Promise<string> {
+    const url = await pullPreviewUrl(world().env, pullRequestId);
+    if (url === undefined) throw new Error('no preview url');
+    return url;
+  }
+
+  it('gives a pull request no link', async () => {
+    expect(await pullPreviewUrl(world({ settings }).env, crypto.randomUUID())).toBeUndefined();
+  });
+
+  it('builds nothing: no call to apps/api, no container, no report, and no error to retry', async () => {
+    const w = world({ settings });
+    await expect(runPullRequestPreview(w.env, { pullRequestId: crypto.randomUUID() })).resolves.toBeUndefined();
+    expect(w.api).toEqual([]);
+    expect(w.containers.size).toBe(0);
+  });
+
+  it('touches no container when asked to stop one', async () => {
+    const w = world({ settings });
+    await expect(stopPullRequestPreview(w.env, { pullRequestId: crypto.randomUUID() })).resolves.toBeUndefined();
+    expect(w.api).toEqual([]);
+    expect(w.containers.size).toBe(0);
+  });
+
+  it('settles a start job left on the queue as done, once, and does nothing for it', async () => {
+    const w = world({ settings });
+    const start = job('pull-request-preview-start', crypto.randomUUID());
+    await deliverApiJobs({ messages: [start] } as unknown as MessageBatch<ApiJobMessage>, w.env);
+    expect(start.ack).toHaveBeenCalledTimes(1);
+    expect(start.retry).not.toHaveBeenCalled();
+    expect(w.api).toEqual([]);
+    expect(w.containers.size).toBe(0);
+  });
+
+  it('settles a stop job left on the queue as done, once, and touches no container', async () => {
+    const w = world({ settings });
+    const stop = job('preview-stop', crypto.randomUUID());
+    await deliverApiJobs({ messages: [stop] } as unknown as MessageBatch<ApiJobMessage>, w.env);
+    expect(stop.ack).toHaveBeenCalledTimes(1);
+    expect(stop.retry).not.toHaveBeenCalled();
+    expect(w.api).toEqual([]);
+    expect(w.containers.size).toBe(0);
+  });
+
+  it('answers 404 at the preview address, even for a link whose token is right, and touches no container', async () => {
+    const w = world({ settings });
+    const pullRequestId = crypto.randomUUID();
+    const link = await validLink(pullRequestId);
+    for (const url of [link, `${link}assets/app.js`, link.slice(0, -1), `${ORIGIN}/pr-preview/${pullRequestId}/${'0'.repeat(32)}/`, `${ORIGIN}/pr-preview/anything`]) {
+      for (const method of ['GET', 'POST']) {
+        expect((await app.request(url, { method }, w.env)).status, `${method} ${url}`).toBe(404);
+      }
+    }
+    expect(w.api).toEqual([]);
+    expect(w.containers.size).toBe(0);
+  });
+
+  it('does not tell apps/api that previews are on', () => {
+    expect('PULL_REQUEST_PREVIEWS_ENABLED' in apiContainerEnv({ ...TEST_SECRETS, ...settings } as unknown as GatewayEnv)).toBe(false);
+  });
+});
+
+describe('with pull request previews on', () => {
+  it('tells apps/api so with PULL_REQUEST_PREVIEWS_ENABLED=true, which is what lets it queue a preview at all', () => {
+    const env = apiContainerEnv({
+      ...TEST_SECRETS,
+      PREVIEW_PUBLIC_ORIGIN: ORIGIN,
+      SCREENSHOT_WORKER_URL: SHOTS,
+      SCREENSHOT_SIGNING_SECRET: SHOTS_SECRET,
+    } as unknown as GatewayEnv);
+    expect(env.PULL_REQUEST_PREVIEWS_ENABLED).toBe('true');
   });
 });
 

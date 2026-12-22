@@ -16,7 +16,8 @@ export const API_CONTAINER_PORT = 3000;
 // the only way to make the container pick up new environment settings such as the Stripe keys.
 // Bumped from api-3 so the container picks up the self-hosting loop's settings.
 // Bumped from api-5 so the container picks up the GitHub OAuth app (GITHUB_OAUTH_*).
-export const API_CONTAINER_INSTANCE = 'api-6';
+// Bumped from api-6 so the container picks up PULL_REQUEST_PREVIEWS_ENABLED, which is left out while previews are off.
+export const API_CONTAINER_INSTANCE = 'api-7';
 
 /** Where the health daemon in the apps/api container serves its metrics. Keep it in step with start-container.sh. */
 export const API_CONTAINER_HEALTH_METRICS_URL = 'http://127.0.0.1:9464/metrics';
@@ -161,7 +162,11 @@ export type ApiContainerEnv = {
   readonly GITHUB_OAUTH_CLIENT_ID?: string;
   readonly GITHUB_OAUTH_CLIENT_SECRET?: string;
   readonly GITHUB_OAUTH_REDIRECT_URI?: string;
-  /** All three or none. apps/api captures a pull request preview only when it can reach the screenshot Worker. */
+  /**
+   * All four or none. `PULL_REQUEST_PREVIEWS_ENABLED` is only ever "true": apps/api queues a pull request preview, and
+   * answers the gateway's preview routes, only when it is. The other three let it capture a preview's screenshot.
+   */
+  readonly PULL_REQUEST_PREVIEWS_ENABLED?: 'true';
   readonly SCREENSHOT_WORKER_URL?: string;
   readonly SCREENSHOT_SIGNING_SECRET?: string;
   readonly SCREENSHOT_ALLOWED_HOSTS?: string;
@@ -173,7 +178,7 @@ export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
     ...selfHostContainerEnv(env),
     ...secretsContainerEnv(env),
     ...githubContainerEnv(env),
-    ...screenshotContainerEnv(env),
+    ...pullRequestPreviewContainerEnv(env),
     PORT: String(API_CONTAINER_PORT),
     GITVISE_RUNTIME: 'cloudflare',
     CLOUDFLARE_GATEWAY_URL: env.CLOUDFLARE_GATEWAY_URL ?? '',
@@ -197,28 +202,58 @@ function secretsContainerEnv(env: GatewayEnv): Pick<ApiContainerEnv, 'SECRETS_EN
   return key === undefined || key === '' ? {} : { SECRETS_ENCRYPTION_KEY: key };
 }
 
-type ScreenshotContainerEnv = Pick<
+export interface PullRequestPreviewSettings {
+  /** The origin previews are served on. */
+  readonly origin: URL;
+  readonly screenshotWorkerUrl: string;
+  readonly screenshotSigningSecret: string;
+}
+
+/**
+ * The one switch for hosted pull request previews. They are on only when all three settings are set: the origin
+ * previews are served on (PREVIEW_PUBLIC_ORIGIN, an http or https address), the screenshot Worker
+ * (SCREENSHOT_WORKER_URL) and the secret shared with it (SCREENSHOT_SIGNING_SECRET). With any one missing or blank
+ * this answers undefined and previews are off everywhere: apps/api is not told they are on, so it queues nothing; a
+ * job already on the queue builds and stops nothing; and the preview address answers 404. Every part of the gateway
+ * that touches a pull request preview asks here, so there is no half-on state.
+ */
+export function pullRequestPreviewSettings(
+  env: Pick<GatewayEnv, 'PREVIEW_PUBLIC_ORIGIN' | 'SCREENSHOT_WORKER_URL' | 'SCREENSHOT_SIGNING_SECRET'>,
+): PullRequestPreviewSettings | undefined {
+  const screenshotWorkerUrl = env.SCREENSHOT_WORKER_URL?.trim() ?? '';
+  const screenshotSigningSecret = env.SCREENSHOT_SIGNING_SECRET?.trim() ?? '';
+  const rawOrigin = env.PREVIEW_PUBLIC_ORIGIN?.trim() ?? '';
+  if (screenshotWorkerUrl === '' || screenshotSigningSecret === '' || rawOrigin === '') return undefined;
+  let origin: URL;
+  try {
+    origin = new URL(rawOrigin);
+  } catch {
+    return undefined;
+  }
+  if ((origin.protocol !== 'https:' && origin.protocol !== 'http:') || origin.hostname === '') return undefined;
+  return { origin, screenshotWorkerUrl, screenshotSigningSecret };
+}
+
+type PullRequestPreviewContainerEnv = Pick<
   ApiContainerEnv,
-  'SCREENSHOT_WORKER_URL' | 'SCREENSHOT_SIGNING_SECRET' | 'SCREENSHOT_ALLOWED_HOSTS'
+  'PULL_REQUEST_PREVIEWS_ENABLED' | 'SCREENSHOT_WORKER_URL' | 'SCREENSHOT_SIGNING_SECRET' | 'SCREENSHOT_ALLOWED_HOSTS'
 >;
 
 /**
- * What apps/api needs to take the screenshot and console check of a pull request preview: the screenshot Worker, the
- * secret it shares with that Worker, and the one host a capture may load, which is the host previews are served on.
- * All three are sent, or none: with any missing, apps/api treats visual capture as not configured and a preview
- * simply has no screenshot.
+ * What apps/api is told about pull request previews. While they are off, nothing: the flag is left out, and apps/api
+ * reads a missing flag as off. While they are on: the flag, and what it needs to take a preview's screenshot and
+ * console check, which is the screenshot Worker, the secret it shares with that Worker, and the one host a capture
+ * may load, the host previews are served on.
  */
-function screenshotContainerEnv(env: GatewayEnv): ScreenshotContainerEnv {
-  const workerUrl = env.SCREENSHOT_WORKER_URL?.trim() ?? '';
-  const secret = env.SCREENSHOT_SIGNING_SECRET?.trim() ?? '';
-  let previewHost = '';
-  try {
-    previewHost = new URL(env.PREVIEW_PUBLIC_ORIGIN?.trim() ?? '').hostname;
-  } catch {
-    previewHost = '';
-  }
-  if (workerUrl === '' || secret === '' || previewHost === '') return {};
-  return { SCREENSHOT_WORKER_URL: workerUrl, SCREENSHOT_SIGNING_SECRET: secret, SCREENSHOT_ALLOWED_HOSTS: previewHost };
+function pullRequestPreviewContainerEnv(env: GatewayEnv): PullRequestPreviewContainerEnv {
+  const settings = pullRequestPreviewSettings(env);
+  if (settings === undefined) return {};
+  return {
+    PULL_REQUEST_PREVIEWS_ENABLED: 'true',
+    SCREENSHOT_WORKER_URL: settings.screenshotWorkerUrl,
+    SCREENSHOT_SIGNING_SECRET: settings.screenshotSigningSecret,
+    SCREENSHOT_ALLOWED_HOSTS: settings.origin.hostname,
+  };
 }
 
 type GitHubContainerEnv = Pick<

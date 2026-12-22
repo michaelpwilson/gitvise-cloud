@@ -1,3 +1,4 @@
+import { pullRequestPreviewSettings } from '../api-container';
 import type { GatewayEnv } from '../env';
 import { signedInternalHeaders } from '../internal/outbound';
 import { PREVIEW_APP_PORT, PREVIEW_SUPERVISOR_PORT } from './preview-container';
@@ -66,18 +67,12 @@ export function pullPreviewContainerName(pullRequestId: string): string {
 }
 
 /**
- * The origin previews are served on, or undefined while none is configured. Pull request previews do not run without
- * one: the app's pages are untrusted, so the operator chooses the host they appear under.
+ * The origin previews are served on, or undefined while pull request previews are off (see
+ * `pullRequestPreviewSettings`). Nothing in this file builds, stops, serves or reports a preview without one: the
+ * app's pages are untrusted, so the operator chooses the host they appear under, and turns the feature on by doing so.
  */
 function previewOrigin(env: GatewayEnv): URL | undefined {
-  const raw = env.PREVIEW_PUBLIC_ORIGIN?.trim() ?? '';
-  if (raw === '') return undefined;
-  try {
-    const url = new URL(raw);
-    return url.protocol === 'https:' || url.protocol === 'http:' ? url : undefined;
-  } catch {
-    return undefined;
-  }
+  return pullRequestPreviewSettings(env)?.origin;
 }
 
 /**
@@ -93,7 +88,7 @@ async function pullPreviewToken(secret: string, pullRequestId: string): Promise<
     .slice(0, TOKEN_HEX_CHARS);
 }
 
-/** The link a pull request's preview answers on, or undefined while no preview origin is configured. */
+/** The link a pull request's preview answers on, or undefined while pull request previews are off. */
 export async function pullPreviewUrl(env: GatewayEnv, pullRequestId: string): Promise<string | undefined> {
   const origin = previewOrigin(env);
   if (origin === undefined) return undefined;
@@ -115,14 +110,16 @@ type StateReport =
  * the newest commit), unpacks that commit into the pull request's container, starts the app, and reports `ready` with
  * the link, or `failed`. apps/api marks the preview `starting` when it answers the first call.
  *
- * Throws `PreviewUnrecoverable` when no preview origin is configured or apps/api does not know the pull request, and
- * any other error when the build fails, so the queue retries it.
+ * While pull request previews are off it does nothing and returns: no call to apps/api, no container, no report. A
+ * start job that was queued before they were turned off therefore settles as done, and the pull request keeps the
+ * status it had.
+ *
+ * Throws `PreviewUnrecoverable` when apps/api does not know the pull request, and any other error when the build
+ * fails, so the queue retries it.
  */
 export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob): Promise<void> {
   const url = await pullPreviewUrl(env, job.pullRequestId);
-  if (url === undefined) {
-    throw new PreviewUnrecoverable('pull request previews are not configured: PREVIEW_PUBLIC_ORIGIN is unset');
-  }
+  if (url === undefined) return;
   let begin: BeginReply;
   try {
     begin = (await signedPost(env, START_PATH, { pullRequestId: job.pullRequestId })) as BeginReply;
@@ -169,15 +166,21 @@ export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob
   if (stored.reason === 'closed') await container.destroy().catch(() => undefined);
 }
 
-/** Removes a pull request's preview container. apps/api has already cleared the link. */
+/**
+ * Removes a pull request's preview container. apps/api has already cleared the link. While pull request previews are
+ * off it touches no container: none was started, and one left from before they were turned off sleeps on its own
+ * after ten minutes without a visit.
+ */
 export async function stopPullRequestPreview(env: GatewayEnv, job: PullPreviewJob): Promise<void> {
+  if (previewOrigin(env) === undefined) return;
   await generationEntry(env, job.pullRequestId).delete().catch(() => false);
   await containerOf(env, job.pullRequestId).destroy();
 }
 
 /**
  * Serves a pull request's preview at its link. The link is the credential: a wrong token, or any host other than the
- * configured preview origin, is 404. The visitor's cookies and credentials never reach the app, the app can set no
+ * configured preview origin, is 404. While pull request previews are off every link is 404, a rightly signed one
+ * included, before any container is looked at. The visitor's cookies and credentials never reach the app, the app can set no
  * cookie, and its pages are sandboxed. A preview whose container has stopped is not woken by a visit: the visitor is
  * told it is asleep, and apps/api clears the link.
  */
