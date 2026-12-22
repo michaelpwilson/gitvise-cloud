@@ -1,6 +1,8 @@
 // Supervisor for one repository's default-branch preview. The gateway drives it over HTTP on port 8080:
 //   POST /workspace   the commit as a tar archive. Replaces /workspace.
-//   POST /start       {"workflowFilePath": "..."}. Reads the preview from that file and runs it. Replaces any run.
+//   POST /start       {"workflowFilePath": "...", "packageScripts": false}. Reads the preview from that file and runs
+//                     it. With packageScripts, a commit whose workflow file is absent or declares no preview is started
+//                     from its package.json instead (package-preview.mjs). Replaces any run.
 //   GET  /ready       200 once the app answers on port 3000, 503 while it does not, 500 if the app exited.
 //   GET  /logs        the last part of the app's output.
 //   GET  /health      200 while the supervisor is up.
@@ -9,6 +11,7 @@ import { spawn } from 'node:child_process';
 import { connect } from 'node:net';
 import { createServer } from 'node:http';
 import { mkdir, readFile, rm } from 'node:fs/promises';
+import { packagePreview } from './package-preview.mjs';
 
 const WORKSPACE = '/workspace';
 const SUPERVISOR_PORT = 8080;
@@ -16,6 +19,7 @@ const APP_PORT = 3000;
 const LOG_MAX_CHARS = 200_000;
 const RUN_MAX_CHARS = 4_000;
 const KEYS = new Set(['image', 'run', 'preview', 'port']);
+const NO_PREVIEW = 'the workflow file has no preview';
 
 let child = undefined;
 let exitCode = undefined;
@@ -43,7 +47,7 @@ export function parsePreview(source) {
   }
   const preview = fields.get('preview');
   const port = fields.get('port');
-  if (preview === undefined || port === undefined) return { error: 'the workflow file has no preview' };
+  if (preview === undefined || port === undefined) return { error: NO_PREVIEW };
   if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) !== APP_PORT) {
     return { error: `preview port must be ${APP_PORT}` };
   }
@@ -83,10 +87,18 @@ async function unpack(request) {
   });
 }
 
-async function start(workflowFilePath) {
+/** The preview to run: the workflow file's, or with `packageScripts` the package.json's when the file declares none. */
+async function previewOf(workflowFilePath, packageScripts) {
   const source = await readFile(`${WORKSPACE}/${workflowFilePath}`, 'utf8').catch(() => undefined);
-  if (source === undefined) return { status: 422, body: { error: `no ${workflowFilePath} in the commit` } };
-  const parsed = parsePreview(source);
+  const declared = source === undefined ? { error: `no ${workflowFilePath} in the commit`, absent: true } : parsePreview(source);
+  const undeclared = declared.absent === true || declared.error === NO_PREVIEW;
+  if (declared.error === undefined || !packageScripts || !undeclared) return declared;
+  const manifest = await readFile(`${WORKSPACE}/package.json`, 'utf8').catch(() => undefined);
+  return manifest === undefined ? declared : packagePreview(manifest);
+}
+
+async function start(workflowFilePath, packageScripts) {
+  const parsed = await previewOf(workflowFilePath, packageScripts);
   if (parsed.error !== undefined) return { status: 422, body: { error: parsed.error } };
   stopChild();
   logs = '';
@@ -145,7 +157,7 @@ const server = createServer(async (request, response) => {
       for await (const chunk of request) chunks.push(chunk);
       const body = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
       const path = typeof body.workflowFilePath === 'string' ? body.workflowFilePath : '.gitvise/workflows.yml';
-      return sendJson(response, await start(path));
+      return sendJson(response, await start(path, body.packageScripts === true));
     }
     return sendJson(response, { status: 404, body: { error: 'no such route' } });
   } catch (error) {
