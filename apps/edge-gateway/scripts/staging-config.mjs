@@ -14,6 +14,9 @@
  *     "kvNamespaceId": "<id of the staging KV namespace>",
  *     "selfHost": { "workspaceId": "...", "repositoryId": "...", "dailyTokenCeiling": 500000 },  (optional)
  *     "usageCreditsEnforced": true   (optional; true makes every model call reserve Galelight Usage Credits)
+ *     "githubSignIn": true           (optional; read by gitvise's scripts/staging-web-config.mjs, which then shows
+ *                                     "Continue with GitHub" on the staging sign-in page. Set it only after the
+ *                                     three GITHUB_OAUTH_* secrets are on the staging gateway.)
  *   }
  * Output: wrangler.staging.jsonc, beside wrangler.jsonc so relative paths (images, migrations) still hold.
  *
