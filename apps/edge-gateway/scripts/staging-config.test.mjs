@@ -22,6 +22,9 @@ test('staging gets its own Worker and no production routes', () => {
   assert.equal(staging.workers_dev, true);
 });
 
+/** A consumer's queue, and its dead-letter queue when it has one: the dead-letter queue's own consumer has none. */
+const queuesOf = ({ queue, dead_letter_queue: dead }) => (dead === undefined ? [queue] : [queue, dead]);
+
 test('no staging binding names a production resource', () => {
   const staging = stagingConfigOf(production, resources);
   const productionNames = new Set([
@@ -32,7 +35,7 @@ test('no staging binding names a production resource', () => {
     ...production.kv_namespaces.map((kv) => kv.id),
     ...production.workflows.map((workflow) => workflow.name),
     ...production.queues.producers.map((producer) => producer.queue),
-    ...production.queues.consumers.flatMap((consumer) => [consumer.queue, consumer.dead_letter_queue]),
+    ...production.queues.consumers.flatMap(queuesOf),
   ]);
   const stagingNames = [
     staging.name,
@@ -42,7 +45,7 @@ test('no staging binding names a production resource', () => {
     ...staging.kv_namespaces.map((kv) => kv.id),
     ...staging.workflows.map((workflow) => workflow.name),
     ...staging.queues.producers.map((producer) => producer.queue),
-    ...staging.queues.consumers.flatMap((consumer) => [consumer.queue, consumer.dead_letter_queue]),
+    ...staging.queues.consumers.flatMap(queuesOf),
     ...staging.containers.map((container) => container.name),
     ...staging.ratelimits.map((limit) => limit.namespace_id),
   ];
