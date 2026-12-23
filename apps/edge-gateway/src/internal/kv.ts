@@ -10,6 +10,8 @@ import { invalid, MAX_KV_VALUE_BYTES, objectBody, optionalIntField, stringField 
  *   GET    /internal/kv/:key                 -> 200 { value } | 404
  *   PUT    /internal/kv/:key                 -> 200 { written } | 409 (ifAbsent and the key is live)
  *   DELETE /internal/kv/:key                 -> 200 { deleted }
+ *   POST   /internal/kv/:key/swap            -> 200 { swapped }        (only while the value is `expected`; no `value`
+ *                                                                       removes the key; the new value has no expiry)
  *   POST   /internal/kv/:key/incr            -> 200 { value }
  *   POST   /internal/kv/:key/take            -> 200 { value | null }   (read and delete)
  *   GET    /internal/kv/:key/ttl             -> 200 { ttlMs }          (-1 no expiry, -2 absent)
@@ -32,10 +34,7 @@ kvRoutes.get('/kv/:key', async (c) => {
 
 kvRoutes.put('/kv/:key', async (c) => {
   const body = objectBody(await readJson<unknown>(c.req.raw));
-  const value = stringField(body['value'], 'value', MAX_KV_VALUE_BYTES, 0);
-  if (new TextEncoder().encode(value).byteLength > MAX_KV_VALUE_BYTES) {
-    throw invalid(`value is larger than ${MAX_KV_VALUE_BYTES} bytes`);
-  }
+  const value = valueField(body['value'], 'value');
   const ttlMs = ttlFromSeconds(body['ttlSeconds']);
   if (body['ifAbsent'] !== undefined && typeof body['ifAbsent'] !== 'boolean') {
     throw invalid('ifAbsent must be a boolean');
@@ -52,6 +51,13 @@ kvRoutes.put('/kv/:key', async (c) => {
 
 kvRoutes.delete('/kv/:key', async (c) => {
   return c.json({ deleted: await entryFor(c, keyParam(c)).delete() });
+});
+
+kvRoutes.post('/kv/:key/swap', async (c) => {
+  const body = objectBody(await readJson<unknown>(c.req.raw));
+  const expected = valueField(body['expected'], 'expected');
+  const value = body['value'] === undefined ? undefined : valueField(body['value'], 'value');
+  return c.json({ swapped: await entryFor(c, keyParam(c)).swap(expected, value) });
 });
 
 kvRoutes.post('/kv/:key/incr', async (c) => {
@@ -76,6 +82,14 @@ kvRoutes.post('/kv/:key/expire', async (c) => {
   if (ttlMs === undefined) throw invalid('ttlSeconds is required');
   return c.json({ updated: await entryFor(c, keyParam(c)).expire(ttlMs) });
 });
+
+function valueField(raw: unknown, label: string): string {
+  const value = stringField(raw, label, MAX_KV_VALUE_BYTES, 0);
+  if (new TextEncoder().encode(value).byteLength > MAX_KV_VALUE_BYTES) {
+    throw invalid(`${label} is larger than ${MAX_KV_VALUE_BYTES} bytes`);
+  }
+  return value;
+}
 
 function entryFor(c: Context<AppEnv>, key: string) {
   return c.env.KV_ENTRIES.getByName(key);

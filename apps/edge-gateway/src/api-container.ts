@@ -10,7 +10,7 @@ export const API_CONTAINER_PORT = 3000;
 
 /**
  * The single apps/api instance. Every request and queue delivery addresses this one name, so one container serves
- * them all. It must stay one: each container keeps repositories on its own disk and overwrites the stored pointer. The container sleeps after five minutes without traffic, and wakes on the next request or delivery.
+ * them all. It must stay one: each container keeps repositories on its own disk. A second one could not overwrite a newer stored copy (apps/api moves the pointer only from the value its own copy stands on), but it would serve stale reads and refuse writes. The container sleeps after five minutes without traffic, and wakes on the next request or delivery.
  */
 // Bumped from api-2. A Durable Object keeps the constructor output (its envVars) it started with, so a new name is
 // the only way to make the container pick up new environment settings such as the Stripe keys.
