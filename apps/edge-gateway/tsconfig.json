@@ -4,6 +4,7 @@
     "types": ["@cloudflare/workers-types", "@types/node", "@cloudflare/vitest-plugin/types"],
     "paths": {
       "@galelight/usage-credits": ["../../../gitvise/libs/billing/src/usage-credits/index.ts"],
+      "@galelight/usage-credits/platform-facts": ["../../../gitvise/libs/billing/src/usage-credits/platform-facts.ts"],
       "@galelight/flow/agent-config": ["../../../gitvise/libs/flow/src/workers-ai-catalog.ts"]
     }
   },

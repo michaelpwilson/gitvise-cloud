@@ -117,7 +117,11 @@ export default defineConfig({
     })),
   ],
   resolve: {
-    alias: { '@galelight/usage-credits': usageCreditsEntry(), '@galelight/flow/agent-config': agentConfigEntry() },
+    alias: {
+      // Before the entry it sits under, which would otherwise match it.
+      '@galelight/usage-credits/platform-facts': path.join(path.dirname(usageCreditsEntry()), 'platform-facts.ts'),
+      '@galelight/usage-credits': usageCreditsEntry(), '@galelight/flow/agent-config': agentConfigEntry(),
+    },
   },
   test: {
     include: ['test/**/*.test.ts'],

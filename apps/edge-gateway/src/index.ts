@@ -10,6 +10,7 @@ import { createBaselineHandlers } from './swarm/handlers';
 import { createApiBuildHandlers } from './swarm/api-build-handler';
 import { expireTeamGrace } from './billing/credit-events';
 import { retirePenceBalances } from './billing/pence-retirement';
+import { billStorage } from './billing/storage-billing';
 import { createUsageCreditsStore, sweepUsageCredits, usageCreditsEnforced } from './billing/usage-credits';
 import { pruneExpiredSessions } from './auth/sessions';
 import { deliverApiJobs, deliverDeadApiJobs } from './queues/api-jobs';
@@ -121,6 +122,11 @@ export default {
         ),
       );
     }
+    ctx.waitUntil(
+      billStorage(env).catch((error: unknown) => {
+        console.error(`storage billing failed: ${error instanceof Error ? error.message : String(error)}`);
+      }),
+    );
     // A Team whose failed payment has run past seven days gets no event at that moment, so the timer turns it off.
     ctx.waitUntil(
       expireTeamGrace(env.D1, Date.now()).then(
