@@ -27,6 +27,11 @@ export class UserNotificationDO extends DurableObject<unknown> {
       const delivered = broadcast(this.ctx.getWebSockets(), payload);
       return Response.json({ delivered });
     }
+    if (request.method === 'POST' && url.pathname === '/close') {
+      // The person's sessions have changed: a socket they are still entitled to opens again on a new ticket.
+      for (const socket of this.ctx.getWebSockets()) closeQuietly(socket, 4000, 'reconnect to continue');
+      return new Response(null, { status: 204 });
+    }
     return new Response('Not found', { status: 404 });
   }
 

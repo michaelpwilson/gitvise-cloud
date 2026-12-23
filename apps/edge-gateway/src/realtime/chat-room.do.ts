@@ -1,12 +1,14 @@
 import { DurableObject } from 'cloudflare:workers';
 import type { GatewayEnv } from '../env';
-import { NO_LONGER_A_MEMBER, removedFromChat } from './access';
+import { NO_LONGER_A_MEMBER, removedFromChat, ssoEndedBefore } from './access';
 import { broadcast, closeQuietly } from './notification-hub';
 
 /** The chat and the person of one socket, from the ticket. Kept on the socket, so it survives hibernation. */
 interface Attachment {
   readonly chat: string;
   readonly user: string;
+  /** When the socket opened. Absent on one opened before this was kept. */
+  readonly at?: number;
 }
 
 /**
@@ -39,7 +41,7 @@ export class ChatRoomDO extends DurableObject<unknown> {
         return new Response('Missing identity', { status: 400 });
       }
       this.ctx.acceptWebSocket(server);
-      server.serializeAttachment({ chat, user } satisfies Attachment);
+      server.serializeAttachment({ chat, user, at: Date.now() } satisfies Attachment);
       return new Response(null, { status: 101, webSocket: client });
     }
     if (request.method === 'POST' && url.pathname === '/push') {
@@ -66,10 +68,13 @@ export class ChatRoomDO extends DurableObject<unknown> {
     }
     const chat = known[0]?.who.chat;
     if (chat === undefined) return [];
-    const gone = await removedFromChat((this.env as GatewayEnv).D1, chat, [...new Set(known.map(({ who }) => who.user))]);
+    const db = (this.env as GatewayEnv).D1;
+    const users = [...new Set(known.map(({ who }) => who.user))];
+    const [gone, ended] = await Promise.all([removedFromChat(db, chat, users), ssoEndedBefore(db, 'chat', chat, users)]);
     return known.flatMap(({ socket, who }) => {
-      if (!gone.has(who.user)) return [socket];
-      closeQuietly(socket, NO_LONGER_A_MEMBER, 'you no longer have access to this chat');
+      if (gone.has(who.user)) closeQuietly(socket, NO_LONGER_A_MEMBER, 'you no longer have access to this chat');
+      else if ((who.at ?? 0) < (ended.get(who.user) ?? 0)) closeQuietly(socket, 4000, 'reconnect to continue');
+      else return [socket];
       return [];
     });
   }

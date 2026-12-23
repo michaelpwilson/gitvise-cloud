@@ -4,6 +4,7 @@ import type { AppEnv } from '../app-env';
 import type { GatewayEnv } from '../env';
 import { sha256Hex, timingSafeEqualText, verifyToken } from '../crypto';
 import { inOtherSharedOrg } from '../sso/reach';
+import { teamEntitled } from '@galelight/usage-credits';
 import { isCurrent, moveHome, personalOrg } from './current-org';
 import type { Principal, Role, SessionClaims } from './types';
 
@@ -112,8 +113,10 @@ async function resolveSession(c: Context<AppEnv>, token: string): Promise<Princi
                     WHERE n.organization_id = x.organization_id AND n.id = x.connection_id AND n.enabled = 1) AS sso_connected,
             EXISTS(SELECT 1 FROM organization_members m
                     WHERE m.organization_id = x.organization_id AND m.user_id = s.user_id) AS sso_member,
+            t.status AS team_status, t.past_due_since AS team_past_due,
             ${isCurrent('s.org_id', 's.user_id')} AS current
        FROM sessions s LEFT JOIN sso_sessions x ON x.session_id = s.id
+       LEFT JOIN team_subscriptions t ON t.org_id = x.organization_id
       WHERE s.id = ?1`,
   )
     .bind(claims.sid)
@@ -126,6 +129,8 @@ async function resolveSession(c: Context<AppEnv>, token: string): Promise<Princi
       sso_org: string | null;
       sso_connected: number;
       sso_member: number;
+      team_status: string | null;
+      team_past_due: number | null;
       current: number;
     }>();
   if (row === null || row.revoked_at !== null || row.expires_at <= now) return undefined;
@@ -141,6 +146,8 @@ async function resolveSession(c: Context<AppEnv>, token: string): Promise<Princi
     return { ...principal, orgId: personal, role: 'owner' };
   }
   if (row.sso_connected !== 1 || row.sso_member !== 1 || row.current !== 1) return undefined;
+  const team = row.team_status === null ? null : { status: row.team_status, pastDueSince: row.team_past_due };
+  if (!teamEntitled(team, Date.now())) return undefined;
   if (await inOtherSharedOrg(c.env.D1, row.user_id, row.sso_org)) return undefined;
   return { ...principal, sso: { orgId: row.sso_org } };
 }

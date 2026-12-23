@@ -293,9 +293,9 @@ async function linkingPerson(c: Context<AppEnv>, signIn: SignIn): Promise<(Stand
     .bind(signIn.orgId, userId)
     .first();
   const who = await standing(db, signIn.orgId, userId, removed !== null);
-  // Their own repositories elsewhere: the provider was never trusted with those.
+  // What they hold of their own elsewhere: the provider was never trusted with it.
   const outside = await ownsOutside(db, userId, signIn.orgId);
-  return { ...who, inOtherSharedOrg: who.inOtherSharedOrg || outside, email: row.email.toLowerCase() };
+  return { ...who, inOtherSharedOrg: who.inOtherSharedOrg || outside !== undefined, email: row.email.toLowerCase() };
 }
 
 /** Decides who this is and writes what that takes. Answers the user to sign in, or throws. */

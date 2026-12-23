@@ -7,6 +7,8 @@ import { startSession } from '../src/auth/session-issue';
 import type { GatewayEnv } from '../src/env';
 import { hashRecoveryToken } from '../src/routes/recovery';
 import { SSO_ALLOWED, SSO_REFUSED, type SsoRoute } from '../src/sso/restricted-routes';
+import { HELD_SQL } from '../src/sso/reach';
+import { removedFromChat, ssoEndedBefore } from '../src/realtime/access';
 import { httpEnv, TEST_SECRETS, testEnv } from './support/bindings';
 import { registerAccount, sessionCookie, TEST_PASSWORD, type Account } from './support/auth';
 
@@ -75,6 +77,12 @@ async function connected(): Promise<string> {
     orgId,
     `con-${hex()}`,
   );
+  await run(
+    `INSERT INTO team_subscriptions (org_id, stripe_subscription_id, status, seats, event_created, created_at, updated_at)
+     VALUES (?1, ?2, 'active', 5, 1, 1, 1)`,
+    orgId,
+    `sub_${orgId}`,
+  );
   return orgId;
 }
 
@@ -137,12 +145,14 @@ describe('what a single sign-on session may not change', () => {
   );
 
   it('lets an SSO session through to every route that is allowed', async () => {
-    const { sso } = await world();
+    const { orgId, sso } = await world();
+    // A chat is begun only in the session's own organization.
+    const own = (path: string) => path.replace('/api/workspaces/{}/', `/api/workspaces/${orgId}/`);
     const stopped: string[] = [];
     for (const route of SSO_ALLOWED) {
       // These sign out or unlink, which would end the session before the next route is tried.
       if (route.path.endsWith('/logout') || route.path.endsWith('/session') || route.path.endsWith('/link')) continue;
-      const response = await send(sso, route.method, concrete(route.path), bodyFor(route.path));
+      const response = await send(sso, route.method, concrete(own(route.path)), bodyFor(route.path));
       if ((await code(response)) === 'SSO_SESSION') stopped.push(named(route));
     }
     expect(stopped).toEqual([]);
@@ -624,5 +634,196 @@ describe('what an owner and a person do to links, on the signed log', () => {
       ['sso.removal_cleared', { actorId: owner.userId, userId: gone.userId }],
       ['sso.account_unlinked', { actorId: owner.userId }],
     ]);
+  });
+});
+
+/** What can be in a personal workspace. Each makes something there that the person has, and the provider must not reach. */
+const chat = async (workspaceId: string, userId: string, kind: string | null): Promise<string> => {
+  const chatId = crypto.randomUUID();
+  await run(
+    'INSERT INTO chat_sessions (id, workspace_id, created_by_user_id, title, channel_kind) VALUES (?1, ?2, ?3, ?4, ?5)',
+    chatId,
+    workspaceId,
+    userId,
+    't',
+    kind,
+  );
+  return chatId;
+};
+const said = (workspaceId: string, chatId: string, sender: 'user' | 'bot') =>
+  run(
+    `INSERT INTO chat_messages (id, workspace_id, run_id, from_member_id, sender_type, ceremony_type, body, chat_id)
+     VALUES (?1, ?2, 'r', 'x', ?3, 'directive', 'b', ?4)`,
+    crypto.randomUUID(),
+    workspaceId,
+    sender,
+    chatId,
+  );
+const wallet = (ownerType: 'user' | 'org', ownerId: string, micro: number) =>
+  run('INSERT INTO wallets (id, owner_type, owner_id, balance_micro, updated_at) VALUES (?1, ?2, ?3, ?4, 1)', crypto.randomUUID(), ownerType, ownerId, micro);
+
+type Holding = (person: Account) => Promise<unknown>;
+
+const HOLDINGS: ReadonlyArray<readonly [string, string, Holding]> = [
+  ['credit in the workspace', 'credit', (p) => wallet('org', p.orgId, 1)],
+  ['credit of their own', 'credit', (p) => wallet('user', p.userId, 1)],
+  ['bought credit not yet carried over', 'credit', (p) => run('UPDATE organizations SET topup_credits_remaining_pence = 5 WHERE id = ?1', p.orgId)],
+  ['a build chat', 'chats', (p) => chat(p.orgId, p.userId, null)],
+  ['a channel they made', 'chats', (p) => chat(p.orgId, p.userId, 'custom_channel')],
+  ['a line they wrote in a standing channel', 'chats', async (p) => said(p.orgId, await chat(p.orgId, p.userId, 'system_channel'), 'user')],
+  [
+    'a file they put in a standing channel',
+    'chats',
+    async (p) =>
+      run(
+        `INSERT INTO chat_attachments (id, workspace_id, chat_id, uploader_user_id, object_key, name, content_type, byte_size)
+         VALUES (?1, ?2, ?3, ?4, 'k', 'n', 't', 1)`,
+        crypto.randomUUID(),
+        p.orgId,
+        await chat(p.orgId, p.userId, 'agent_dm'),
+        p.userId,
+      ),
+  ],
+];
+
+/** What everybody has without doing anything: the standing channels with their greeting, and an empty wallet. */
+const NOTHING: Holding = async (p) => {
+  for (const kind of ['system_channel', 'agent_dm', 'project_channel']) await said(p.orgId, await chat(p.orgId, p.userId, kind), 'bot');
+  await wallet('org', p.orgId, 0);
+};
+
+describe('what a person has of their own, and the company provider', () => {
+  const link = (orgId: string) => `/api/sso/orgs/${orgId}/link`;
+  const refusal = async (made: World) => {
+    const response = await send(made.account, 'POST', link(made.orgId));
+    return { status: response.status, message: ((await response.json().catch(() => ({}))) as { error?: { message?: string } }).error?.message ?? '' };
+  };
+
+  it.each(HOLDINGS)('keeps out an account connected by the person that holds %s', async (_, _word, hold) => {
+    const made = await world();
+    await identity(made.orgId, made.account.userId, 'self');
+    expect(await me(made.sso)).toBe(200);
+    await hold(made.account);
+    expect(await me(made.sso)).toBe(401);
+    expect(await me(made.account)).toBe(200);
+  });
+
+  it.each(HOLDINGS)('does not let an account with %s be connected, and says what is there', async (_, word, hold) => {
+    const made = await world();
+    await hold(made.account);
+    const { status, message } = await refusal(made);
+    expect(status).toBe(409);
+    expect(message).toContain(word);
+    expect(message).toContain('password or passkey');
+    expect(message).toContain('remove or move');
+  });
+
+  it('counts nothing that everybody has', async () => {
+    const made = await world();
+    await NOTHING(made.account);
+    expect((await refusal(made)).message).not.toContain('remove or move');
+    await identity(made.orgId, made.account.userId, 'self');
+    expect(await me(made.sso)).toBe(200);
+  });
+
+  it('leaves an account single sign-on made as it is', async () => {
+    const made = await world();
+    await identity(made.orgId, made.account.userId, 'jit');
+    for (const [, , hold] of HOLDINGS) await hold(made.account);
+    expect(await me(made.sso)).toBe(200);
+  });
+
+  it('is asked about through indexes, however many chats there are', async () => {
+    const plan = await DB.prepare(`EXPLAIN QUERY PLAN ${HELD_SQL}`).bind('u', 'o').all<{ detail: string }>();
+    const scans = plan.results.map((row) => row.detail).filter((detail) => /^SCAN (?!CONSTANT)/.test(detail));
+    expect(scans).toEqual([]);
+  });
+});
+
+describe('a chat begun from a single sign-on session', () => {
+  it.each(['chats', 'chats/channels'])('cannot be in another workspace: %s', async (path) => {
+    const { orgId, account, sso } = await world();
+    forwarded.length = 0;
+    for (const spelling of [`/api/workspaces/${account.orgId}/${path}`, `/API/workspaces/${account.orgId.toUpperCase()}/${path}/`]) {
+      const response = await send(sso, 'POST', spelling);
+      expect([response.status, await code(response)]).toEqual([403, 'SSO_SESSION']);
+    }
+    expect(forwarded).toEqual([]);
+    expect((await send(sso, 'POST', `/api/workspaces/${orgId}/${path}`)).status).toBe(201);
+    expect((await send(account, 'POST', `/api/workspaces/${account.orgId}/${path}`)).status).toBe(201);
+  });
+});
+
+describe('a single sign-on session of a Team that has lapsed', () => {
+  it('ends at its next use, and one still within its grace goes on', async () => {
+    const { orgId, account, sso } = await world();
+    await run("UPDATE team_subscriptions SET status = 'past_due', past_due_since = ?2 WHERE org_id = ?1", orgId, Date.now());
+    expect(await me(sso)).toBe(200);
+    await run("UPDATE team_subscriptions SET status = 'canceled' WHERE org_id = ?1", orgId);
+    expect(await me(sso)).toBe(401);
+    expect(await me(account)).toBe(200);
+  });
+});
+
+describe('the open sockets of single sign-on sessions that are ended', () => {
+  function watch(response: Response) {
+    const socket = response.webSocket;
+    if (socket === null) throw new Error(`no socket: ${response.status}`);
+    const seen: { frames: unknown[]; closed?: number } = { frames: [] };
+    socket.accept();
+    socket.addEventListener('message', (event) => seen.frames.push(event.data));
+    socket.addEventListener('close', (event) => {
+      seen.closed = event.code;
+    });
+    return seen;
+  }
+  const settle = () => new Promise((resolve) => setTimeout(resolve, 100));
+
+  it.each(['disable', 'delete'] as const)('are closed when an owner does %s on the connection', async (how) => {
+    const owner = await world('owner');
+    const person = await registerAccount(env);
+    await addTo(owner.orgId, person.userId);
+    await ssoSession(env, person.userId, owner.orgId);
+    const chatId = await chat(owner.orgId, person.userId, null);
+    const room = testEnv.CHAT_ROOMS.getByName(chatId);
+    const connect = async (userId: string) =>
+      watch(await room.fetch('https://chat-room.internal/socket', { headers: { Upgrade: 'websocket', 'x-chat-id': chatId, 'x-chat-user': userId } }));
+    const bystander = await registerAccount(env);
+    await addTo(owner.orgId, bystander.userId);
+    const [ended, kept] = [await connect(person.userId), await connect(bystander.userId)];
+    const notices = watch(
+      await testEnv.USER_NOTIFICATIONS.getByName(person.userId).fetch('https://user-notifications.internal/socket', { headers: { Upgrade: 'websocket' } }),
+    );
+    const theirs = watch(
+      await testEnv.USER_NOTIFICATIONS.getByName(bystander.userId).fetch('https://user-notifications.internal/socket', { headers: { Upgrade: 'websocket' } }),
+    );
+
+    const path = `/api/sso/orgs/${owner.orgId}/connection`;
+    if (how === 'delete') {
+      expect((await send(owner.account, 'DELETE', path)).status).toBe(204);
+    } else {
+      // Saving needs a provider to discover, so the sessions are ended as the save ends them.
+      await run('UPDATE sessions SET revoked_at = unixepoch() WHERE id IN (SELECT session_id FROM sso_sessions WHERE organization_id = ?1)', owner.orgId);
+    }
+    await room.fetch('https://chat-room.internal/push', { method: 'POST', body: 'line' });
+    await settle();
+
+    expect(ended.frames).toEqual([]);
+    expect(ended.closed).toBe(4000);
+    expect(kept.frames).toEqual(['line']);
+    if (how === 'delete') expect(notices.closed).toBe(4000);
+    expect(theirs.closed).toBeUndefined();
+  });
+
+  it('are named for the chat and the repository of that organization only', async () => {
+    const { orgId, account, sso } = await world();
+    const chatId = await chat(orgId, account.userId, null);
+    const repoId = await repository(account.userId, orgId);
+    const elsewhere = await chat(account.orgId, account.userId, null);
+    await run('UPDATE sessions SET revoked_at = 100 WHERE id = ?1', sso.sessionId);
+    expect(await ssoEndedBefore(DB, 'chat', chatId, [account.userId])).toEqual(new Map([[account.userId, 101_000]]));
+    expect(await ssoEndedBefore(DB, 'repository', repoId, [account.userId])).toEqual(new Map([[account.userId, 101_000]]));
+    expect((await ssoEndedBefore(DB, 'chat', elsewhere, [account.userId])).size).toBe(0);
+    expect((await removedFromChat(DB, chatId, [account.userId])).size).toBe(0);
   });
 });

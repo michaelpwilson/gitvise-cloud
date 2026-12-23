@@ -14,6 +14,7 @@ import { owedAudit } from './audit';
 import { challengeRecord, checkDomainRecord, claimableDomain, unprove, type DomainClaim } from './domain-proof';
 import { discover, issuerAllowed, microsoftSignIn, refused, SsoRefused } from './oidc';
 import { ownHosts, publicFetch, publicHttpsUrl } from './public-fetch';
+import type { GatewayEnv } from '../env';
 import { inOtherSharedOrg, ownsOutside } from './reach';
 import { openSecret, sealSecret, usableSecretsKey } from './secret';
 
@@ -52,6 +53,28 @@ function endSessions(db: D1Database, orgId: string, when = '1', ...values: reado
       .bind(orgId, ...values),
     db.prepare(`DELETE FROM sso_logins WHERE organization_id = ?1 AND ${when}`).bind(orgId, ...values),
   ];
+}
+
+/** Who has a live session that the organization's connection made. Asked before `endSessions`. */
+async function signedInBy(db: D1Database, orgId: string): Promise<string[]> {
+  const rows = await db
+    .prepare(
+      `SELECT DISTINCT s.user_id FROM sso_sessions x JOIN sessions s ON s.id = x.session_id
+        WHERE x.organization_id = ?1 AND s.revoked_at IS NULL AND s.expires_at > unixepoch()`,
+    )
+    .bind(orgId)
+    .all<{ user_id: string }>();
+  return rows.results.map((row) => row.user_id);
+}
+
+/**
+ * Closes their notification sockets once their sessions are ended. Chat and editor sockets cannot be listed: their
+ * rooms ask again before anything more is sent (`ssoEndedBefore`).
+ */
+async function closeSockets(env: GatewayEnv, userIds: readonly string[]): Promise<void> {
+  await Promise.allSettled(
+    userIds.map((id) => env.USER_NOTIFICATIONS.getByName(id).fetch('https://user-notifications.internal/close', { method: 'POST' })),
+  );
 }
 
 const member = accountFor(true, (c) => c.req.param('orgId') ?? '');
@@ -361,6 +384,8 @@ ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, r
           .bind(...values, current.id, current.updated_at);
   // Read before the write, which drops the identities of the issuer being left.
   const strands = current !== null && current.issuer !== found && (await madeAccounts(db, orgId));
+  const ends = !enabled || current?.issuer !== found;
+  const signedIn = ends ? await signedInBy(db, orgId) : [];
   // In one transaction: the identities of any other issuer than the one now saved go, but for the removed ones.
   const [written] = await db.batch([
     write,
@@ -381,11 +406,12 @@ ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, r
       sealed,
     ),
     // Turned off, or another provider: what the old connection signed in is signed out. Only by the save that wrote.
-    ...(enabled && current?.issuer === found
+    ...(!ends
       ? []
       : endSessions(db, orgId, 'EXISTS (SELECT 1 FROM sso_connections WHERE organization_id = ?1 AND client_secret_sealed = ?2)', sealed)),
   ]);
   if (written?.meta.changes !== 1) throw new GalelightError('CONFLICT', 'the connection changed while it was being saved: try again');
+  await closeSockets(c.env, signedIn);
   // A new provider names people differently, so a removal is then known only by the person's account and address.
   const stale = await db
     .prepare('SELECT 1 FROM sso_identities WHERE organization_id = ?1 AND removed_at IS NOT NULL AND issuer <> ?2 LIMIT 1')
@@ -402,6 +428,7 @@ ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, r
 ssoSettingsRoutes.delete('/orgs/:orgId/connection', member, shared, requireOwner, async (c) => {
   const { orgId, userId } = c.get('principal');
   const db = c.env.D1;
+  const signedIn = await signedInBy(db, orgId);
   await db.batch([
     owedAudit(
       db,
@@ -414,6 +441,7 @@ ssoSettingsRoutes.delete('/orgs/:orgId/connection', member, shared, requireOwner
     ...endSessions(db, orgId),
     db.prepare('DELETE FROM sso_identities WHERE organization_id = ?1 AND removed_at IS NULL').bind(orgId),
   ]);
+  await closeSockets(c.env, signedIn);
   return c.body(null, 204);
 });
 
@@ -427,10 +455,11 @@ ssoSettingsRoutes.post('/orgs/:orgId/link', member, shared, requireTeam, async (
   if (limited !== undefined) return limited;
   const db = c.env.D1;
   const body = await readJson<{ callbackUrl?: unknown } | null>(c.req.raw);
-  if (await ownsOutside(db, userId, orgId)) {
+  const held = await ownsOutside(db, userId, orgId);
+  if (held !== undefined) {
     throw new GalelightError(
       'CONFLICT',
-      'You own repositories outside this organization, and your company\u2019s identity provider must not reach them, so keep signing in with your password or passkey.',
+      `You have ${held}, which your company\u2019s identity provider must not reach, so keep signing in with your password or passkey, or remove or move these things first.`,
     );
   }
   if (await inOtherSharedOrg(db, userId, orgId)) {

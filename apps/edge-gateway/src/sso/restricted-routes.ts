@@ -424,6 +424,19 @@ export function refusedInSsoSession(method: string, pathname: string): boolean {
   );
 }
 
+const CHAT_CREATES = [patternOf('POST', '/api/workspaces/{}/chats'), patternOf('POST', '/api/workspaces/{}/chats/channels')];
+
+/**
+ * The workspaces a write would begin a chat in, one for each way its path may be read; empty for every other write. A
+ * single sign-on session begins chats only in its own organization.
+ */
+export function chatWorkspaces(method: string, pathname: string): string[] {
+  const asked = method.toUpperCase();
+  return (spellings(pathname) ?? [])
+    .filter((segments) => CHAT_CREATES.some((rule) => matches(rule, asked, segments)))
+    .map((segments) => segments[2]!);
+}
+
 type Body = Readonly<Record<string, unknown>>;
 
 /** Anything but `true`, where the field is named at all: apps/api decides what else it would take. */

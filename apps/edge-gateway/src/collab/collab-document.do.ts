@@ -40,7 +40,7 @@ const SNAPSHOT_CHUNK_BYTES = 1024 * 1024;
 const KIND_SNAPSHOT = 0;
 const KIND_UPDATE = 1;
 import type { GatewayEnv } from '../env';
-import { NO_LONGER_A_MEMBER, removedFromRepository } from '../realtime/access';
+import { NO_LONGER_A_MEMBER, removedFromRepository, ssoEndedBefore } from '../realtime/access';
 
 /** Close codes 4400 to 4499 tell y-websocket not to reconnect. Any other code is retried. */
 const CLOSE_RECONNECT = 4000;
@@ -211,13 +211,15 @@ export class CollabDocumentDO extends DurableObject<unknown> {
     const members = this.members();
     const repository = members.find((member) => member.attachment.p !== undefined)?.attachment.p;
     if (repository === undefined) return undefined;
-    this.checking = removedFromRepository(
-      (this.env as GatewayEnv).D1,
-      repository,
-      [...new Set(members.map((member) => member.attachment.u))],
-    )
-      .then((gone) => {
+    const db = (this.env as GatewayEnv).D1;
+    const users = [...new Set(members.map((member) => member.attachment.u))];
+    this.checking = Promise.all([removedFromRepository(db, repository, users), ssoEndedBefore(db, 'repository', repository, users)])
+      .then(([gone, ended]) => {
         for (const member of members) {
+          if (member.attachment.at < (ended.get(member.attachment.u) ?? 0)) {
+            this.shut(member.socket, CLOSE_RECONNECT, 'reconnect to continue');
+            continue;
+          }
           const lost = gone.get(member.attachment.u);
           // A public repository can still be read by anyone, so only an editor of one is closed.
           if (lost !== undefined && (lost.private || member.attachment.w)) {

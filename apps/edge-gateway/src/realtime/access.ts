@@ -38,3 +38,30 @@ export async function removedFromRepository(
     .all<{ user_id: string; is_private: number }>();
   return new Map(rows.results.map((row) => [row.user_id, { private: row.is_private !== 0 }]));
 }
+
+const ORGANIZATION_OF = { chat: ['chat_sessions', 'workspace_id'], repository: ['repositories', 'organization_id'] } as const;
+
+/**
+ * For each of these people whose single sign-on session with the chat's or repository's organization has ended: the
+ * moment before which a socket of theirs may have been opened by it. Such a socket is closed, and one they are still
+ * entitled to opens again on a new ticket.
+ */
+export async function ssoEndedBefore(
+  db: D1Database,
+  of: keyof typeof ORGANIZATION_OF,
+  id: string,
+  userIds: readonly string[],
+): Promise<Map<string, number>> {
+  const [table, column] = ORGANIZATION_OF[of];
+  const rows = await db
+    .prepare(
+      `SELECT s.user_id AS user_id, (max(s.revoked_at) + 1) * 1000 AS before FROM ${table} r
+         JOIN sso_sessions x ON x.organization_id = r.${column}
+         JOIN sessions s ON s.id = x.session_id
+        WHERE r.id = ?1 AND s.revoked_at IS NOT NULL AND s.user_id IN (SELECT value FROM json_each(?2))
+        GROUP BY s.user_id`,
+    )
+    .bind(id, JSON.stringify(userIds))
+    .all<{ user_id: string; before: number }>();
+  return new Map(rows.results.map((row) => [row.user_id, row.before]));
+}

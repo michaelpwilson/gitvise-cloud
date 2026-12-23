@@ -34,7 +34,7 @@ import { CLIENT_ADDRESS_HEADER, FORWARDED_CLIENT_ADDRESS_HEADER, forwardedClient
 import { GATEWAY_IDENTITY_HEADERS, setGatewayIdentity } from './auth/gateway-identity';
 import { authRoutes } from './routes/auth';
 import { keyRoutes } from './routes/keys';
-import { publishingCheck, refusedInSsoSession } from './sso/restricted-routes';
+import { chatWorkspaces, publishingCheck, refusedInSsoSession } from './sso/restricted-routes';
 import { ssoSettingsRoutes } from './sso/settings-routes';
 import { internalRoutes } from './internal/routes';
 import { chatSocket, notificationSocket } from './realtime/routes';
@@ -152,9 +152,12 @@ app.use('*', async (c, next) => {
   const { pathname } = new URL(c.req.url);
   const refused = refusedInSsoSession(c.req.method, pathname);
   const publishes = refused ? undefined : publishingCheck(c.req.method, pathname);
-  if (!refused && publishes === undefined) return next();
-  if ((await resolvePrincipal(c))?.sso === undefined) return next();
-  if (publishes !== undefined && !(await publishes(c.req.raw))) return next();
+  const chats = refused ? [] : chatWorkspaces(c.req.method, pathname);
+  if (!refused && publishes === undefined && chats.length === 0) return next();
+  const sso = (await resolvePrincipal(c))?.sso;
+  if (sso === undefined) return next();
+  const elsewhere = chats.some((workspace) => workspace !== sso.orgId.toLowerCase());
+  if (!refused && !elsewhere && (publishes === undefined || !(await publishes(c.req.raw)))) return next();
   return c.json({ error: { code: 'SSO_SESSION', message: 'Sign in with your password or passkey to change this.' } }, 403);
 });
 

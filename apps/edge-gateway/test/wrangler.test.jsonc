@@ -14,7 +14,8 @@
       { "name": "BILLING_GUARD", "class_name": "BillingGuardDurableObject" },
       { "name": "KV_ENTRIES", "class_name": "GatewayKvEntry" },
       { "name": "COLLAB_DOCUMENTS", "class_name": "CollabDocumentDO" },
-      { "name": "CHAT_ROOMS", "class_name": "ChatRoomDO" }
+      { "name": "CHAT_ROOMS", "class_name": "ChatRoomDO" },
+      { "name": "USER_NOTIFICATIONS", "class_name": "UserNotificationDO" }
     ]
   },
   "d1_databases": [{ "binding": "D1", "database_name": "gitvise-test", "database_id": "local-test" }],
@@ -23,7 +24,7 @@
   "migrations": [
     {
       "tag": "v1",
-      "new_sqlite_classes": ["WorktreeMutex", "SwarmFlowState", "RealtimeRoom", "BillingGuardDurableObject", "GatewayKvEntry", "CollabDocumentDO", "ChatRoomDO"]
+      "new_sqlite_classes": ["WorktreeMutex", "SwarmFlowState", "RealtimeRoom", "BillingGuardDurableObject", "GatewayKvEntry", "CollabDocumentDO", "ChatRoomDO", "UserNotificationDO"]
     }
   ]
 }

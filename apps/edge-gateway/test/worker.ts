@@ -5,6 +5,7 @@ export { BillingGuardDurableObject } from '../src/billing/billing-guard';
 export { GatewayKvEntry } from '../src/kv/gateway-kv-entry';
 export { CollabDocumentDO } from '../src/collab/collab-document.do';
 export { ChatRoomDO } from '../src/realtime/chat-room.do';
+export { UserNotificationDO } from '../src/realtime/user-notification.do';
 
 export default {
   fetch(): Response {
