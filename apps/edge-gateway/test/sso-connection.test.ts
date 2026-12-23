@@ -1,8 +1,12 @@
 import * as client from 'openid-client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { app } from '../src/app';
+import type { GatewayEnv } from '../src/env';
 import { discover, issuerAllowed } from '../src/sso/oidc';
 import { publicFetch, publicHttpsUrl } from '../src/sso/public-fetch';
 import { openSecret, sealSecret, usableSecretsKey } from '../src/sso/secret';
+import { registerAccount, type Account } from './support/auth';
+import { httpEnv, testEnv } from './support/bindings';
 import { fakeIdp, type FakeIdp } from './support/fake-idp';
 
 /** A Team's identity provider connection. Every provider is a stub: no request leaves the test Worker. */
@@ -262,5 +266,251 @@ describe('discovering a provider', () => {
       idp.metadata = { token_endpoint_auth_methods_supported: methods };
       await expect(connect(idp)).rejects.toMatchObject({ code: 'no_client_auth' });
     }
+  });
+});
+
+// Test keys: 32 bytes of one letter.
+const SECRETS_KEY = btoa('k'.repeat(32));
+const WEB = 'https://web.example.test';
+const env: GatewayEnv = httpEnv({ PUBLIC_APP_URL: WEB, SECRETS_ENCRYPTION_KEY: SECRETS_KEY });
+
+type Person = Account & { send(method: string, path: string, body?: unknown, withEnv?: GatewayEnv): Promise<Response> };
+
+const person = (account: Account): Person => ({
+  ...account,
+  send: (method, path, body, withEnv = env) =>
+    Promise.resolve(
+      app.request(
+        path,
+        { method, headers: { 'content-type': 'application/json', cookie: account.cookie }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) },
+        withEnv,
+      ),
+    ),
+});
+
+async function join(orgId: string, role: 'owner' | 'admin' | 'member'): Promise<Person> {
+  const account = await registerAccount(env);
+  await testEnv.D1.prepare('INSERT INTO organization_members (organization_id, user_id, role) VALUES (?1, ?2, ?3)').bind(orgId, account.userId, role).run();
+  return person(account);
+}
+
+/** A business organization, its owner and, when `team`, an active Team. */
+async function sharedOrg({ team = true } = {}): Promise<{ orgId: string; owner: Person }> {
+  const orgId = `org-${crypto.randomUUID().replaceAll('-', '').slice(0, 16)}`;
+  await testEnv.D1.prepare(
+    `INSERT INTO organizations (id, name, slug, tier, is_personal, plan, max_members, subscription_status, has_used_pro_trial)
+     VALUES (?1, ?1, ?1, 'pro', 0, 'business', 50, 'none', 0)`,
+  )
+    .bind(orgId)
+    .run();
+  const owner = await join(orgId, 'owner');
+  if (team) {
+    await testEnv.D1.prepare(
+      `INSERT INTO team_subscriptions (org_id, stripe_subscription_id, status, seats, event_created, created_at, updated_at)
+       VALUES (?1, ?2, 'active', 3, 1, 1, 1)`,
+    )
+      .bind(orgId, `sub_${orgId}`)
+      .run();
+  }
+  return { orgId, owner };
+}
+
+async function provider(issuer = ISSUER): Promise<FakeIdp> {
+  const idp = await fakeIdp({ issuer });
+  vi.stubGlobal('fetch', idp.fetch);
+  return idp;
+}
+
+const connectionPath = (orgId: string) => `/api/sso/orgs/${orgId}/connection`;
+const body = (over: Record<string, unknown> = {}) => ({ issuer: ISSUER, clientId: 'c', clientSecret: 's3cret-value', enabled: true, ...over });
+const save = (orgId: string, who: Person, over: Record<string, unknown> = {}) => who.send('PUT', connectionPath(orgId), body(over));
+const row = (orgId: string) =>
+  testEnv.D1.prepare('SELECT id, issuer, client_id, client_secret_sealed AS sealed, enabled, updated_by FROM sso_connections WHERE organization_id = ?1')
+    .bind(orgId)
+    .first<{ id: string; issuer: string; client_id: string; sealed: string; enabled: number; updated_by: string }>();
+
+async function identities(orgId: string): Promise<string[]> {
+  const rows = await testEnv.D1.prepare('SELECT subject FROM sso_identities WHERE organization_id = ?1 ORDER BY subject').bind(orgId).all<{ subject: string }>();
+  return rows.results.map((found) => found.subject);
+}
+
+async function addIdentities(orgId: string, issuer: string): Promise<void> {
+  await testEnv.D1.prepare(
+    `INSERT INTO sso_identities (organization_id, issuer, subject, user_id, linked_by, removed_at, created_at)
+     VALUES (?1, ?2, 'kept', 'usr-1', 'jit', 2, 1), (?1, ?2, 'live', 'usr-2', 'self', NULL, 1)`,
+  )
+    .bind(orgId, issuer)
+    .run();
+}
+
+describe('saving a connection', () => {
+  it('seals the secret and never returns it', async () => {
+    await provider();
+    const { orgId, owner } = await sharedOrg();
+    const saved = await save(orgId, owner);
+    expect(saved.status).toBe(200);
+    const answer = await saved.text();
+    expect(JSON.parse(answer)).toEqual({ issuer: ISSUER, clientId: 'c', hasSecret: true, enabled: true });
+    const stored = (await row(orgId))!;
+    expect(stored).toMatchObject({ issuer: ISSUER, client_id: 'c', enabled: 1, updated_by: owner.userId });
+    expect(stored.sealed).toMatch(/^sso1\./);
+    expect(await openSecret(SECRETS_KEY, stored.sealed, { orgId, connectionId: stored.id })).toBe('s3cret-value');
+    const view = await (await owner.send('GET', `/api/sso/orgs/${orgId}`)).text();
+    for (const text of [answer, view]) {
+      expect(text).not.toContain('s3cret-value');
+      expect(text).not.toContain(stored.sealed);
+    }
+  });
+
+  it('does not open a secret moved to another organization or connection', async () => {
+    await provider();
+    const first = await sharedOrg();
+    const second = await sharedOrg();
+    await save(first.orgId, first.owner);
+    await save(second.orgId, second.owner);
+    const a = (await row(first.orgId))!;
+    const b = (await row(second.orgId))!;
+    await testEnv.D1.prepare('UPDATE sso_connections SET client_secret_sealed = ?2 WHERE organization_id = ?1').bind(second.orgId, a.sealed).run();
+    // Saving without a secret has to open the saved one, which was sealed for the other row.
+    const response = await second.owner.send('PUT', connectionPath(second.orgId), body({ clientSecret: undefined }));
+    expect(response.status).toBe(409);
+    await expect(openSecret(SECRETS_KEY, a.sealed, { orgId: second.orgId, connectionId: b.id })).rejects.toThrow();
+  });
+
+  it('keeps the saved secret for the same issuer, and asks again for a new one', async () => {
+    await provider();
+    const { orgId, owner } = await sharedOrg();
+    expect((await save(orgId, owner, { clientSecret: undefined })).status).toBe(400);
+    await save(orgId, owner);
+    const first = (await row(orgId))!;
+    const again = await save(orgId, owner, { issuer: `${ISSUER}/`, clientSecret: undefined, clientId: 'c2', enabled: false });
+    expect(again.status).toBe(200);
+    const second = (await row(orgId))!;
+    expect(second).toMatchObject({ id: first.id, client_id: 'c2', enabled: 0 });
+    expect(await openSecret(SECRETS_KEY, second.sealed, { orgId, connectionId: second.id })).toBe('s3cret-value');
+
+    const other = await provider('https://other.example.com');
+    const refusedSave = await save(orgId, owner, { issuer: 'https://other.example.com', clientSecret: undefined });
+    expect(refusedSave.status).toBe(400);
+    // The saved secret is never sent towards a provider it was not given for: nothing is even asked of it.
+    expect(other.calls).toEqual([]);
+    expect(await row(orgId)).toEqual(second);
+
+    expect((await save(orgId, owner, { issuer: 'https://other.example.com', clientSecret: 'another' })).status).toBe(200);
+    expect((await row(orgId))!.id).not.toBe(first.id);
+  });
+
+  it('keeps removed identities when the issuer changes or the connection is deleted', async () => {
+    await provider();
+    const { orgId, owner } = await sharedOrg();
+    const bystander = await sharedOrg();
+    await addIdentities(bystander.orgId, ISSUER);
+    await save(orgId, owner);
+    await addIdentities(orgId, ISSUER);
+    await save(orgId, owner, { clientSecret: undefined });
+    expect(await identities(orgId)).toEqual(['kept', 'live']);
+
+    await provider('https://other.example.com');
+    await save(orgId, owner, { issuer: 'https://other.example.com' });
+    expect(await identities(orgId)).toEqual(['kept']);
+
+    await testEnv.D1.prepare('DELETE FROM sso_identities WHERE organization_id = ?1').bind(orgId).run();
+    await addIdentities(orgId, 'https://other.example.com');
+    expect((await owner.send('DELETE', connectionPath(orgId))).status).toBe(204);
+    expect(await row(orgId)).toBeNull();
+    expect(await identities(orgId)).toEqual(['kept']);
+    expect(await identities(bystander.orgId)).toEqual(['kept', 'live']);
+  });
+
+  it('writes nothing over a connection that changed while the provider was asked', async () => {
+    const idp = await provider();
+    const { orgId, owner } = await sharedOrg();
+    await save(orgId, owner);
+    vi.stubGlobal('fetch', (async (input: RequestInfo | URL, init?: RequestInit) => {
+      await testEnv.D1.prepare("UPDATE sso_connections SET id = 'con-newer', issuer = 'https://newer.example.com' WHERE organization_id = ?1").bind(orgId).run();
+      return idp.fetch(input, init);
+    }) as typeof fetch);
+    expect((await save(orgId, owner, { clientSecret: undefined })).status).toBe(409);
+    expect(await row(orgId)).toMatchObject({ id: 'con-newer', issuer: 'https://newer.example.com' });
+  });
+
+  it.each([
+    ['an inward issuer', { issuer: 'https://127.0.0.1' }],
+    ['our own host', { issuer: 'https://web.example.test' }],
+    ['a shared Microsoft issuer', { issuer: 'https://login.microsoftonline.com/common/v2.0' }],
+    ['no issuer', { issuer: undefined }],
+    ['no client id', { clientId: '' }],
+    ['a client id that is not text', { clientId: 7 }],
+    ['an empty secret', { clientSecret: '' }],
+    ['a secret that is far too long', { clientSecret: 'x'.repeat(5000) }],
+    ['enabled left out', { enabled: undefined }],
+  ])('refuses %s without asking anything', async (_label, over) => {
+    const idp = await provider();
+    const { orgId, owner } = await sharedOrg();
+    expect((await save(orgId, owner, over)).status).toBe(400);
+    expect(idp.calls).toEqual([]);
+    expect(await row(orgId)).toBeNull();
+  });
+
+  it.each(['PUBLIC_APP_URL', 'CLOUDFLARE_GATEWAY_URL', 'PREVIEW_PUBLIC_ORIGIN', 'SCREENSHOT_WORKER_URL'])(
+    'refuses an issuer beside the host of %s',
+    async (name) => {
+      const idp = await provider('https://idp.ourcompany.com');
+      const { orgId, owner } = await sharedOrg();
+      const ours = httpEnv({ PUBLIC_APP_URL: WEB, SECRETS_ENCRYPTION_KEY: SECRETS_KEY, [name]: 'https://app.ourcompany.com' });
+      const response = await owner.send('PUT', connectionPath(orgId), body({ issuer: 'https://idp.ourcompany.com' }), ours);
+      expect(response.status).toBe(400);
+      expect(idp.calls).toEqual([]);
+    },
+  );
+
+  it('logs a code and nothing else when discovery fails', async () => {
+    const { orgId, owner } = await sharedOrg();
+    const logged = [vi.spyOn(console, 'log'), vi.spyOn(console, 'warn'), vi.spyOn(console, 'error')];
+    vi.stubGlobal('fetch', (async () => {
+      throw new Error('could not reach https://idp.example.com/?code=abc with s3cret-value for a@b.com');
+    }) as typeof fetch);
+    const response = await save(orgId, owner);
+    expect(response.status).toBe(400);
+    const text = await response.text();
+    expect(text).toContain('unreachable');
+    for (const secret of ['s3cret-value', 'code=abc', 'a@b.com']) expect(text).not.toContain(secret);
+    expect(logged.flatMap((spy) => spy.mock.calls)).toEqual([[{ event: 'sso.refused', code: 'unreachable' }]]);
+    expect(await row(orgId)).toBeNull();
+  });
+
+  it('answers 503 with no SECRETS_ENCRYPTION_KEY', async () => {
+    const idp = await provider();
+    const { orgId, owner } = await sharedOrg();
+    for (const SECRETS_ENCRYPTION_KEY of [undefined, '', btoa('short')]) {
+      const unset = httpEnv({ PUBLIC_APP_URL: WEB, SECRETS_ENCRYPTION_KEY });
+      const response = await owner.send('PUT', connectionPath(orgId), body(), unset);
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ error: { code: 'UNCONFIGURED' } });
+    }
+    expect(idp.calls).toEqual([]);
+    expect(await row(orgId)).toBeNull();
+  });
+
+  it('lets only an owner save or delete, and only a Team save', async () => {
+    await provider();
+    const { orgId, owner } = await sharedOrg();
+    await save(orgId, owner);
+    const admin = await join(orgId, 'admin');
+    const stranger = person(await registerAccount(env));
+    for (const [who, status] of [
+      [admin, 403],
+      [stranger, 404],
+    ] as const) {
+      expect((await save(orgId, who)).status).toBe(status);
+      expect((await who.send('DELETE', connectionPath(orgId))).status).toBe(status);
+    }
+    expect((await app.request(connectionPath(orgId), { method: 'DELETE' }, env)).status).toBe(401);
+    expect(await row(orgId)).not.toBeNull();
+
+    await testEnv.D1.prepare("UPDATE team_subscriptions SET status = 'canceled' WHERE org_id = ?1").bind(orgId).run();
+    expect((await save(orgId, owner)).status).toBe(402);
+    expect((await owner.send('DELETE', connectionPath(orgId))).status).toBe(204);
+    expect(await row(orgId)).toBeNull();
   });
 });

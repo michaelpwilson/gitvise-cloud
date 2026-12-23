@@ -9,6 +9,9 @@ import { isUniqueViolation, readJson } from '../http';
 import { tooManyRequests } from '../rate-limit';
 import { publicAppUrl } from '../routes/signup';
 import { challengeRecord, checkDomainRecord, claimableDomain, unprove, type DomainClaim } from './domain-proof';
+import { discover, issuerAllowed, refused, SsoRefused } from './oidc';
+import { ownHosts, publicFetch, publicHttpsUrl } from './public-fetch';
+import { openSecret, sealSecret, usableSecretsKey } from './secret';
 
 /**
  * A Team organization's single sign-on settings. Mounted under `/api/sso`, behind `requireSession`. The role is read
@@ -177,5 +180,121 @@ ssoSettingsRoutes.delete('/orgs/:orgId/domains/:domain', member, shared, require
     .bind(c.get('principal').orgId, c.req.param('domain').toLowerCase())
     .run();
   if (removed.meta.changes === 0) return c.json({ error: { code: 'NOT_FOUND', message: 'no such domain' } }, 404);
+  return c.body(null, 204);
+});
+
+const invalid = (message: string) => new GalelightError('INVALID_REQUEST', message);
+
+/** A required piece of text from the body, of a sensible length. */
+function textField(value: unknown, name: string, max: number): string {
+  if (typeof value !== 'string' || value === '' || value.length > max) throw invalid(`${name} must be text of at most ${max} characters`);
+  return value;
+}
+
+/** The issuer as a URL we may ask, or a refusal. Checked before anything is opened or sent. */
+function issuerUrl(raw: string, own: readonly string[]): URL {
+  try {
+    const url = publicHttpsUrl(raw, own);
+    if (issuerAllowed(url)) return url;
+  } catch {
+    // Refused below, with the same code.
+  }
+  refused('issuer_not_allowed');
+  throw invalid('issuer must be the public https address of your own identity provider (issuer_not_allowed)');
+}
+
+/**
+ * Saves the provider, once discovery against it succeeds. Without a `clientSecret` the saved one is kept, and only for
+ * the saved issuer: it is never sent to a provider it was not given for.
+ */
+ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, requireTeam, async (c) => {
+  const { orgId, userId } = c.get('principal');
+  const key = c.env.SECRETS_ENCRYPTION_KEY?.trim();
+  if (!usableSecretsKey(key)) {
+    return c.json({ error: { code: 'UNCONFIGURED', message: 'single sign-on is not configured on this server' } }, 503);
+  }
+  const body = await readJson<{ issuer?: unknown; clientId?: unknown; clientSecret?: unknown; enabled?: unknown } | null>(c.req.raw);
+  const clientId = textField(body?.clientId, 'clientId', 512);
+  const given = body?.clientSecret === undefined ? undefined : textField(body.clientSecret, 'clientSecret', 4096);
+  const enabled = body?.enabled;
+  if (typeof enabled !== 'boolean') throw invalid('enabled must be true or false');
+  const own = ownHosts([
+    c.req.url,
+    c.env.PUBLIC_APP_URL,
+    c.env.CLOUDFLARE_GATEWAY_URL,
+    c.env.PREVIEW_PUBLIC_ORIGIN,
+    c.env.SCREENSHOT_WORKER_URL,
+  ]);
+  const issuer = issuerUrl(textField(body?.issuer, 'issuer', 2048), own);
+
+  const db = c.env.D1;
+  const current = await db
+    .prepare('SELECT id, issuer, client_secret_sealed FROM sso_connections WHERE organization_id = ?1')
+    .bind(orgId)
+    .first<{ id: string; issuer: string; client_secret_sealed: string }>();
+  const kept = current !== null && new URL(current.issuer).href === issuer.href ? current : undefined;
+
+  let secret = given;
+  if (secret === undefined) {
+    if (kept === undefined) throw invalid('clientSecret is needed for a new issuer');
+    try {
+      secret = await openSecret(key, kept.client_secret_sealed, { orgId, connectionId: kept.id });
+    } catch {
+      refused('secret_unreadable');
+      throw new GalelightError('CONFLICT', 'the saved client secret could not be read: enter it again');
+    }
+  }
+
+  let found: string;
+  try {
+    const configuration = await discover({ issuer: issuer.href, clientId, clientSecret: secret }, publicFetch(own));
+    // Kept as the provider writes it, which is what its ID tokens will carry.
+    found = configuration.serverMetadata().issuer;
+  } catch (error) {
+    if (!(error instanceof SsoRefused)) throw error;
+    throw invalid(`the identity provider could not be used (${error.code}): check the issuer`);
+  }
+
+  const connectionId = kept?.id ?? crypto.randomUUID();
+  const sealed = await sealSecret(key, secret, { orgId, connectionId });
+  const values = [orgId, connectionId, found, clientId, sealed, enabled ? 1 : 0, userId, Date.now()] as const;
+  // Written only over the connection read above, so a save that raced this one is not half replaced.
+  const write =
+    current === null
+      ? db
+          .prepare(
+            `INSERT INTO sso_connections (organization_id, id, issuer, client_id, client_secret_sealed, enabled, updated_by, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8) ON CONFLICT (organization_id) DO NOTHING`,
+          )
+          .bind(...values)
+      : db
+          .prepare(
+            `UPDATE sso_connections SET id = ?2, issuer = ?3, client_id = ?4, client_secret_sealed = ?5, enabled = ?6,
+                    updated_by = ?7, updated_at = ?8
+              WHERE organization_id = ?1 AND id = ?9`,
+          )
+          .bind(...values, current.id);
+  // In one transaction: the identities of any other issuer than the one now saved go, but for the removed ones.
+  const [written] = await db.batch([
+    write,
+    db
+      .prepare(
+        `DELETE FROM sso_identities WHERE organization_id = ?1 AND removed_at IS NULL
+            AND issuer IS NOT (SELECT issuer FROM sso_connections WHERE organization_id = ?1)`,
+      )
+      .bind(orgId),
+  ]);
+  if (written?.meta.changes !== 1) throw new GalelightError('CONFLICT', 'the connection changed while it was being saved: try again');
+  return c.json({ issuer: found, clientId, hasSecret: true, enabled });
+});
+
+/** Removes the provider, with or without a Team. People an owner removed stay removed. */
+ssoSettingsRoutes.delete('/orgs/:orgId/connection', member, shared, requireOwner, async (c) => {
+  const { orgId } = c.get('principal');
+  const db = c.env.D1;
+  await db.batch([
+    db.prepare('DELETE FROM sso_connections WHERE organization_id = ?1').bind(orgId),
+    db.prepare('DELETE FROM sso_identities WHERE organization_id = ?1 AND removed_at IS NULL').bind(orgId),
+  ]);
   return c.body(null, 204);
 });
