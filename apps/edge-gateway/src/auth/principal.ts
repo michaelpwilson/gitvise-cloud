@@ -180,12 +180,43 @@ export const requireSession: MiddlewareHandler<AppEnv> = async (c, next) => {
 /**
  * Cookie-authenticated writes must be JSON. A cross-site form cannot send that content type, which closes the CSRF
  * path even if a browser were to send the cookie. Bearer callers are not affected: they never send cookies.
+ * The one exception is `isOwnSiteUpload`.
  */
 export function refuseCrossSiteWrite(c: Context<AppEnv>, principal: Principal): Response | undefined {
-  if (principal.via === 'session' && isWrite(c.req.method) && !isJson(c.req.header('content-type'))) {
+  if (principal.via === 'session' && isWrite(c.req.method) && !isJson(c.req.header('content-type')) && !isOwnSiteUpload(c)) {
     return c.json({ error: { code: 'UNSUPPORTED_MEDIA_TYPE', message: 'session writes must be application/json' } }, 415);
   }
   return undefined;
+}
+
+const UUID = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+/** The two routes of apps/api that take a file as the request body: a chat attachment and a release asset. */
+const RAW_UPLOAD_PATHS = [
+  new RegExp(`^/api/chats/${UUID}/attachments$`),
+  new RegExp(`^/api/v1/repositories/${UUID}/releases/${UUID}/assets$`),
+];
+
+/**
+ * A file a signed-in browser uploads from our own site. All of it must hold. No form and no `no-cors` request can
+ * send `application/octet-stream`, so another site would need a preflight, which gets no permission here. The
+ * `Origin` must be the web app's or this gateway's as well, and a request without one is refused.
+ */
+function isOwnSiteUpload(c: Context<AppEnv>): boolean {
+  if (c.req.method !== 'POST' || c.req.header('content-type') !== 'application/octet-stream') return false;
+  const url = new URL(c.req.url);
+  if (!RAW_UPLOAD_PATHS.some((path) => path.test(url.pathname))) return false;
+  const origin = c.req.header('origin');
+  return origin !== undefined && (origin === url.origin || origin === webOrigin(c.env.PUBLIC_APP_URL));
+}
+
+/** The web app's origin, or undefined when it is not configured, which then matches nothing. */
+function webOrigin(address: string | undefined): string | undefined {
+  try {
+    const url = new URL(address?.trim() ?? '');
+    return url.protocol === 'https:' || url.protocol === 'http:' ? url.origin : undefined;
+  } catch {
+    return undefined;
+  }
 }
 
 /** Owners only. Used for billing actions that change what the organisation pays for. */
