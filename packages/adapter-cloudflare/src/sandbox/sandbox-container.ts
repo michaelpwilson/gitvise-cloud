@@ -8,6 +8,11 @@ const HYDRATED_KEY = 'hydrated';
 const EXPIRY_CALLBACK = 'expireLease';
 const START_TIMEOUT_MS = 60_000;
 const MIN_EXEC_TIMEOUT_MS = 1_000;
+/**
+ * What a lease keeps back after a command's limit: the agent kills the command and answers. A command allowed to run to
+ * the lease's end would lose its container before the answer, which reads as a lost container and is run again.
+ */
+const EXEC_ANSWER_MS = 10_000;
 
 /** Lease state kept in Durable Object storage. Env is per lease and never baked into the image. */
 export interface StoredLease {
@@ -162,7 +167,7 @@ export class GitViseSandbox extends Container {
     const lease = await this.ctx.storage.get<StoredLease>(LEASE_KEY);
     if (!lease) return jsonResponse({ error: 'no lease' }, 409);
 
-    const remainingMs = lease.expiresAtMs - Date.now();
+    const remainingMs = lease.expiresAtMs - Date.now() - EXEC_ANSWER_MS;
     if (remainingMs < MIN_EXEC_TIMEOUT_MS) {
       return jsonResponse({ error: 'lease expired' }, 410);
     }

@@ -12,7 +12,8 @@
 
 import { createServer } from 'node:http';
 import { spawn } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
+import { readdirSync, readFileSync } from 'node:fs';
 import { access, mkdir } from 'node:fs/promises';
 import { createRequire } from 'node:module';
 import { constants } from 'node:os';
@@ -36,6 +37,12 @@ const MAX_STDIN_BYTES = 1024 * 1024;
 const MAX_EXPORT_BYTES = 64 * 1024 * 1024;
 const TIMEOUT_MIN_MS = 1_000;
 const TIMEOUT_MAX_MS = 600_000;
+/** How long an ended command's output is still read for, before the pipes something else holds are let go. */
+const DRAIN_MS = 1_000;
+const EXIT_TIMED_OUT = 124;
+/** Set on every command, so that what it started can be told apart after it has left the command's process group. */
+const RUN_MARK = 'GITVISE_RUN';
+const PROC = process.env.GITVISE_PROC ?? '/proc';
 const COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const ENV_KEY_PATTERN = /^[A-Z_][A-Z0-9_]{0,63}$/;
 const DENIED_ENV = new Set(['GLIBC_TUNABLES', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'NODE_OPTIONS']);
@@ -318,8 +325,9 @@ function childEnv(leaseEnv) {
 }
 
 /**
- * Runs a process with a hard wall-clock limit. The child gets its own process group, so the timeout
- * kills everything it started. Output is capped at 4 MiB per stream.
+ * Runs a process with a hard wall-clock limit. The child gets its own process group, and everything it started is
+ * killed when it ends, at its limit or before: nothing is left to hold the answer back, or to keep a port for the next
+ * command. Output is capped at 4 MiB per stream.
  */
 function runProcess(file, args, env, timeoutMs, stdin) {
   return new Promise((resolve) => {
@@ -327,14 +335,20 @@ function runProcess(file, args, env, timeoutMs, stdin) {
     let stdout = '';
     let stderr = '';
     let timedOut = false;
+    let drain;
+    const mark = randomUUID();
 
     const child = spawn(file, args, {
       cwd: WORKSPACE,
-      env,
+      env: { ...env, [RUN_MARK]: mark },
       detached: true,
       shell: false,
       stdio: [stdin === undefined ? 'ignore' : 'pipe', 'pipe', 'pipe'],
     });
+    const killAll = () => {
+      killGroup(child.pid);
+      killMarked(mark);
+    };
 
     if (stdin !== undefined) {
       // A child that exits early closes its stdin; the write error is expected and must not crash the agent.
@@ -344,7 +358,7 @@ function runProcess(file, args, env, timeoutMs, stdin) {
 
     const timer = setTimeout(() => {
       timedOut = true;
-      killGroup(child.pid);
+      killAll();
     }, timeoutMs);
 
     child.stdout.on('data', (chunk) => {
@@ -357,10 +371,25 @@ function runProcess(file, args, env, timeoutMs, stdin) {
       clearTimeout(timer);
       resolve({ exitCode: 127, stdout, stderr: error.message, timedOut: false, durationMs: Date.now() - started });
     });
+    child.on('exit', () => {
+      clearTimeout(timer);
+      killAll();
+      drain = setTimeout(() => {
+        child.stdout.destroy();
+        child.stderr.destroy();
+      }, DRAIN_MS);
+    });
     child.on('close', (code, signal) => {
       clearTimeout(timer);
-      const exitCode = code ?? (signal ? 128 + (constants.signals[signal] ?? 0) : 1);
-      resolve({ exitCode, stdout, stderr, timedOut, durationMs: Date.now() - started });
+      clearTimeout(drain);
+      const ended = code ?? (signal ? 128 + (constants.signals[signal] ?? 0) : 1);
+      resolve({
+        exitCode: timedOut ? EXIT_TIMED_OUT : ended,
+        stdout,
+        stderr: timedOut ? `${stderr}\n[sandbox] the command was ended after ${Math.round(timeoutMs / 1000)} s, its time limit\n` : stderr,
+        timedOut,
+        durationMs: Date.now() - started,
+      });
     });
   });
 }
@@ -375,6 +404,25 @@ function killGroup(pid) {
     process.kill(-pid, 'SIGKILL');
   } catch {
     // The group has already exited.
+  }
+}
+
+/** Kills what carries this command's mark in its environment: a child that moved to a group of its own keeps it. */
+function killMarked(mark) {
+  let entries;
+  try {
+    entries = readdirSync(PROC);
+  } catch {
+    return;
+  }
+  const wanted = `${RUN_MARK}=${mark}`;
+  for (const entry of entries) {
+    if (!/^\d+$/.test(entry) || Number(entry) === process.pid) continue;
+    try {
+      if (readFileSync(`${PROC}/${entry}/environ`, 'utf8').split('\0').includes(wanted)) process.kill(Number(entry), 'SIGKILL');
+    } catch {
+      // Gone since it was listed, or another user's.
+    }
   }
 }
 

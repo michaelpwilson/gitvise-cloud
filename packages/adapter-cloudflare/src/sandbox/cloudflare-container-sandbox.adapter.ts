@@ -80,6 +80,8 @@ export type StagedExecResult = SandboxExecResult & {
 };
 
 const PROBE_TIMEOUT_MS = 15_000;
+/** How long past a command's limit the agent's answer is waited for. */
+const EXEC_ANSWER_MS = 15_000;
 /**
  * What an install's lease has on top of the install and the step, for starting the container, hydrating the commit and
  * the probe. The step is still limited to its own `timeoutMs`, and starts with all of it.
@@ -179,7 +181,9 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
         vcpus: request.sandbox.vcpus,
         memoryMiB: request.sandbox.memoryMiB,
         network: 'none',
-        timeoutMs: request.timeoutMs + (install === undefined ? 0 : install.timeoutMs + SETUP_ALLOWANCE_MS),
+        // The lease also covers starting and hydrating the container, so that it is still there when the command's
+        // own limit ends the command.
+        timeoutMs: request.timeoutMs + (install === undefined ? 0 : install.timeoutMs) + SETUP_ALLOWANCE_MS,
         env: envFor(request, install),
         source: { repoId: request.repoId, commitHash: request.commitHash },
       },
@@ -374,7 +378,7 @@ class ContainerLease implements ContainerSandboxLease {
    * restored workspace would have no packages, and the run would report the command's failure as its own.
    */
   executeOnce(argv: readonly string[], timeoutMs: number, options: { bare?: boolean } = {}): Promise<SandboxExecResult> {
-    return this.runOnce(argv, timeoutMs, AbortSignal.timeout(timeoutMs + 5_000), undefined, { restore: false, ...options });
+    return this.runOnce(argv, timeoutMs, AbortSignal.timeout(timeoutMs + EXEC_ANSWER_MS), undefined, { restore: false, ...options });
   }
 
   /** Lets the container fetch what `install` lists. */
@@ -441,7 +445,7 @@ class ContainerLease implements ContainerSandboxLease {
     signal: AbortSignal | undefined,
     stdin: string | undefined,
   ): Promise<SandboxExecResult> {
-    const guard = AbortSignal.timeout(timeoutMs + 5_000);
+    const guard = AbortSignal.timeout(timeoutMs + EXEC_ANSWER_MS);
     const combined = signal === undefined ? guard : AbortSignal.any([guard, signal]);
     return this.runOnce(argv, timeoutMs, combined, stdin);
   }

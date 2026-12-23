@@ -426,6 +426,24 @@ describe('the test sandbox container', () => {
     });
   });
 
+  it('ends a command before the lease does, so the sandbox is there to answer for it', async () => {
+    await inSandbox(async ({ call, forwarded }) => {
+      await call('/lease', 'PUT', { ...lease(), expiresAtMs: Date.now() + 30_000 });
+      await call('/exec', 'POST', { argv: ['true'], timeoutMs: 60_000 });
+      const { timeoutMs } = forwarded[0] as { timeoutMs: number };
+      expect(timeoutMs).toBeGreaterThan(15_000);
+      expect(timeoutMs).toBeLessThanOrEqual(20_000);
+    });
+  });
+
+  it('runs no command a lease is too near its end to answer for', async () => {
+    await inSandbox(async ({ call, forwarded }) => {
+      await call('/lease', 'PUT', { ...lease(), expiresAtMs: Date.now() + 8_000 });
+      expect((await call('/exec', 'POST', { argv: ['true'], timeoutMs: 5_000 })).status).toBe(410);
+      expect(forwarded).toEqual([]);
+    });
+  });
+
   it('takes one lease only, so no second run can have this sandbox', async () => {
     await inSandbox(async ({ call }) => {
       await call('/lease', 'PUT', lease());

@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
-import { createServer } from 'node:net';
+import { connect, createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -50,11 +50,11 @@ async function waitForHealth() {
 
 const sha256Hex = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-async function exec(argv) {
+async function exec(argv, timeoutMs = 10_000) {
   const response = await fetch(`${base}/exec`, {
     method: 'POST',
     headers: { 'content-type': 'application/json' },
-    body: JSON.stringify({ argv, env: {}, timeoutMs: 10_000 }),
+    body: JSON.stringify({ argv, env: {}, timeoutMs }),
   });
   return { status: response.status, body: await response.json() };
 }
@@ -69,6 +69,8 @@ before(async () => {
       PORT: String(port),
       GITVISE_WORKSPACE: join(root, 'workspace'),
       GITVISE_REPO: join(root, 'repo.git'),
+      // Stands in for /proc, which this machine may not have. A process that leaves its group writes itself here.
+      GITVISE_PROC: join(root, 'proc'),
     },
     stdio: ['ignore', 'pipe', 'pipe'],
   });
@@ -150,4 +152,83 @@ test('unpack refuses a body that is not a gzipped tar', async () => {
 test('unpack refuses a request without a sha256 header', async () => {
   const response = await fetch(`${base}/unpack`, { method: 'POST', body: Buffer.from('x') });
   assert.equal(response.status, 400);
+});
+
+/** A server that listens, says its port, and never closes: what a test that forgets to stop one leaves behind. */
+const SERVER = `
+  const server = require('node:net').createServer();
+  server.listen(0, '127.0.0.1', () => console.log('port ' + server.address().port));
+`;
+/** Starts SERVER as a child that stays in the command's process group, and prints what it prints. */
+const inGroup = (then) => `
+  const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(SERVER)}], { stdio: ['ignore', 'pipe', 'inherit'] });
+  child.stdout.once('data', (said) => { process.stdout.write(said); child.stdout.destroy(); child.unref(); ${then} });
+`;
+/** Starts SERVER in a group of its own, holding the command's output, and listed in the stand-in /proc or not. */
+const escaped = (listed, then) => `
+  const fs = require('node:fs');
+  const child = require('node:child_process').spawn(process.execPath, ['-e', ${JSON.stringify(SERVER)}], { detached: true, stdio: ['ignore', 'pipe', 'inherit'] });
+  child.stdout.once('data', (said) => {
+    process.stdout.write(said + 'pid ' + child.pid + '\\n');
+    child.stdout.destroy();
+    if (${listed}) {
+      const dir = ${JSON.stringify('PROC')} + '/' + child.pid;
+      fs.mkdirSync(dir, { recursive: true });
+      fs.writeFileSync(dir + '/environ', Object.entries(process.env).map(([k, v]) => k + '=' + v).join('\\0'));
+    }
+    child.unref();
+    ${then}
+  });
+`;
+const script = (text) => [process.execPath, '-e', text.replaceAll('"PROC"', JSON.stringify(join(root, 'proc')))];
+
+const portOf = (output) => Number(/port (\d+)/.exec(output)?.[1]);
+async function listening(port) {
+  for (let tries = 0; tries < 40; tries += 1) {
+    const open = await new Promise((resolve) => {
+      const socket = connect({ host: '127.0.0.1', port }, () => resolve(true));
+      socket.on('error', () => resolve(false));
+      socket.on('connect', () => socket.destroy());
+    });
+    if (!open) return false;
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
+  return true;
+}
+
+test('a command past its time is ended with its children, and answered with what it wrote', async () => {
+  const { status, body } = await exec(script(inGroup("console.error('still going'); setInterval(() => {}, 1000);")), 2_000);
+  assert.equal(status, 200);
+  assert.equal(body.timedOut, true);
+  assert.equal(body.exitCode, 124);
+  assert.match(body.stdout, /port \d+/);
+  assert.match(body.stderr, /still going/);
+  assert.match(body.stderr, /ended after 2 s, its time limit/);
+  assert.equal(await listening(portOf(body.stdout)), false);
+  assert.equal((await exec(['cat', 'README.md'])).body.stdout, 'hello from the commit\n');
+});
+
+test('a server left behind by a command that ended is stopped, and does not hold up the answer', async () => {
+  const { body } = await exec(script(inGroup('process.exit(0);')), 8_000);
+  assert.equal(body.timedOut, false);
+  assert.equal(body.exitCode, 0);
+  assert.ok(body.durationMs < 5_000, `answered after ${body.durationMs} ms`);
+  assert.equal(await listening(portOf(body.stdout)), false);
+});
+
+test('a child that left the command’s process group is found and stopped too', async () => {
+  const { body } = await exec(script(escaped(true, 'setInterval(() => {}, 1000);')), 2_000);
+  assert.equal(body.exitCode, 124);
+  assert.equal(await listening(portOf(body.stdout)), false);
+});
+
+test('a process that cannot be found holds no answer back', async () => {
+  const { body } = await exec(script(escaped(false, 'process.exit(0);')), 8_000);
+  try {
+    assert.equal(body.exitCode, 0);
+    assert.equal(body.timedOut, false);
+    assert.ok(body.durationMs < 5_000, `answered after ${body.durationMs} ms`);
+  } finally {
+    process.kill(Number(/pid (\d+)/.exec(body.stdout)[1]), 'SIGKILL');
+  }
 });
