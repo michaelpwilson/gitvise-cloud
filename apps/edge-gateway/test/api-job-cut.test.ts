@@ -11,6 +11,9 @@ import { httpEnv, testEnv, uniqueId } from './support/bindings';
 
 const CUT = () => new Response('Container suddenly disconnected, try again', { status: 500 });
 const completed = () => Response.json({ status: 'completed' });
+// Fastify's `return503OnClosing`: the old container turns a call away before any of apps/api runs.
+const CLOSING = () =>
+  new Response('{"error":"Service Unavailable","message":"Service Unavailable","statusCode":503}', { status: 503, headers: { 'content-type': 'application/json' } });
 
 function world() {
   const sent: ApiJobMessage[] = [];
@@ -57,6 +60,27 @@ describe('a job the API container did not finish', () => {
     await deliver(env, message(part1, 3));
     expect(sent.map((job) => job.jobId)).toEqual([parent]);
     expect(await done(part1.jobId)).toBe('completed');
+  });
+
+  it('is delivered again when the closing container turned it away', async () => {
+    const { replies, env } = world();
+    const { part1 } = await flow(env);
+    replies.push(CLOSING);
+    const first = message(part1);
+    await deliver(env, first);
+    expect(first.retry).toHaveBeenCalledOnce();
+    expect(first.ack).not.toHaveBeenCalled();
+    expect(await done(part1.jobId)).toBeUndefined();
+  });
+
+  it('is settled as failed on a 503 problem document from apps/api', async () => {
+    const { replies, env } = world();
+    const { part1 } = await flow(env);
+    replies.push(() => Response.json({ title: 'Service Unavailable', status: 503, detail: 'The repository changed' }, { status: 503 }));
+    const first = message(part1);
+    await deliver(env, first);
+    expect(first.ack).toHaveBeenCalledOnce();
+    expect(await done(part1.jobId)).toBe('failed');
   });
 
   it('is still settled as failed when apps/api itself answered 500 on its only attempt', async () => {

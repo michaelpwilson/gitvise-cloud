@@ -13,7 +13,7 @@ import manifest from '../../../node_modules/@cloudflare/containers/package.json?
 import wrangler from '../wrangler.jsonc?raw';
 import type { GatewayEnv } from '../src/env';
 import { forwardBuildStep, recordAttempt } from '../src/swarm/api-build-handler';
-import { CONTAINER_ANSWERS } from '../src/swarm/container-answers';
+import { CONTAINER_ANSWERS, isContainerAnswer } from '../src/swarm/container-answers';
 import { isSwarmDeadLetterQueue } from '../src/swarm/swarm-queue-name';
 
 /** A build step outlasts an API container that is being replaced, without buying more model calls than before otherwise. */
@@ -71,6 +71,29 @@ describe('what a failed build step was', () => {
     } finally {
       vi.useRealTimers();
     }
+  });
+
+  it('was never taken when the closing container turned it away, whatever the order of the keys', async () => {
+    const closing = { statusCode: 503, message: 'Service Unavailable', error: 'Service Unavailable' };
+    const error = await failureOf(async () => Response.json(closing, { status: 503 }));
+    expect(error).toBeInstanceOf(ExecutorUnavailableError);
+    expect(isContainerAnswer(503, '{"error":"Service Unavailable","message":"Service Unavailable","statusCode":503}')).toBe(true);
+  });
+
+  it('knows the closing answer only as a whole, with status 503', () => {
+    const closing = { error: 'Service Unavailable', message: 'Service Unavailable', statusCode: 503 };
+    expect(isContainerAnswer(500, JSON.stringify(closing))).toBe(false);
+    for (const other of [
+      { ...closing, message: 'The repository changed' },
+      { ...closing, statusCode: 500 },
+      { ...closing, title: 'Service Unavailable' },
+      { ...closing, type: 'about:blank' },
+      { title: 'Service Unavailable', status: 503 },
+      null,
+    ]) {
+      expect(isContainerAnswer(503, JSON.stringify(other))).toBe(false);
+    }
+    expect(isContainerAnswer(503, 'Service Unavailable')).toBe(false);
   });
 
   it('is recognised by the words the installed containers library really uses', () => {
