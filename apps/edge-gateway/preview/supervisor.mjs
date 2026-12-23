@@ -1,8 +1,8 @@
 // Supervisor for one repository's default-branch preview. The gateway drives it over HTTP on port 8080:
 //   POST /workspace   the commit as a tar archive. Replaces /workspace.
-//   POST /start       {"workflowFilePath": "...", "packageScripts": false}. Reads the preview from that file and runs
-//                     it. With packageScripts, a commit whose workflow file is absent or declares no preview is started
-//                     from its package.json instead (package-preview.mjs). Replaces any run.
+//   POST /start       {"workflowFilePath": "...", "packageScripts": false}. Runs that file's preview. With
+//                     packageScripts, a commit whose workflow file is absent or declares no preview is started from its
+//                     package.json instead (package-preview.mjs). Replaces any run.
 //   GET  /ready       200 once the app answers on port 3000, 503 while it does not, 500 if the app exited.
 //   GET  /logs        the last part of the app's output.
 //   GET  /health      200 while the supervisor is up.
@@ -11,15 +11,12 @@ import { spawn } from 'node:child_process';
 import { connect } from 'node:net';
 import { createServer } from 'node:http';
 import { mkdir, readFile, rm } from 'node:fs/promises';
-import { packagePreview } from './package-preview.mjs';
+import { previewFrom } from './package-preview.mjs';
 
 const WORKSPACE = '/workspace';
 const SUPERVISOR_PORT = 8080;
 const APP_PORT = 3000;
 const LOG_MAX_CHARS = 200_000;
-const RUN_MAX_CHARS = 4_000;
-const KEYS = new Set(['image', 'run', 'preview', 'port']);
-const NO_PREVIEW = 'the workflow file has no preview';
 
 let child = undefined;
 let exitCode = undefined;
@@ -27,39 +24,6 @@ let logs = '';
 
 function appendLog(text) {
   logs = (logs + text).slice(-LOG_MAX_CHARS);
-}
-
-/** Reads the flat `key: value` workflow file. Mirrors apps/worker-ci's parser, so both runtimes read one format. */
-export function parsePreview(source) {
-  const fields = new Map();
-  for (const raw of source.split(/\r?\n/)) {
-    const line = raw.trim();
-    if (line.length === 0 || line.startsWith('#')) continue;
-    const split = line.indexOf(':');
-    if (split <= 0) return { error: 'a workflow line must be image, run, preview, or port' };
-    const key = line.slice(0, split).trim();
-    if (fields.has(key)) return { error: `workflow repeats ${key}` };
-    fields.set(key, unquote(line.slice(split + 1).trim()));
-  }
-  const extra = [...fields.keys()].filter((key) => !KEYS.has(key));
-  if (extra.length > 0 || !fields.has('image') || !fields.has('run')) {
-    return { error: 'a workflow file must set image and run, and nothing else' };
-  }
-  const preview = fields.get('preview');
-  const port = fields.get('port');
-  if (preview === undefined || port === undefined) return { error: NO_PREVIEW };
-  if (!/^[1-9]\d{0,4}$/.test(port) || Number(port) !== APP_PORT) {
-    return { error: `preview port must be ${APP_PORT}` };
-  }
-  if (preview.length === 0 || preview.length > RUN_MAX_CHARS) return { error: 'preview must be one command' };
-  return { command: preview, port: Number(port) };
-}
-
-function unquote(value) {
-  if (value.length >= 2 && (value.startsWith('"') || value.startsWith("'")) && value.endsWith(value[0])) {
-    return value.slice(1, -1);
-  }
-  return value;
 }
 
 function stopChild() {
@@ -87,14 +51,10 @@ async function unpack(request) {
   });
 }
 
-/** The preview to run: the workflow file's, or with `packageScripts` the package.json's when the file declares none. */
+/** The preview to run (package-preview.mjs): the workflow file's, or with `packageScripts` the package.json's. */
 async function previewOf(workflowFilePath, packageScripts) {
-  const source = await readFile(`${WORKSPACE}/${workflowFilePath}`, 'utf8').catch(() => undefined);
-  const declared = source === undefined ? { error: `no ${workflowFilePath} in the commit`, absent: true } : parsePreview(source);
-  const undeclared = declared.absent === true || declared.error === NO_PREVIEW;
-  if (declared.error === undefined || !packageScripts || !undeclared) return declared;
-  const manifest = await readFile(`${WORKSPACE}/package.json`, 'utf8').catch(() => undefined);
-  return manifest === undefined ? declared : packagePreview(manifest);
+  const read = (path) => readFile(`${WORKSPACE}/${path}`, 'utf8').catch(() => undefined);
+  return previewFrom({ workflow: await read(workflowFilePath), manifest: await read('package.json'), packageScripts, path: workflowFilePath });
 }
 
 async function start(workflowFilePath, packageScripts) {

@@ -9,6 +9,7 @@ import {
   requireSecret,
   signedPost,
 } from './preview-api';
+import { previewDetail } from './preview-detail';
 import { PREVIEW_APP_PORT, PREVIEW_SUPERVISOR_PORT, type PreviewStub } from './preview-container';
 import { durablePreviewUrl, openPreviewLink, type PreviewTarget } from './preview-link';
 import type { PreviewPayer, PreviewRefusal } from './preview-meter';
@@ -192,7 +193,15 @@ export async function supervisorCall(
 }
 
 /** The app itself exited, or never answered. Every other failure of a build is the preview system's own. */
-export class PreviewAppFailed extends Error {}
+export class PreviewAppFailed extends Error {
+  /** The message is ours and may be logged. `detail` holds the app's output and may not. */
+  constructor(
+    message: string,
+    readonly detail?: string,
+  ) {
+    super(message);
+  }
+}
 
 /**
  * What npm, yarn and pnpm print when the registry or the network failed them, and what any tool prints on a full disk.
@@ -235,16 +244,20 @@ export async function waitForApp(container: PreviewStub, overtaken?: () => Promi
     const text = await response.text().catch(() => '');
     const said = supervisorSaid(text);
     if (response.status === 500) {
-      const exited = `the preview exited: ${text.slice(0, 500)}`;
+      // The answer holds the app's output, so none of it goes into a message that would be logged.
+      const exited = 'the preview exited';
       const logs = typeof said?.logs === 'string' ? said.logs : '';
       if (typeof said?.exitCode !== 'number' || installFaulted(logs)) throw new Error(exited);
-      throw new PreviewAppFailed(exited);
+      const all = await appLogs(container).catch(() => '');
+      throw new PreviewAppFailed(exited, previewDetail(all || logs, said.exitCode));
     }
     if (Date.now() >= deadline) {
       const late = 'the preview did not answer in time';
       // "not started" comes from a container that was replaced while the app was being waited for.
-      if (said === undefined || said.reason === 'not started' || installFaulted(await appLogs(container))) throw new Error(late);
-      throw new PreviewAppFailed(late);
+      if (said === undefined || said.reason === 'not started') throw new Error(late);
+      const logs = await appLogs(container);
+      if (installFaulted(logs)) throw new Error(late);
+      throw new PreviewAppFailed(late, previewDetail(logs));
     }
     if (overtaken !== undefined && (await overtaken())) return;
     await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));

@@ -2,6 +2,7 @@ import { pullRequestPreviewSettings } from '../api-container';
 import type { GatewayEnv } from '../env';
 import { PULL_PREVIEW_STATE_PATH, PreviewApiError, requireSecret, signedPost } from './preview-api';
 import { PREVIEW_SUPERVISOR_PORT, type PreviewStub } from './preview-container';
+import { previewDetail } from './preview-detail';
 import { closePreviewLink, durablePreviewUrl, openPreviewLink, readPreviewLink, type PreviewTarget } from './preview-link';
 import type { PreviewPayer, PreviewRefusal } from './preview-meter';
 import { claimPreviewSlot, releasePreviewSlot } from './preview-slots';
@@ -37,7 +38,22 @@ const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
 /** The supervisor answers 422 to `/start` when the commit declares no preview and has no package.json start script. */
 const NOTHING_TO_START = /^preview \/start answered 422\b/;
-class NothingToStart extends Error {}
+class NothingToStart extends Error {
+  /** Why, in the supervisor's own words: no start script, or what is wrong with the workflow file's preview. */
+  constructor(readonly detail: string | undefined) {
+    super('the commit has nothing to start');
+  }
+}
+
+/** The `error` of the supervisor's JSON answer, out of `supervisorCall`'s message. */
+function saidWhy(message: string): string | undefined {
+  try {
+    const { error } = JSON.parse(message.slice(message.indexOf('{'))) as { error?: unknown };
+    return typeof error === 'string' ? previewDetail(error) : undefined;
+  } catch {
+    return undefined;
+  }
+}
 
 export interface PullPreviewJob {
   readonly pullRequestId: string;
@@ -96,8 +112,17 @@ type BeginReply =
 
 type StateReport =
   | { readonly phase: 'ready'; readonly commitSha: string; readonly url: string }
-  /** `final` says no further attempt follows, so apps/api does not wait for one. */
-  | { readonly phase: 'failed'; readonly commitSha: string; readonly final?: true }
+  /**
+   * `final` says no further attempt follows, so apps/api does not wait for one. `detail` is the end of a failed app's
+   * output (see preview-detail.ts), or why there was nothing to start.
+   */
+  | {
+      readonly phase: 'failed';
+      readonly commitSha: string;
+      readonly final?: true;
+      readonly reason?: 'nothing-to-start';
+      readonly detail?: string;
+    }
   /** `unavailable` is a fault of the preview system, which says nothing about the app. */
   | { readonly phase: 'refused'; readonly commitSha: string; readonly reason: PreviewRefusal | 'unavailable' };
 
@@ -215,16 +240,22 @@ export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob
       new TextEncoder().encode(JSON.stringify({ workflowFilePath: begin.workflowFilePath, packageScripts: true })),
       'application/json',
     ).catch((error: unknown) => {
-      throw NOTHING_TO_START.test(error instanceof Error ? error.message : '') ? new NothingToStart() : error;
+      const message = error instanceof Error ? error.message : '';
+      throw NOTHING_TO_START.test(message) ? new NothingToStart(saidWhy(message)) : error;
     });
     await waitForApp(container, overtaken);
   } catch (error: unknown) {
     if (!(await overtaken().catch(() => false))) {
       const state: StateReport =
         error instanceof PreviewAppFailed
-          ? { phase: 'failed', commitSha: begin.commitSha, final: true }
+          ? { phase: 'failed', commitSha: begin.commitSha, final: true, ...(error.detail === undefined ? {} : { detail: error.detail }) }
           : error instanceof NothingToStart
-            ? { phase: 'failed', commitSha: begin.commitSha }
+            ? {
+                phase: 'failed',
+                commitSha: begin.commitSha,
+                reason: 'nothing-to-start',
+                ...(error.detail === undefined ? {} : { detail: error.detail }),
+              }
             : { phase: 'refused', commitSha: begin.commitSha, reason: 'unavailable' };
       // Nothing is served from a build that failed, so its container must not keep running, or keep being charged.
       await container.endRun('failed').catch(() => undefined);
@@ -302,13 +333,22 @@ async function reportAgain(env: GatewayEnv, pullRequestId: string, state: StateR
 async function report(env: GatewayEnv, pullRequestId: string, state: StateReport): Promise<{ stored?: boolean; reason?: string }> {
   const send = async (body: StateReport) =>
     (await signedPost(env, STATE_PATH, { pullRequestId, ...body })) as { stored?: boolean; reason?: string };
-  try {
-    return await send(state);
-  } catch (error: unknown) {
-    // A deploy runs an older apps/api beside this gateway for some minutes. It rejects the field and the reason it does
-    // not know, so it is told what it does know: the preview failed.
-    const newer = (state.phase === 'failed' && state.final === true) || (state.phase === 'refused' && state.reason === 'unavailable');
-    if (!newer || !(error instanceof PreviewApiError) || error.status !== 400) throw error;
-    return send({ phase: 'failed', commitSha: state.commitSha });
+  // A deploy runs an older apps/api beside this gateway for some minutes. It rejects what it does not know, so it is
+  // told what it does: first without the detail, then without the new reason, then, for a release older still, that
+  // the preview failed and no more.
+  const forms: StateReport[] = [state];
+  if (state.phase === 'failed') {
+    const { detail, reason, ...known } = state;
+    if (detail !== undefined && reason !== undefined) forms.push({ ...known, reason });
+    if (detail !== undefined && known.final === true) forms.push(known);
+  }
+  const bare = state.phase !== 'ready' && (state.phase === 'refused' ? state.reason === 'unavailable' : state.final === true || state.reason !== undefined);
+  if (bare) forms.push({ phase: 'failed', commitSha: state.commitSha });
+  for (let i = 0; ; i += 1) {
+    try {
+      return await send(forms[i]!);
+    } catch (error: unknown) {
+      if (i + 1 >= forms.length || !(error instanceof PreviewApiError) || error.status !== 400) throw error;
+    }
   }
 }

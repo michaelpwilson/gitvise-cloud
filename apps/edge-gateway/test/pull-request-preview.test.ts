@@ -129,6 +129,8 @@ class FakePreviewContainer {
     this.status = 'stopped';
   }
   ready: () => Response = () => Response.json({ ready: true });
+  /** What the supervisor's `/logs` answers. */
+  logs = '';
   app: (call: SupervisorCall) => Response = () => new Response('<h1>preview</h1>', { headers: { 'content-type': 'text/html' } });
   beforeReady: (() => void | Promise<void>) | undefined;
 
@@ -156,6 +158,7 @@ class FakePreviewContainer {
       await this.beforeReady?.();
       return this.ready();
     }
+    if (url.pathname === '/logs') return new Response(this.logs);
     return Response.json({ ok: true });
   }
 
@@ -285,8 +288,10 @@ describe('runPullRequestPreview', () => {
     const w = world();
     const pullRequestId = crypto.randomUUID();
     w.container(pullRequestId).ready = () => Response.json({ ready: false, exitCode: 1, logs: 'npm ERR! missing script: start' }, { status: 500 });
+    w.container(pullRequestId).logs = '> app@1.0.0 start\n\u001b[31mnpm ERR! missing script: start\u001b[0m\n';
     await expect(runPullRequestPreview(w.env, { pullRequestId })).resolves.toBeUndefined();
-    expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true }]);
+    const detail = '> app@1.0.0 start\nnpm ERR! missing script: start\nexit code 1';
+    expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true, detail }]);
   });
 
   it('reports a fault of the preview system as refused, not as a failed app, and still asks for a retry', async () => {
@@ -320,7 +325,7 @@ describe('runPullRequestPreview', () => {
     await deliverApiJobs({ messages: [start] } as unknown as MessageBatch<ApiJobMessage>, w.env);
     expect(start.ack).toHaveBeenCalled();
     expect(start.retry).not.toHaveBeenCalled();
-    expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true }]);
+    expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true, detail: 'exit code 1' }]);
   });
 
   const exit = (logs: string) => () => Response.json({ ready: false, exitCode: 1, logs }, { status: 500 });
@@ -355,7 +360,8 @@ describe('runPullRequestPreview', () => {
       const pullRequestId = crypto.randomUUID();
       w.container(pullRequestId).ready = exit(logs);
       await runPullRequestPreview(w.env, { pullRequestId });
-      expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true }]);
+      // The supervisor's `/logs` had nothing, so the end of what `/ready` said is used.
+      expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true, detail: `${logs}\nexit code 1` }]);
     }
   });
 
@@ -366,7 +372,7 @@ describe('runPullRequestPreview', () => {
     const appFailed = { phase: 'failed', final: true };
     const ours = { phase: 'refused', reason: 'unavailable' };
     for (const [reason, logs, said] of [
-      ['no answer yet', 'ready in 300 ms on port 4000', appFailed],
+      ['no answer yet', 'ready in 300 ms on port 4000', { ...appFailed, detail: 'ready in 300 ms on port 4000' }],
       ['no answer yet', 'npm error code ETIMEDOUT\nnpm error network', ours],
       // The container restarted, and its new supervisor was never told to start anything.
       ['not started', '', ours],
@@ -412,7 +418,7 @@ describe('runPullRequestPreview', () => {
       const took = performance.now() - began;
       clock.mockRestore();
       expect(took, `${logs.slice(0, 20)} took ${took} ms`).toBeLessThan(500);
-      expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true }]);
+      expect(reports(w)).toMatchObject([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true }]);
     }
   }, 120_000);
 
@@ -423,36 +429,62 @@ describe('runPullRequestPreview', () => {
       const pullRequestId = crypto.randomUUID();
       w.container(pullRequestId).ready = () => Response.json({ ready: false, exitCode: 1 }, { status: 500 });
       await expect(runPullRequestPreview(w.env, { pullRequestId })).resolves.toBeUndefined();
-      expect(reports(w)).toEqual(Array(sent).fill({ pullRequestId, commitSha: HEAD, phase: 'failed', final: true }));
+      expect(reports(w)).toEqual(Array(sent).fill({ pullRequestId, commitSha: HEAD, phase: 'failed', final: true, detail: 'exit code 1' }));
       expect(w.container(pullRequestId).control().filter((call) => call === 'POST /start')).toHaveLength(1);
       expect(w.container(pullRequestId).ended).toEqual(['failed']);
     }
   });
 
-  it('sends a report again in the old form to an apps/api that does not know the new fields or reasons', async () => {
-    // What the release before this one accepts: `failed` with no more than the commit.
+  it('sends a report again in an older form to an apps/api that does not know the new fields or reasons', async () => {
+    const no = () => Response.json({ title: 'Preview state did not match the contract' }, { status: 400 });
+    // The release before this one knows `final` and `unavailable`, and neither `detail` nor `nothing-to-start`.
+    const last = (report: Record<string, unknown>) =>
+      report['detail'] !== undefined || report['reason'] === 'nothing-to-start' ? no() : { stored: true };
+    // The one before that takes `failed` with no more than the commit.
     const older = (report: Record<string, unknown>) =>
-      report['final'] !== undefined || report['reason'] === 'unavailable' ? Response.json({ title: 'A preview state needs a phase' }, { status: 400 }) : { stored: true };
+      report['final'] !== undefined || report['reason'] !== undefined || report['detail'] !== undefined ? no() : { stored: true };
     const exited = (container: ReturnType<World['container']>) => {
       container.ready = () => Response.json({ ready: false, exitCode: 1 }, { status: 500 });
     };
     const noContainer = (container: ReturnType<World['container']>) => {
       container.startAndWaitForPorts = async () => Promise.reject(new Error('there is no container instance available'));
     };
-    for (const [breakIt, first, retried] of [
-      [exited, { phase: 'failed', final: true }, false],
-      [noContainer, { phase: 'refused', reason: 'unavailable' }, true],
+    const nothing = (container: ReturnType<World['container']>) => {
+      const original = container.containerFetch.bind(container);
+      container.containerFetch = async (request, port) =>
+        new URL(request.url).pathname === '/start' ? Response.json({ error: 'package.json has no start script' }, { status: 422 }) : original(request, port);
+    };
+    const appFailed = { phase: 'failed', final: true, detail: 'exit code 1' };
+    const bare = { phase: 'failed' };
+    const said = 'package.json has no start script';
+    for (const [state, breakIt, sent, retried] of [
+      [last, exited, [appFailed, { phase: 'failed', final: true }], false],
+      [older, exited, [appFailed, { phase: 'failed', final: true }, bare], false],
+      [last, nothing, [{ phase: 'failed', reason: 'nothing-to-start', detail: said }, { phase: 'failed', reason: 'nothing-to-start' }, bare], false],
+      [older, noContainer, [{ phase: 'refused', reason: 'unavailable' }, bare], true],
     ] as const) {
-      const w = world({ state: older });
+      const w = world({ state });
       const pullRequestId = crypto.randomUUID();
       breakIt(w.container(pullRequestId));
       const run = runPullRequestPreview(w.env, { pullRequestId });
       await (retried ? expect(run).rejects.toThrow() : expect(run).resolves.toBeUndefined());
-      expect(reports(w)).toEqual([
-        { pullRequestId, commitSha: HEAD, ...first },
-        { pullRequestId, commitSha: HEAD, phase: 'failed' },
-      ]);
+      expect(reports(w)).toEqual(sent.map((report) => ({ pullRequestId, commitSha: HEAD, ...report })));
     }
+  });
+
+  it('writes none of the app’s output to its own logs, also when the build will be tried again', async () => {
+    const lines: string[] = [];
+    const spies = (['log', 'warn', 'error'] as const).map((level) => vi.spyOn(console, level).mockImplementation((...said) => void lines.push(said.join(' '))));
+    for (const logs of ['app-output-marker', 'npm error code ECONNRESET app-output-marker']) {
+      const w = world();
+      const pullRequestId = crypto.randomUUID();
+      w.container(pullRequestId).ready = exit(logs);
+      w.container(pullRequestId).logs = logs;
+      const start = message({ queue: 'ci-jobs', jobName: 'pull-request-preview-start', jobId: uniqueId('pr-log'), data: { pullRequestId }, maxAttempts: 5 }, 1);
+      await deliverApiJobs({ messages: [start] } as unknown as MessageBatch<ApiJobMessage>, w.env);
+    }
+    spies.forEach((spy) => spy.mockRestore());
+    expect(lines.join('\n')).not.toContain('app-output-marker');
   });
 
   it('does not send a report again when apps/api refuses it for another reason', async () => {
@@ -472,7 +504,8 @@ describe('runPullRequestPreview', () => {
       new URL(request.url).pathname === '/start' ? Response.json({ error: 'package.json has no start script' }, { status: 422 }) : original(request, port);
     // The same commit would fail the same way, so the job settles instead of running five times.
     await expect(runPullRequestPreview(w.env, { pullRequestId })).resolves.toBeUndefined();
-    expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed' }]);
+    const detail = 'package.json has no start script';
+    expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', reason: 'nothing-to-start', detail }]);
   });
 
   it('starts no container when apps/api says there is nothing to run', async () => {

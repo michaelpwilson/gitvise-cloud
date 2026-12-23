@@ -16,7 +16,7 @@
     "db:migrate:local": "wrangler d1 migrations apply gitvise --local",
     "db:migrate:remote": "node scripts/d1-deploy.mjs --migrate-only",
     "db:check": "node scripts/d1-deploy.mjs --check-only",
-    "test": "vitest run && node --test scripts/install-argv.test.mjs scripts/install-stage.test.mjs"
+    "test": "vitest run && node --test scripts/install-argv.test.mjs scripts/install-stage.test.mjs preview/package-preview.test.mjs"
   },
   "dependencies": {
     "@cloudflare/containers": "^0.3.7",
