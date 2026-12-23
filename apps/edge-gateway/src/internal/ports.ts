@@ -42,7 +42,7 @@ import {
   objectBody,
   presenceOf,
   roomRef,
-  stringField,
+  stringField, principalOf,
 } from './validate';
 
 /**
@@ -110,10 +110,7 @@ portRoutes.post('/ports/inference/stream', async (c) => {
   const { metered } = createEdgeServices(c.env);
   const events = await metered.open(
     request,
-    {
-      orgId: request.billing.organizationId,
-      userId: request.billing.userId,
-    },
+    principalOf(request.billing),
     { wallet: 'meter', ...(request.billing.charge === undefined ? {} : { charge: request.billing.charge }) },
   );
   return ndjsonResponse(events);
@@ -124,10 +121,7 @@ portRoutes.post('/ports/inference/embed', async (c) => {
   const { metered } = createEdgeServices(c.env);
   const vectors = await metered.embed(
     request,
-    {
-      orgId: request.billing.organizationId,
-      userId: request.billing.userId,
-    },
+    principalOf(request.billing),
     { wallet: 'meter' },
   );
   return c.json({ vectors });

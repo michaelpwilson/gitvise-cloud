@@ -11,6 +11,7 @@ import {
 import { NonRetryableTaskError, type SwarmTaskHandler, type SwarmTaskMessage } from '@galelight/adapter-cloudflare';
 import { SANDBOX_CAPACITY, SANDBOX_IMAGE, type EdgeServices } from '../composition';
 import { UsageCreditsRefusal } from '@galelight/usage-credits';
+import { unscopeId } from '../tenancy';
 import { commitPatch } from './commit-patch';
 import { childFlowFor, MAX_PATCH_CHARS, parsePlanText, PLAN_SCHEMA, rejectInvalidFlow, validatePlan } from './plan-dag';
 
@@ -67,7 +68,7 @@ export function createBaselineHandlers(services: HandlerServices): Record<string
       // core's orchestrator, which rejects a cyclic plan before anything is queued.
       const plan = validatePlan(parsePlanText(reply));
       const spec = await childFlowFor(
-        { parentFlowId: task.flowId, parentTaskId: task.taskId, orgId, repoId, commitHash },
+        { parentFlowId: task.flowId, parentTaskId: task.taskId, orgId, repoId, commitHash, memberUserId: member(task) },
         plan,
       );
       try {
@@ -150,6 +151,18 @@ export function createBaselineHandlers(services: HandlerServices): Record<string
   };
 }
 
+/** Who submitted the flow this step belongs to, or nobody. */
+function member(task: SwarmTaskMessage): string | null {
+  const value = task.input['memberUserId'];
+  return typeof value === 'string' ? value : null;
+}
+
+/** The step's repository, without the prefix a submitted flow's ids carry. */
+function repository(task: SwarmTaskMessage, orgId: string): string | null {
+  const value = task.input['repoId'];
+  return typeof value === 'string' ? unscopeId(orgId, value) : null;
+}
+
 /**
  * Runs a metered completion and returns the full text.
  *
@@ -184,7 +197,8 @@ async function complete(
   try {
     stream = await services.metered.open(
       request,
-      { orgId, userId: `swarm:${task.flowId}` },
+      // Usage rows name the flow. The charge names who submitted it and the repository, which spend caps count.
+      { orgId, userId: `swarm:${task.flowId}`, capUserId: member(task), repoId: repository(task, orgId) },
       { wallet: 'meter', charge: { key: `${task.flowId}:${task.taskId}`, type: 'swarm_step', part: 0 } },
     );
   } catch (error) {

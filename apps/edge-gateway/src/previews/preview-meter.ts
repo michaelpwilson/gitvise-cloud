@@ -50,6 +50,8 @@ export interface PreviewRunStart {
   readonly payer: PreviewPayer;
   /** The PreviewContainer's name. It is the `container_id` in the charge's idempotency key. */
   readonly container: string;
+  /** Whose spend cap the runtime counts against. Absent or null: nobody's. */
+  readonly memberUserId?: string | null | undefined;
 }
 
 export interface PreviewRunState extends PreviewRunStart {
@@ -90,7 +92,10 @@ export interface PreviewMeterPorts {
   releaseSlot(container: string): Promise<void>;
 }
 
-export type BeginRun = { readonly ok: true } | { readonly ok: false; readonly reason: PreviewRefusal };
+export type BeginRun =
+  | { readonly ok: true }
+  /** `ended`: a preview that was running has been ended, so its container must be removed. */
+  | { readonly ok: false; readonly reason: PreviewRefusal; readonly ended?: true };
 export interface TickVerdict {
   readonly active: boolean;
   /** Set when the preview must stop now. */
@@ -144,14 +149,29 @@ export class PreviewMeter {
 
   /**
    * Called before a build starts the container. A preview that is already running keeps its run: the new build only
-   * restarts its sixty minutes. Otherwise a new run begins, and with credits enforced its first ten minutes are held;
+   * restarts its sixty minutes, and if it is another member's, the run goes on under their cap, or ends. Otherwise a new run begins, and with credits enforced its first ten minutes are held;
    * a balance or spend cap that cannot cover them refuses the preview, and nothing is started.
    */
   async begin(start: PreviewRunStart): Promise<BeginRun> {
     const now = this.ports.now();
     const running = this.active();
     if (running !== undefined) {
-      this.ports.save({ ...running, lifetimeFrom: now, lastVisitorAt: now });
+      const member = start.memberUserId ?? null;
+      let state = running;
+      if ((running.memberUserId ?? null) !== member && this.ports.credits !== undefined && running.walletId !== null) {
+        // The time so far is the old member's. Their hold is let go before the new member's is asked for.
+        state = await this.settle(running, now, null);
+        if (state.holdId !== null) await this.ports.credits.releaseHold(state.holdId);
+        state = { ...state, memberUserId: member, holdId: null };
+        const held = await this.reserve(state, running.walletId, now);
+        if (typeof held !== 'string') {
+          this.ports.save(state);
+          await this.end('out-of-credits');
+          return { ok: false, reason: held.refused, ended: true };
+        }
+        state = { ...state, holdId: held };
+      }
+      this.ports.save({ ...state, memberUserId: member, lifetimeFrom: now, lastVisitorAt: now });
       return { ok: true };
     }
     let walletId: string | null = null;
@@ -246,7 +266,7 @@ export class PreviewMeter {
     try {
       const hold = await this.ports.credits?.reserveBalanceHold({
         walletId,
-        userId: null,
+        userId: run.memberUserId ?? null,
         repoId: run.repoId,
         estimatedMicro: holdEstimateMicro(),
         idempotencyKey: `hold:preview:${run.container}:${now}`,
@@ -290,7 +310,7 @@ export class PreviewMeter {
     if (charge && this.ports.credits !== undefined && state.walletId !== null) {
       await this.ports.credits.settleCharge({
         walletId: state.walletId,
-        userId: null,
+        userId: state.memberUserId ?? null,
         repoId: state.repoId,
         type: 'preview_charge',
         rawCostMicro: parts.rawCostMicro,

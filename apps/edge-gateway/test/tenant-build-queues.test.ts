@@ -60,6 +60,7 @@ describe("a tenant's flow and the build queues", () => {
       command: ['true'],
       orgId: account.orgId,
       repoId: `${account.orgId}:api`,
+      memberUserId: account.userId,
     });
   });
 

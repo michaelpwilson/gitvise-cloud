@@ -181,3 +181,27 @@ describe('plan-dag', () => {
     expect(queue.flows).toHaveLength(1);
   });
 });
+
+describe('who a plan step is charged to', () => {
+  it('is the submitter, in the repository itself, and the child flow keeps them', async () => {
+    const orgId = await fundedOrg();
+    const queue = new RecordingQueue();
+    const opened: unknown[] = [];
+    const inner = modelReplying(JSON.stringify({ steps: [{ ...VALID_PLAN.steps[0], payload: VALID_PLAN.steps[0]!.payload }] }));
+    const metered = new MeteredInferenceDecorator({ inner, externalFallbackConfigured: false, describeModel: () => 'test-model' });
+    const open = metered.open.bind(metered);
+    metered.open = (request, principal, options) => {
+      opened.push(principal);
+      return open(request, principal, options);
+    };
+    const task = planTask(orgId);
+
+    await createBaselineHandlers({ metered, swarmQueue: queue.port } as unknown as HandlerServices)['plan-dag']!({
+      ...task,
+      input: { ...task.input, memberUserId: 'ada' },
+    });
+
+    expect(opened).toEqual([{ orgId, userId: `swarm:${task.flowId}`, capUserId: 'ada', repoId: 'app' }]);
+    expect(queue.flows[0]!.tasks[0]!.input['memberUserId']).toBe('ada');
+  });
+});

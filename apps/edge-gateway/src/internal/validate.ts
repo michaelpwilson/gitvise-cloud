@@ -1,3 +1,4 @@
+import type { InferencePrincipal } from '../billing/metered-inference';
 import { isSquadMember, type SquadMemberId } from '@galelight/flow/agent-config';
 import {
   GalelightError,
@@ -123,6 +124,9 @@ export type MeteredEmbeddingRequest = InferenceEmbeddingRequest & { readonly bil
 export interface Billing {
   readonly organizationId: string;
   readonly userId: string;
+  readonly repositoryId?: string;
+  /** Whose spend cap the call counts against. Null when nobody asked for it; absent from an older apps/api. */
+  readonly memberUserId?: string | null;
   /** What the call is charged as in Usage Credits. Left out, the call is a prompt keyed by its request id. */
   readonly charge?: PromptCharge;
 }
@@ -175,12 +179,26 @@ export function embeddingRequestOf(value: unknown): MeteredEmbeddingRequest {
   };
 }
 
+/** Who a model call is for, as the meter takes it. */
+export function principalOf(billing: Billing): InferencePrincipal {
+  return {
+    orgId: billing.organizationId,
+    userId: billing.userId,
+    ...(billing.memberUserId === undefined ? {} : { capUserId: billing.memberUserId }),
+    ...(billing.repositoryId === undefined ? {} : { repoId: billing.repositoryId }),
+  };
+}
+
 export function billingOf(value: unknown, readCharge = false): Billing {
   const billing = objectBody(value, 'billing');
   const charge = readCharge ? chargeOf(billing['charge']) : undefined;
   return {
     organizationId: stringField(billing['organizationId'], 'billing.organizationId', 128),
     userId: stringField(billing['userId'], 'billing.userId', 128),
+    ...(billing['repositoryId'] === undefined ? {} : { repositoryId: stringField(billing['repositoryId'], 'billing.repositoryId', 128) }),
+    ...(billing['memberUserId'] === undefined
+      ? {}
+      : { memberUserId: billing['memberUserId'] === null ? null : stringField(billing['memberUserId'], 'billing.memberUserId', 128) }),
     ...(charge === undefined ? {} : { charge }),
   };
 }

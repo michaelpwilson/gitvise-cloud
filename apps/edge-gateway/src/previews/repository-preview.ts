@@ -39,18 +39,20 @@ export interface PreviewJob {
   readonly previewId: string;
   readonly commitSha: string;
   readonly workflowFilePath: string;
+  /** Who asked for this build, whose spend cap it counts against. */
+  readonly memberUserId?: string;
 }
 
 /** The job's data, checked. Anything else is a job nothing can run, so the caller drops it. */
 export function previewJobOf(data: unknown): PreviewJob | undefined {
   if (typeof data !== 'object' || data === null) return undefined;
   const record = data as Record<string, unknown>;
-  const { repoId, previewId, commitSha, workflowFilePath } = record;
+  const { repoId, previewId, commitSha, workflowFilePath, memberUserId } = record;
   if (typeof repoId !== 'string' || !UUID.test(repoId)) return undefined;
   if (typeof previewId !== 'string' || !UUID.test(previewId)) return undefined;
   if (typeof commitSha !== 'string' || !SHA.test(commitSha)) return undefined;
   if (typeof workflowFilePath !== 'string' || workflowFilePath.length === 0) return undefined;
-  return { repoId, previewId, commitSha, workflowFilePath };
+  return { repoId, previewId, commitSha, workflowFilePath, ...(typeof memberUserId === 'string' && memberUserId !== '' ? { memberUserId } : {}) };
 }
 
 /**
@@ -120,7 +122,14 @@ export async function runRepositoryPreview(env: GatewayEnv, job: PreviewJob): Pr
     await reportState(env, job.repoId, { port: null, phase: 'failed', reason: 'limit-reached' });
     return;
   }
-  const admitted = await container.beginRun({ kind: 'repo', targetId: target.id, repoId: job.repoId, payer, container: job.previewId });
+  const admitted = await container.beginRun({
+    kind: 'repo',
+    targetId: target.id,
+    repoId: job.repoId,
+    payer,
+    container: job.previewId,
+    ...(job.memberUserId === undefined ? {} : { memberUserId: job.memberUserId }),
+  });
   if (!admitted.ok) {
     await releasePreviewSlot(env.D1, job.previewId);
     await reportState(env, job.repoId, { port: null, phase: 'failed', reason: admitted.reason });

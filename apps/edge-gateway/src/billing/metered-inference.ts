@@ -22,6 +22,10 @@ const EMBEDDING_BILLING_TIER: InferenceTier = 'fast-3b';
 export interface InferencePrincipal {
   readonly orgId: string;
   readonly userId: string;
+  /** The repository the call is about. */
+  readonly repoId?: string | null;
+  /** Whose spend cap it counts against: null for nobody. Left out, it is `userId`. */
+  readonly capUserId?: string | null;
 }
 
 export interface MeterOptions {
@@ -117,6 +121,8 @@ export class MeteredInferenceDecorator {
     const creditHold = await this.options.credits?.reserve({
       orgId: principal.orgId,
       userId: principal.userId,
+      capUserId: principal.capUserId,
+      repoId: principal.repoId,
       requestId,
       model,
       tier: request.tier,
@@ -161,6 +167,8 @@ export class MeteredInferenceDecorator {
       const creditHold = await this.options.credits?.reserve({
         orgId: principal.orgId,
         userId: principal.userId,
+        capUserId: principal.capUserId,
+        repoId: principal.repoId,
         requestId: attemptId,
         model: attempt.model,
         rates: attempt.rates,
@@ -200,6 +208,8 @@ export class MeteredInferenceDecorator {
     const creditHold = await this.options.credits?.reserve({
       orgId: principal.orgId,
       userId: principal.userId,
+      capUserId: principal.capUserId,
+      repoId: principal.repoId,
       requestId,
       model,
       tier: 'embedding',

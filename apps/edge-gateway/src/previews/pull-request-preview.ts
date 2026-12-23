@@ -41,14 +41,16 @@ class NothingToStart extends Error {}
 
 export interface PullPreviewJob {
   readonly pullRequestId: string;
+  /** Who asked for this build, whose spend cap it counts against. */
+  readonly memberUserId?: string;
 }
 
 /** The job's data, checked. Anything else is a job nothing can run, so the caller drops it. */
 export function pullPreviewJobOf(data: unknown): PullPreviewJob | undefined {
   if (typeof data !== 'object' || data === null) return undefined;
-  const { pullRequestId } = data as Record<string, unknown>;
+  const { pullRequestId, memberUserId } = data as Record<string, unknown>;
   if (typeof pullRequestId !== 'string' || !UUID.test(pullRequestId)) return undefined;
-  return { pullRequestId };
+  return { pullRequestId, ...(typeof memberUserId === 'string' && memberUserId !== '' ? { memberUserId } : {}) };
 }
 
 /** The PreviewContainer of one pull request. The prefix keeps it apart from a repository's preview id. */
@@ -186,7 +188,14 @@ export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob
     await refuse('limit-reached');
     return;
   }
-  const admitted = await container.beginRun({ kind: 'pull', targetId: target.id, repoId: begin.repoId, payer, container: name });
+  const admitted = await container.beginRun({
+    kind: 'pull',
+    targetId: target.id,
+    repoId: begin.repoId,
+    payer,
+    container: name,
+    ...(job.memberUserId === undefined ? {} : { memberUserId: job.memberUserId }),
+  });
   if (!admitted.ok) {
     await releasePreviewSlot(env.D1, name);
     await refuse(admitted.reason);

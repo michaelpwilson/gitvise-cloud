@@ -242,3 +242,54 @@ describe('preview slots', () => {
     expect(await testEnv.D1.prepare('SELECT 1 FROM preview_slots WHERE container = ?').bind(r.start.container).first()).toBeNull();
   });
 });
+
+describe('a preview and spend caps', () => {
+  const capMember = async (r: Rig, userId: string) => {
+    const credits = createUsageCreditsStore(testEnv.D1);
+    const wallet = await credits.ensureWallet('org', r.start.payer.id);
+    await credits.setCap(wallet.id, { userId, repoId: null }, 1);
+  };
+  const charged = async (r: Rig) =>
+    (
+      await testEnv.D1.prepare(
+        "SELECT l.user_id AS userId FROM ledger_entries l JOIN wallets w ON w.id = l.wallet_id WHERE w.owner_id = ?1 AND l.type = 'preview_charge' ORDER BY l.created_at",
+      )
+        .bind(r.start.payer.id)
+        .all<{ userId: string | null }>()
+    ).results.map((row) => row.userId);
+
+  it('is refused to the capped member, and not to another or to nobody', async () => {
+    for (const [memberUserId, ok] of [['ada', false], ['bob', true], [undefined, true]] as const) {
+      const r = await rig({ enforced: true, depositMicro: 5_000_000 });
+      await capMember(r, 'ada');
+      expect(await r.meter.begin({ ...r.start, memberUserId })).toEqual(ok ? { ok: true } : { ok: false, reason: 'spend-cap' });
+    }
+  });
+
+  it('taken over by another member is settled under the old one and goes on under the new', async () => {
+    const r = await rig({ enforced: true, depositMicro: 5_000_000 });
+    await r.meter.begin({ ...r.start, memberUserId: 'ada' });
+    r.clock.now += 2 * MINUTE;
+    expect(await r.meter.begin({ ...r.start, memberUserId: 'bob' })).toEqual({ ok: true });
+    expect(await charged(r)).toEqual(['ada']);
+    expect((await r.wallet())?.held_micro).toBe(2 * FIVE_MINUTES_MICRO);
+
+    r.clock.now += MINUTE;
+    await r.meter.end('closed');
+    expect(await charged(r)).toEqual(['ada', 'bob']);
+    expect((await r.wallet())?.held_micro).toBe(0);
+  });
+
+  it('ends as at a reached cap when the new member is refused, and charges the old one no more', async () => {
+    const r = await rig({ enforced: true, depositMicro: 5_000_000 });
+    await capMember(r, 'bob');
+    await r.meter.begin({ ...r.start, memberUserId: 'ada' });
+    r.clock.now += 2 * MINUTE;
+    expect(await r.meter.begin({ ...r.start, memberUserId: 'bob' })).toEqual({ ok: false, reason: 'spend-cap', ended: true });
+    expect(r.state()).toMatchObject({ endReason: 'out-of-credits', holdId: null });
+    r.clock.now += MINUTE;
+    await r.meter.end('stopped');
+    expect(await charged(r)).toEqual(['ada']);
+    expect((await r.wallet())?.held_micro).toBe(0);
+  });
+});

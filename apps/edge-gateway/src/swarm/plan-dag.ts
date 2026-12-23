@@ -157,6 +157,8 @@ export interface ChildFlowContext {
   readonly orgId: string;
   readonly repoId: string;
   readonly commitHash: string;
+  /** Who submitted the parent flow, or null. */
+  readonly memberUserId: string | null;
 }
 
 /**
@@ -167,6 +169,7 @@ export async function childFlowFor(context: ChildFlowContext, plan: PlanDocument
   const flowId = `plan-${(await sha256Hex(`${context.parentFlowId}:${context.parentTaskId}`)).slice(0, 40)}`;
   const tasks = plan.steps.map((step) => {
     const input: Record<string, JsonValue> = { ...step.payload, orgId: context.orgId, repoId: context.repoId };
+    if (context.memberUserId !== null) input['memberUserId'] = context.memberUserId;
     if (step.type !== 'debate-critique') input['commitHash'] = context.commitHash;
     return { taskId: step.id, queue: step.type, dependsOn: [...step.dependsOn], input };
   });

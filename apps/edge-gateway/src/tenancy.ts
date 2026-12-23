@@ -26,14 +26,14 @@ export function unscopeId(orgId: string, stored: string): string {
 }
 
 /**
- * Re-keys a tenant's flow for one org. Every task's input is overwritten with the caller's org and the scoped repo.
- * Any `orgId` or `repoId` the caller sent is discarded, because the handlers bill and act on these fields.
+ * Re-keys a tenant's flow for one org. Every task's input is overwritten with the caller's org, the scoped repo and
+ * the caller, whose spend cap the steps count against. Any such field the caller sent is discarded, because the handlers bill and act on these fields.
  *
  * A step on a build queue is refused, and any `repositoryId` is discarded: the gateway signs build steps and
  * apps/api takes `input.repositoryId` as already checked. apps/api submits its own flows on the signed internal
  * route, which does not come through here.
  */
-export function scopeFlowSpec(orgId: string, body: unknown): SwarmFlowSpec {
+export function scopeFlowSpec(orgId: string, body: unknown, submitterId: string): SwarmFlowSpec {
   if (typeof body !== 'object' || body === null) throw new GalelightError('INVALID_REQUEST', 'body must be a JSON object');
   const spec = body as { flowId?: unknown; repoId?: unknown; tasks?: unknown; specHash?: unknown };
   if (!Array.isArray(spec.tasks)) throw new GalelightError('INVALID_REQUEST', 'tasks must be an array');
@@ -53,6 +53,7 @@ export function scopeFlowSpec(orgId: string, body: unknown): SwarmFlowSpec {
       ...sent,
       orgId,
       repoId,
+      memberUserId: submitterId,
     };
     return {
       taskId: task.taskId as string,

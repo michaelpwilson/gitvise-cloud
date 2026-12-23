@@ -92,7 +92,9 @@ export interface ReportedUsage {
 export interface PromptHold {
   readonly holdId: string;
   readonly walletId: string;
-  readonly userId: string;
+  /** The member and repository the hold and the charge are written with, which spend caps count. */
+  readonly userId: string | null;
+  readonly repoId: string | null;
   readonly requestId: string;
   readonly model: string;
   readonly tier: string;
@@ -103,6 +105,8 @@ export interface PromptHold {
 export interface ReservePromptInput {
   readonly orgId: string;
   readonly userId: string;
+  readonly capUserId?: string | null | undefined;
+  readonly repoId?: string | null | undefined;
   readonly requestId: string;
   readonly model: string;
   readonly tier: string;
@@ -136,10 +140,12 @@ export class PromptCredits {
       throw new GalelightError('TIER_UNAVAILABLE', `model ${input.model} has no Usage Credits rate, so it cannot be charged`);
     }
     const wallet = await this.store.ensureWallet('org', input.orgId);
+    const userId = input.capUserId === undefined ? input.userId : input.capUserId;
+    const repoId = input.repoId ?? null;
     const hold = await this.store.reserveBalanceHold({
       walletId: wallet.id,
-      userId: input.userId,
-      repoId: null,
+      userId,
+      repoId,
       estimatedMicro: promptHoldEstimateMicro({
         inputTokens: input.inputTokens,
         maxOutputTokens: input.maxOutputTokens,
@@ -156,7 +162,8 @@ export class PromptCredits {
     return {
       holdId: hold.holdId,
       walletId: wallet.id,
-      userId: input.userId,
+      userId,
+      repoId,
       requestId: input.requestId,
       model: input.model,
       tier: input.tier,
@@ -176,7 +183,7 @@ export class PromptCredits {
         await this.store.settleCharge({
           walletId: hold.walletId,
           userId: hold.userId,
-          repoId: null,
+          repoId: hold.repoId,
           type: hold.charge.type,
           rawCostMicro: 0,
           markupMicro: 0,
@@ -198,7 +205,7 @@ export class PromptCredits {
       await this.store.settleCharge({
         walletId: hold.walletId,
         userId: hold.userId,
-        repoId: null,
+        repoId: hold.repoId,
         type: hold.charge.type,
         rawCostMicro: parts.rawCostMicro,
         markupMicro: parts.markupMicro,

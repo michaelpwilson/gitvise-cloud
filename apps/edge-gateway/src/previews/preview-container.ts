@@ -73,6 +73,7 @@ export class PreviewContainer extends Container<GatewayEnv> {
   async beginRun(start: PreviewRunStart): Promise<BeginRun> {
     const outcome = await this.meter().begin(start);
     if (outcome.ok) await this.schedule(TICK_SECONDS, 'tick');
+    else if (outcome.ended === true) await this.destroy();
     return outcome;
   }
 

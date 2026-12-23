@@ -243,9 +243,9 @@ app.delete('/v1/sandbox/leases/:leaseId', async (c) => {
 // Swarm: DAG submission and step transitions. The route stamps the caller's org into every task before queueing.
 
 app.post('/v1/swarm/flows', async (c) => {
-  const { orgId } = c.get('principal');
+  const { orgId, userId } = c.get('principal');
   const { engine } = createEdgeServices(c.env);
-  const spec = scopeFlowSpec(orgId, await readJson<unknown>(c.req.raw));
+  const spec = scopeFlowSpec(orgId, await readJson<unknown>(c.req.raw), userId);
   const result = await engine.swarm.submitFlow(spec);
   return c.json(result, result.created ? 201 : 200);
 });
