@@ -166,7 +166,7 @@ class FakePreviewContainer {
 
 function world(options: {
   begin?: Begin | (() => Response);
-  state?: (report: Record<string, unknown>) => Record<string, unknown>;
+  state?: (report: Record<string, unknown>) => Record<string, unknown> | Response;
   /** The three settings that turn pull request previews on. Left out, all three are set. */
   settings?: PreviewSettings;
   /** Whether the repository is private. Left out, it is public. */
@@ -200,7 +200,10 @@ function world(options: {
         api.push({ method: request.method, path: `${url.pathname}${url.search}`, headers: request.headers, body, json });
         if (url.pathname === START) return typeof begin === 'function' ? begin() : Response.json(begin);
         if (url.pathname === ARCHIVE) return new Response('tar-bytes', { headers: { 'content-type': 'application/x-tar' } });
-        if (url.pathname === STATE) return Response.json(options.state?.(json ?? {}) ?? { stored: true });
+        if (url.pathname === STATE) {
+          const answer = options.state?.(json ?? {}) ?? { stored: true };
+          return answer instanceof Response ? answer : Response.json(answer);
+        }
         if (url.pathname === REPO_STATE) {
           return Response.json(json?.['phase'] === 'starting' ? (options.repoStarting ?? { stored: false, private: options.private === true, payer }) : { stored: true });
         }
@@ -283,6 +286,73 @@ describe('runPullRequestPreview', () => {
     w.container(pullRequestId).ready = () => Response.json({ ready: false, exitCode: 1, logs: 'npm ERR! missing script: start' }, { status: 500 });
     await expect(runPullRequestPreview(w.env, { pullRequestId })).rejects.toThrow(/exited/);
     expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed' }]);
+  });
+
+  it('reports a fault of the preview system as refused, not as a failed app, and still asks for a retry', async () => {
+    const broken: ((container: ReturnType<World['container']>) => void)[] = [
+      // No container could be had.
+      (container) => {
+        container.startAndWaitForPorts = async () => Promise.reject(new Error('there is no container instance available'));
+      },
+      // The supervisor would not take the workspace.
+      (container) => {
+        const original = container.containerFetch.bind(container);
+        container.containerFetch = async (request, port) =>
+          new URL(request.url).pathname === '/workspace' ? Response.json({ error: 'tar exited 2' }, { status: 500 }) : original(request, port);
+      },
+    ];
+    for (const breakIt of broken) {
+      const w = world();
+      const pullRequestId = crypto.randomUUID();
+      breakIt(w.container(pullRequestId));
+      await expect(runPullRequestPreview(w.env, { pullRequestId }, { last: true })).rejects.toThrow();
+      expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'refused', reason: 'unavailable' }]);
+      expect(w.container(pullRequestId).ended).toEqual(['failed']);
+    }
+  });
+
+  it('says no further attempt follows on the last one, and only then', async () => {
+    for (const [attempts, final] of [[1, {}], [4, {}], [5, { final: true }]] as const) {
+      const w = world();
+      const pullRequestId = crypto.randomUUID();
+      w.container(pullRequestId).ready = () => Response.json({ ready: false, exitCode: 1 }, { status: 500 });
+      const start = message({ queue: 'ci-jobs', jobName: 'pull-request-preview-start', jobId: uniqueId('pr-last'), data: { pullRequestId }, maxAttempts: 5 }, attempts);
+      await deliverApiJobs({ messages: [start] } as unknown as MessageBatch<ApiJobMessage>, w.env);
+      expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', ...final }]);
+    }
+  });
+
+  it('sends a report again in the old form to an apps/api that does not know the new fields or reasons', async () => {
+    // What the release before this one accepts: `failed` with no more than the commit.
+    const older = (report: Record<string, unknown>) =>
+      report['final'] !== undefined || report['reason'] === 'unavailable' ? Response.json({ title: 'A preview state needs a phase' }, { status: 400 }) : { stored: true };
+    const exited = (container: ReturnType<World['container']>) => {
+      container.ready = () => Response.json({ ready: false, exitCode: 1 }, { status: 500 });
+    };
+    const noContainer = (container: ReturnType<World['container']>) => {
+      container.startAndWaitForPorts = async () => Promise.reject(new Error('there is no container instance available'));
+    };
+    for (const [breakIt, first] of [
+      [exited, { phase: 'failed', final: true }],
+      [noContainer, { phase: 'refused', reason: 'unavailable' }],
+    ] as const) {
+      const w = world({ state: older });
+      const pullRequestId = crypto.randomUUID();
+      breakIt(w.container(pullRequestId));
+      await expect(runPullRequestPreview(w.env, { pullRequestId }, { last: true })).rejects.toThrow();
+      expect(reports(w)).toEqual([
+        { pullRequestId, commitSha: HEAD, ...first },
+        { pullRequestId, commitSha: HEAD, phase: 'failed' },
+      ]);
+    }
+  });
+
+  it('does not send a report again when apps/api refuses it for another reason', async () => {
+    const w = world({ state: () => new Response(null, { status: 401 }) });
+    const pullRequestId = crypto.randomUUID();
+    w.container(pullRequestId).ready = () => Response.json({ ready: false, exitCode: 1 }, { status: 500 });
+    await expect(runPullRequestPreview(w.env, { pullRequestId }, { last: true })).rejects.toThrow(/exited/);
+    expect(reports(w)).toHaveLength(1);
   });
 
   it('reports failed once, and does not ask for a retry, when the commit has nothing the supervisor can start', async () => {

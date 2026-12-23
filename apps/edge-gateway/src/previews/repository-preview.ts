@@ -186,14 +186,17 @@ export async function supervisorCall(
  * Polls the supervisor until the app answers. A preview that exits, or never answers in time, is an error. A build
  * that a newer one has overtaken (`overtaken`) stops waiting at its next poll.
  */
+/** The app itself exited, or never answered. Every other failure of a build is the preview system's own. */
+export class PreviewAppFailed extends Error {}
+
 export async function waitForApp(container: PreviewStub, overtaken?: () => Promise<boolean>): Promise<void> {
   const deadline = Date.now() + READY_TIMEOUT_MS;
   for (;;) {
     const response = await container.containerFetch(new Request('http://preview/ready'), PREVIEW_SUPERVISOR_PORT);
     if (response.ok) return;
     const text = await response.text().catch(() => '');
-    if (response.status === 500) throw new Error(`the preview exited: ${text.slice(0, 500)}`);
-    if (Date.now() >= deadline) throw new Error('the preview did not answer in time');
+    if (response.status === 500) throw new PreviewAppFailed(`the preview exited: ${text.slice(0, 500)}`);
+    if (Date.now() >= deadline) throw new PreviewAppFailed('the preview did not answer in time');
     if (overtaken !== undefined && (await overtaken())) return;
     await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
   }

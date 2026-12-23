@@ -5,7 +5,7 @@ import { PREVIEW_SUPERVISOR_PORT, type PreviewStub } from './preview-container';
 import { closePreviewLink, durablePreviewUrl, openPreviewLink, readPreviewLink, type PreviewTarget } from './preview-link';
 import type { PreviewPayer, PreviewRefusal } from './preview-meter';
 import { claimPreviewSlot, releasePreviewSlot } from './preview-slots';
-import { PreviewUnrecoverable, fetchArchive, supervisorCall, waitForApp } from './repository-preview';
+import { PreviewAppFailed, PreviewUnrecoverable, fetchArchive, supervisorCall, waitForApp } from './repository-preview';
 
 /**
  * A pull request's preview in the cloud. apps/api queues `pull-request-preview-start` on `ci-jobs` when a pull
@@ -91,8 +91,10 @@ type BeginReply =
 
 type StateReport =
   | { readonly phase: 'ready'; readonly commitSha: string; readonly url: string }
-  | { readonly phase: 'failed'; readonly commitSha: string }
-  | { readonly phase: 'refused'; readonly commitSha: string; readonly reason: PreviewRefusal };
+  /** `final` says no further attempt follows, so apps/api does not wait for one. */
+  | { readonly phase: 'failed'; readonly commitSha: string; readonly final?: true }
+  /** `unavailable` is a fault of the preview system, which says nothing about the app. */
+  | { readonly phase: 'refused'; readonly commitSha: string; readonly reason: PreviewRefusal | 'unavailable' };
 
 function payerOf(value: unknown): PreviewPayer | undefined {
   if (typeof value !== 'object' || value === null) return undefined;
@@ -110,7 +112,7 @@ function payerOf(value: unknown): PreviewPayer | undefined {
  *  - it claims a place, and reports `refused` (limit reached) when the repository or account has none left;
  *  - it begins the metered run, and reports `refused` (no credits) when the owner's balance cannot cover it;
  *  - it unpacks the commit into the pull request's container, starts the app, and reports `ready` with the link,
- *    or `failed`.
+ *    `failed` when the app exited or did not answer, or `refused` (unavailable) when the fault is this system's.
  *
  * While pull request previews are off it does nothing and returns: no call to apps/api, no container, no report. A
  * start job that was queued before they were turned off therefore settles as done, and the pull request keeps the
@@ -119,7 +121,7 @@ function payerOf(value: unknown): PreviewPayer | undefined {
  * Throws `PreviewUnrecoverable` when apps/api does not know the pull request, and any other error when the build
  * fails, so the queue retries it.
  */
-export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob): Promise<void> {
+export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob, attempt: { readonly last?: boolean } = {}): Promise<void> {
   const origin = previewOrigin(env);
   if (origin === undefined) return;
   const target = targetOf(job.pullRequestId);
@@ -205,7 +207,13 @@ export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob
     await waitForApp(container, overtaken);
   } catch (error: unknown) {
     if (!(await overtaken().catch(() => false))) {
-      await report(env, job.pullRequestId, { phase: 'failed', commitSha: begin.commitSha }).catch(() => undefined);
+      const state: StateReport =
+        error instanceof PreviewAppFailed
+          ? { phase: 'failed', commitSha: begin.commitSha, ...(attempt.last === true ? { final: true as const } : {}) }
+          : error instanceof NothingToStart
+            ? { phase: 'failed', commitSha: begin.commitSha }
+            : { phase: 'refused', commitSha: begin.commitSha, reason: 'unavailable' };
+      await report(env, job.pullRequestId, state).catch(() => undefined);
       // Nothing is served from a build that failed, so its container must not keep running, or keep being charged.
       await container.endRun('failed').catch(() => undefined);
     }
@@ -257,5 +265,15 @@ function generationEntry(env: GatewayEnv, pullRequestId: string) {
 
 /** Writes a preview's state through apps/api's signed route, and answers what apps/api did with it. */
 async function report(env: GatewayEnv, pullRequestId: string, state: StateReport): Promise<{ stored?: boolean; reason?: string }> {
-  return (await signedPost(env, STATE_PATH, { pullRequestId, ...state })) as { stored?: boolean; reason?: string };
+  const send = async (body: StateReport) =>
+    (await signedPost(env, STATE_PATH, { pullRequestId, ...body })) as { stored?: boolean; reason?: string };
+  try {
+    return await send(state);
+  } catch (error: unknown) {
+    // A deploy runs an older apps/api beside this gateway for some minutes. It rejects the field and the reason it does
+    // not know, so it is told what it does know: the preview failed.
+    const newer = (state.phase === 'failed' && state.final === true) || (state.phase === 'refused' && state.reason === 'unavailable');
+    if (!newer || !(error instanceof PreviewApiError) || error.status !== 400) throw error;
+    return send({ phase: 'failed', commitSha: state.commitSha });
+  }
 }
