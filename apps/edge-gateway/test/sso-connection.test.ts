@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest';
 import { app } from '../src/app';
 import type { GatewayEnv } from '../src/env';
 import { discover, issuerAllowed } from '../src/sso/oidc';
-import { publicFetch, publicHttpsUrl } from '../src/sso/public-fetch';
+import { ownHosts, publicFetch, publicHttpsUrl } from '../src/sso/public-fetch';
 import { openSecret, sealSecret, usableSecretsKey } from '../src/sso/secret';
 import { registerAccount, type Account } from './support/auth';
 import { httpEnv, testEnv } from './support/bindings';
@@ -512,5 +512,147 @@ describe('saving a connection', () => {
     expect((await save(orgId, owner)).status).toBe(402);
     expect((await owner.send('DELETE', connectionPath(orgId))).status).toBe(204);
     expect(await row(orgId)).toBeNull();
+  });
+});
+
+interface Owed {
+  id: string;
+  organization_id: string;
+  repo_id: string;
+  kind: string;
+  source_id: string;
+  data: string;
+  waiting: number;
+  occurred_at: number;
+  attempted_at: number;
+}
+
+/** What the gateway has owed the organization's signed log, oldest first, with each row's data read. */
+async function owed(orgId: string): Promise<(Omit<Owed, 'data'> & { data: Record<string, unknown> })[]> {
+  const rows = await testEnv.D1.prepare('SELECT * FROM audit_pending_records WHERE organization_id = ?1 ORDER BY rowid').bind(orgId).all<Owed>();
+  return rows.results.map((found) => ({ ...found, data: JSON.parse(found.data) as Record<string, unknown> }));
+}
+
+const said = async (orgId: string) => (await owed(orgId)).map(({ kind, data }) => [kind, data]);
+
+describe("the organization's signed activity log", () => {
+  it('is owed a record for a saved and a removed connection, in the outbox shape, with no secret', async () => {
+    await provider();
+    const { orgId, owner } = await sharedOrg();
+    const before = Date.now();
+    await save(orgId, owner);
+    await save(orgId, owner, { clientSecret: undefined, enabled: false });
+    expect((await owner.send('DELETE', connectionPath(orgId))).status).toBe(204);
+    expect(await said(orgId)).toEqual([
+      ['sso.connection_saved', { actorId: owner.userId, issuer: ISSUER, enabled: true }],
+      ['sso.connection_saved', { actorId: owner.userId, issuer: ISSUER, enabled: false }],
+      ['sso.connection_removed', { actorId: owner.userId, issuer: ISSUER }],
+    ]);
+    const rows = await owed(orgId);
+    for (const found of rows) {
+      expect(found).toMatchObject({ repo_id: '', waiting: 0, attempted_at: found.occurred_at });
+      expect(found.occurred_at).toBeGreaterThanOrEqual(before);
+    }
+    expect(new Set(rows.flatMap((found) => [found.id, found.source_id])).size).toBe(6);
+    expect(JSON.stringify(rows)).not.toContain('s3cret-value');
+    expect(JSON.stringify(rows)).not.toContain('sso1.');
+  });
+
+  it('is owed nothing for a change that did not happen', async () => {
+    const idp = await provider();
+    const { orgId, owner } = await sharedOrg();
+    expect((await owner.send('DELETE', connectionPath(orgId))).status).toBe(204);
+    idp.metadata = { response_modes_supported: ['query'] };
+    expect((await save(orgId, owner)).status).toBe(400);
+    expect((await owner.send('DELETE', `/api/sso/orgs/${orgId}/domains/acme.com`)).status).toBe(404);
+    expect(await owed(orgId)).toEqual([]);
+  });
+
+  it('is owed a record for a verified and a deleted domain', async () => {
+    const { orgId, owner } = await sharedOrg();
+    const domain = `d${crypto.randomUUID().slice(0, 12)}.com`;
+    const added = await owner.send('POST', `/api/sso/orgs/${orgId}/domains`, { domain });
+    const { record } = (await added.json()) as { record: { value: string } };
+    vi.stubGlobal('fetch', (async () => Response.json({ Status: 3 })) as typeof fetch);
+    expect((await owner.send('POST', `/api/sso/orgs/${orgId}/domains/${domain}/verify`, {})).status).toBe(409);
+    expect(await owed(orgId)).toEqual([]);
+    vi.stubGlobal('fetch', (async () => Response.json({ Status: 0, Answer: [{ type: 16, data: `"${record.value}"` }] })) as typeof fetch);
+    expect((await owner.send('POST', `/api/sso/orgs/${orgId}/domains/${domain}/verify`, {})).status).toBe(200);
+    expect((await owner.send('DELETE', `/api/sso/orgs/${orgId}/domains/${domain}`)).status).toBe(204);
+    expect(await said(orgId)).toEqual([
+      ['sso.domain_verified', { actorId: owner.userId, domain }],
+      ['sso.domain_removed', { actorId: owner.userId, domain }],
+    ]);
+  });
+});
+
+describe('saving, held to its limits', () => {
+  it('allows 10 saves a minute for an organization, counted before the provider is asked', async () => {
+    const idp = await provider();
+    const { orgId, owner } = await sharedOrg();
+    for (let i = 0; i < 10; i += 1) expect((await save(orgId, owner)).status).toBe(200);
+    const asked = idp.calls.length;
+    const over = await save(orgId, owner);
+    expect(over.status).toBe(429);
+    expect(Number(over.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(idp.calls).toHaveLength(asked);
+    const other = await sharedOrg();
+    expect((await save(other.orgId, other.owner)).status).toBe(200);
+  });
+
+  it('does not bring back an old secret over one saved while the provider was asked', async () => {
+    const idp = await provider();
+    const { orgId, owner } = await sharedOrg();
+    await save(orgId, owner);
+    let newer: { sealed: string } | null = null;
+    vi.stubGlobal('fetch', (async (input: RequestInfo | URL, init?: RequestInit) => {
+      // Another save of the same issuer, with a new secret, lands during this one's discovery.
+      vi.stubGlobal('fetch', idp.fetch);
+      expect((await save(orgId, owner, { clientSecret: 'the-new-secret' })).status).toBe(200);
+      newer = await row(orgId);
+      return idp.fetch(input, init);
+    }) as typeof fetch);
+    expect((await save(orgId, owner, { clientSecret: undefined })).status).toBe(409);
+    const stored = (await row(orgId))!;
+    expect(stored.sealed).toBe(newer!.sealed);
+    expect(await openSecret(SECRETS_KEY, stored.sealed, { orgId, connectionId: stored.id })).toBe('the-new-secret');
+  });
+
+  it.each([
+    'https://login.microsoftonline.com/common/v2.0',
+    'https://login.microsoftonline.com/organizations/v2.0',
+    'https://sts.windows.net/6f1c2d3e-1111-4222-8333-444455556666/',
+  ])('says which address to use instead of %s', async (issuer) => {
+    const { orgId, owner } = await sharedOrg();
+    const response = await save(orgId, owner, { issuer });
+    expect(await response.json()).toMatchObject({
+      error: { message: expect.stringContaining('use https://login.microsoftonline.com/<directory ID>/v2.0') },
+    });
+  });
+});
+
+describe('our own workers.dev hosts', () => {
+  const refuses = (from: Partial<GatewayEnv>, url: string, requestUrl = 'https://api.gitvise.com/x') => {
+    try {
+      publicHttpsUrl(url, ownHosts(httpEnv(from), requestUrl));
+      return false;
+    } catch {
+      return true;
+    }
+  };
+
+  it('are all of workers.dev while the account subdomain is not known', () => {
+    expect(refuses({}, 'https://idp.anyone.workers.dev')).toBe(true);
+    expect(refuses({}, 'https://idp.example.com')).toBe(false);
+  });
+
+  it.each<[string, Partial<GatewayEnv>, string?]>([
+    ['WORKERS_DEV_SUBDOMAIN', { WORKERS_DEV_SUBDOMAIN: 'ours' }],
+    ['a configured URL', { CLOUDFLARE_GATEWAY_URL: 'https://gateway.ours.workers.dev' }],
+    ["the request's own host", {}, 'https://gateway.ours.workers.dev/x'],
+  ])('are only the account subdomain, known from %s', (_label, from, requestUrl) => {
+    expect(refuses(from, 'https://anything.ours.workers.dev', requestUrl)).toBe(true);
+    expect(refuses(from, 'https://ours.workers.dev', requestUrl)).toBe(true);
+    expect(refuses(from, 'https://idp.theirs.workers.dev', requestUrl)).toBe(false);
   });
 });

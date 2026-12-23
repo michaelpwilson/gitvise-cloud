@@ -1,4 +1,5 @@
 import { getDomain, parse } from 'tldts';
+import type { GatewayEnv } from '../env';
 
 /**
  * The only way single sign-on reaches a URL a customer gave: the issuer, and whatever its metadata names.
@@ -39,15 +40,30 @@ export function publicHttpsUrl(raw: string, ownHosts: readonly string[]): URL {
   if (parse(host).isIcann !== true) throw refused;
   for (const own of ownHosts) {
     const name = own.toLowerCase().replace(/\.$/, '');
-    if (within(host, getDomain(name) ?? name)) throw refused;
+    // With private suffixes counted, a workers.dev name belongs to its account's subdomain and not to all of workers.dev.
+    if (within(host, getDomain(name, { allowPrivateDomains: true }) ?? name)) throw refused;
   }
   url.hostname = host;
   return url;
 }
 
-/** The hosts that are ours, which no customer URL may name: the request's own, and every configured origin. */
-export function ownHosts(urls: readonly (string | undefined)[]): string[] {
-  return urls.flatMap((url) => (url !== undefined && URL.canParse(url) ? [new URL(url).hostname] : []));
+type OwnOrigins = Pick<
+  GatewayEnv,
+  'PUBLIC_APP_URL' | 'CLOUDFLARE_GATEWAY_URL' | 'PREVIEW_PUBLIC_ORIGIN' | 'SCREENSHOT_WORKER_URL' | 'WORKERS_DEV_SUBDOMAIN'
+>;
+
+/**
+ * The hosts that are ours, which no customer URL may name, or name a neighbour of: the request's own, every configured
+ * origin and our workers.dev account subdomain. While that subdomain is not known from any of them, all of workers.dev
+ * is taken to be ours.
+ */
+export function ownHosts(env: OwnOrigins, requestUrl: string): string[] {
+  const urls = [requestUrl, env.PUBLIC_APP_URL, env.CLOUDFLARE_GATEWAY_URL, env.PREVIEW_PUBLIC_ORIGIN, env.SCREENSHOT_WORKER_URL];
+  const hosts = urls.flatMap((url) => (url !== undefined && URL.canParse(url) ? [new URL(url).hostname] : []));
+  const subdomain = env.WORKERS_DEV_SUBDOMAIN?.trim().toLowerCase();
+  if (subdomain) hosts.push(`${subdomain}.workers.dev`);
+  if (!hosts.some((host) => host.endsWith('.workers.dev'))) hosts.push('workers.dev');
+  return hosts;
 }
 
 const made = new WeakMap<typeof fetch, readonly string[]>();

@@ -43,12 +43,20 @@ const MICROSOFT_SHARED = new Set([
 const CONSUMER_TENANT = '9188040d-6c67-4c5b-b112-36a304b66dad';
 const TENANT_PATH = /^\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})\/v2\.0$/i;
 
+const MICROSOFT_TENANTED = /^login\.(partner\.)?microsoftonline(-p)?\./;
+
+/** True for a Microsoft sign-in host, where only one directory's own address is an issuer. */
+export function microsoftSignIn(hostname: string): boolean {
+  const host = hostname.replace(/\.$/, '');
+  return MICROSOFT_SHARED.has(host) || MICROSOFT_TENANTED.test(host);
+}
+
 export function issuerAllowed(issuer: URL): boolean {
   // With a well-known path in it, openid-client fetches the URL itself and does not compare the issuer.
   if (issuer.protocol !== 'https:' || /[?#]/.test(issuer.href) || issuer.pathname.includes('/.well-known')) return false;
   const host = issuer.hostname.replace(/\.$/, '');
   if (MICROSOFT_SHARED.has(host)) return false;
-  if (!/^login\.(partner\.)?microsoftonline(-p)?\./.test(host)) return true;
+  if (!MICROSOFT_TENANTED.test(host)) return true;
   // One organization's own directory, by its id: `common`, `organizations` and `consumers` take anyone.
   const tenant = TENANT_PATH.exec(issuer.pathname)?.[1];
   return tenant !== undefined && tenant.toLowerCase() !== CONSUMER_TENANT;

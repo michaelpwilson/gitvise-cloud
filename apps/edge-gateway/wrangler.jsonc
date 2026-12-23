@@ -411,6 +411,9 @@
 		"BILLING_RETURN_URL": "https://web.gitvise.com/",
 		// Signup: the public web origin for the confirmation link, and the verified sender for that email.
 		"PUBLIC_APP_URL": "https://web.gitvise.com",
+		// The account's workers.dev subdomain, so a team's identity provider cannot be one of our own workers.dev hosts.
+		// Empty refuses every workers.dev issuer.
+		"WORKERS_DEV_SUBDOMAIN": "",
 		// Passkeys. The RP ID is the host the browser is on, so a passkey made here cannot be used on another host.
 		// Changing it later means every passkey must be registered again.
 		"WEBAUTHN_RP_ID": "web.gitvise.com",

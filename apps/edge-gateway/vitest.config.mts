@@ -27,6 +27,8 @@ const API_ONLY_MIGRATIONS = [
   { file: '0068_provider_keys.sql', after: '0067_usage_credits_payments.sql' },
   // Single sign-on per Team. Skipped once `migrations/` carries the file.
   { file: '0071_team_sso.sql', after: '0067_usage_credits_payments.sql' },
+  // The outbox the API signs the activity log from, which single sign-on settings write to.
+  { file: '0072_audit_pending_records.sql', after: '0067_usage_credits_payments.sql' },
 ];
 
 /**

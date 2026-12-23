@@ -1,5 +1,5 @@
 import { GalelightError } from '@galelight/core';
-import { Hono, type MiddlewareHandler } from 'hono';
+import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import type { AppEnv } from '../app-env';
 import { requireOwner } from '../auth/principal';
 import { accountFor } from '../billing/credit-routes';
@@ -8,8 +8,9 @@ import { base64url, randomBytes } from '../crypto';
 import { isUniqueViolation, readJson } from '../http';
 import { tooManyRequests } from '../rate-limit';
 import { publicAppUrl } from '../routes/signup';
+import { owedAudit } from './audit';
 import { challengeRecord, checkDomainRecord, claimableDomain, unprove, type DomainClaim } from './domain-proof';
-import { discover, issuerAllowed, refused, SsoRefused } from './oidc';
+import { discover, issuerAllowed, microsoftSignIn, refused, SsoRefused } from './oidc';
 import { ownHosts, publicFetch, publicHttpsUrl } from './public-fetch';
 import { openSecret, sealSecret, usableSecretsKey } from './secret';
 
@@ -23,6 +24,15 @@ export const ssoSettingsRoutes = new Hono<AppEnv>();
 /** Each claim can be verified, and each verification asks DNS up to twice. */
 const MAX_DOMAINS = 20;
 const VERIFIES_PER_MINUTE = 10;
+/** Each save asks the provider, and may wait ten seconds for it. */
+const SAVES_PER_MINUTE = 10;
+
+/** Counts against the organization, on an atomic KV entry. A 429 when it is over, and undefined otherwise. */
+async function overLimit(c: Context<AppEnv>, name: string, max: number, message: string): Promise<Response | undefined> {
+  const counter = c.env.KV_ENTRIES.getByName(`gateway:${name}:${c.get('principal').orgId}`);
+  if ((await counter.increment(1, 60_000)) <= max) return undefined;
+  return tooManyRequests(c, message, await counter.remainingMs());
+}
 
 const member = accountFor(true, (c) => c.req.param('orgId') ?? '');
 
@@ -131,11 +141,9 @@ ssoSettingsRoutes.post('/orgs/:orgId/domains', member, shared, requireOwner, req
  * record is gone, however recently it was last seen.
  */
 ssoSettingsRoutes.post('/orgs/:orgId/domains/:domain/verify', member, shared, requireOwner, requireTeam, async (c) => {
-  const { orgId } = c.get('principal');
-  const counter = c.env.KV_ENTRIES.getByName(`gateway:sso-verify:${orgId}`);
-  if ((await counter.increment(1, 60_000)) > VERIFIES_PER_MINUTE) {
-    return tooManyRequests(c, 'Too many domain checks. Wait a minute and try again.', await counter.remainingMs());
-  }
+  const { orgId, userId } = c.get('principal');
+  const over = await overLimit(c, 'sso-verify', VERIFIES_PER_MINUTE, 'Too many domain checks. Wait a minute and try again.');
+  if (over !== undefined) return over;
   const db = c.env.D1;
   const claim = await db
     .prepare('SELECT organization_id, domain, token FROM sso_domains WHERE organization_id = ?1 AND domain = ?2')
@@ -166,7 +174,18 @@ ssoSettingsRoutes.post('/orgs/:orgId/domains/:domain/verify', member, shared, re
   let proved: D1Result | undefined;
   try {
     // One transaction, so the domain is never held by two, and the holder is not unproved unless this one is proved.
-    proved = (await db.batch(holder === null ? [prove] : [unprove(db, holder, now), prove])).at(-1);
+    const recorded = owedAudit(
+      db,
+      orgId,
+      'sso.domain_verified',
+      `SELECT json_object('actorId', ?6, 'domain', domain) AS data FROM sso_domains
+        WHERE organization_id = ?2 AND domain = ?7 AND verified_at = ?8`,
+      userId,
+      claim.domain,
+      now,
+    );
+    const moved = holder === null ? [] : [unprove(db, holder, now)];
+    proved = (await db.batch([...moved, prove, recorded]))[moved.length];
   } catch (error) {
     if (isUniqueViolation(error)) throw new GalelightError('CONFLICT', taken);
     throw error;
@@ -176,10 +195,21 @@ ssoSettingsRoutes.post('/orgs/:orgId/domains/:domain/verify', member, shared, re
 });
 
 ssoSettingsRoutes.delete('/orgs/:orgId/domains/:domain', member, shared, requireOwner, async (c) => {
-  const removed = await c.env.D1.prepare('DELETE FROM sso_domains WHERE organization_id = ?1 AND domain = ?2')
-    .bind(c.get('principal').orgId, c.req.param('domain').toLowerCase())
-    .run();
-  if (removed.meta.changes === 0) return c.json({ error: { code: 'NOT_FOUND', message: 'no such domain' } }, 404);
+  const { orgId, userId } = c.get('principal');
+  const db = c.env.D1;
+  const domain = c.req.param('domain').toLowerCase();
+  const [, removed] = await db.batch([
+    owedAudit(
+      db,
+      orgId,
+      'sso.domain_removed',
+      `SELECT json_object('actorId', ?6, 'domain', domain) AS data FROM sso_domains WHERE organization_id = ?2 AND domain = ?7`,
+      userId,
+      domain,
+    ),
+    db.prepare('DELETE FROM sso_domains WHERE organization_id = ?1 AND domain = ?2').bind(orgId, domain),
+  ]);
+  if (removed?.meta.changes === 0) return c.json({ error: { code: 'NOT_FOUND', message: 'no such domain' } }, 404);
   return c.body(null, 204);
 });
 
@@ -193,14 +223,19 @@ function textField(value: unknown, name: string, max: number): string {
 
 /** The issuer as a URL we may ask, or a refusal. Checked before anything is opened or sent. */
 function issuerUrl(raw: string, own: readonly string[]): URL {
+  let microsoft = false;
   try {
     const url = publicHttpsUrl(raw, own);
     if (issuerAllowed(url)) return url;
+    microsoft = microsoftSignIn(url.hostname);
   } catch {
     // Refused below, with the same code.
   }
   refused('issuer_not_allowed');
-  throw invalid('issuer must be the public https address of your own identity provider (issuer_not_allowed)');
+  const hint = microsoft
+    ? 'use https://login.microsoftonline.com/<directory ID>/v2.0'
+    : 'issuer must be the public https address of your own identity provider';
+  throw invalid(`${hint} (issuer_not_allowed)`);
 }
 
 /**
@@ -209,6 +244,8 @@ function issuerUrl(raw: string, own: readonly string[]): URL {
  */
 ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, requireTeam, async (c) => {
   const { orgId, userId } = c.get('principal');
+  const over = await overLimit(c, 'sso-save', SAVES_PER_MINUTE, 'Too many saves. Wait a minute and try again.');
+  if (over !== undefined) return over;
   const key = c.env.SECRETS_ENCRYPTION_KEY?.trim();
   if (!usableSecretsKey(key)) {
     return c.json({ error: { code: 'UNCONFIGURED', message: 'single sign-on is not configured on this server' } }, 503);
@@ -218,20 +255,14 @@ ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, r
   const given = body?.clientSecret === undefined ? undefined : textField(body.clientSecret, 'clientSecret', 4096);
   const enabled = body?.enabled;
   if (typeof enabled !== 'boolean') throw invalid('enabled must be true or false');
-  const own = ownHosts([
-    c.req.url,
-    c.env.PUBLIC_APP_URL,
-    c.env.CLOUDFLARE_GATEWAY_URL,
-    c.env.PREVIEW_PUBLIC_ORIGIN,
-    c.env.SCREENSHOT_WORKER_URL,
-  ]);
+  const own = ownHosts(c.env, c.req.url);
   const issuer = issuerUrl(textField(body?.issuer, 'issuer', 2048), own);
 
   const db = c.env.D1;
   const current = await db
-    .prepare('SELECT id, issuer, client_secret_sealed FROM sso_connections WHERE organization_id = ?1')
+    .prepare('SELECT id, issuer, client_secret_sealed, updated_at FROM sso_connections WHERE organization_id = ?1')
     .bind(orgId)
-    .first<{ id: string; issuer: string; client_secret_sealed: string }>();
+    .first<{ id: string; issuer: string; client_secret_sealed: string; updated_at: number }>();
   const kept = current !== null && new URL(current.issuer).href === issuer.href ? current : undefined;
 
   let secret = given;
@@ -257,7 +288,9 @@ ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, r
 
   const connectionId = kept?.id ?? crypto.randomUUID();
   const sealed = await sealSecret(key, secret, { orgId, connectionId });
-  const values = [orgId, connectionId, found, clientId, sealed, enabled ? 1 : 0, userId, Date.now()] as const;
+  // Later than the row read, even within one millisecond, so a save that read the same row no longer matches it.
+  const savedAt = Math.max(Date.now(), (current?.updated_at ?? 0) + 1);
+  const values = [orgId, connectionId, found, clientId, sealed, enabled ? 1 : 0, userId, savedAt] as const;
   // Written only over the connection read above, so a save that raced this one is not half replaced.
   const write =
     current === null
@@ -271,9 +304,9 @@ ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, r
           .prepare(
             `UPDATE sso_connections SET id = ?2, issuer = ?3, client_id = ?4, client_secret_sealed = ?5, enabled = ?6,
                     updated_by = ?7, updated_at = ?8
-              WHERE organization_id = ?1 AND id = ?9`,
+              WHERE organization_id = ?1 AND id = ?9 AND updated_at = ?10`,
           )
-          .bind(...values, current.id);
+          .bind(...values, current.id, current.updated_at);
   // In one transaction: the identities of any other issuer than the one now saved go, but for the removed ones.
   const [written] = await db.batch([
     write,
@@ -283,6 +316,16 @@ ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, r
             AND issuer IS NOT (SELECT issuer FROM sso_connections WHERE organization_id = ?1)`,
       )
       .bind(orgId),
+    // Only the save that wrote holds this sealed value, which no other save makes again.
+    owedAudit(
+      db,
+      orgId,
+      'sso.connection_saved',
+      `SELECT json_object('actorId', ?6, 'issuer', issuer, 'enabled', json(CASE enabled WHEN 1 THEN 'true' ELSE 'false' END)) AS data
+         FROM sso_connections WHERE organization_id = ?2 AND client_secret_sealed = ?7`,
+      userId,
+      sealed,
+    ),
   ]);
   if (written?.meta.changes !== 1) throw new GalelightError('CONFLICT', 'the connection changed while it was being saved: try again');
   return c.json({ issuer: found, clientId, hasSecret: true, enabled });
@@ -290,9 +333,16 @@ ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, r
 
 /** Removes the provider, with or without a Team. People an owner removed stay removed. */
 ssoSettingsRoutes.delete('/orgs/:orgId/connection', member, shared, requireOwner, async (c) => {
-  const { orgId } = c.get('principal');
+  const { orgId, userId } = c.get('principal');
   const db = c.env.D1;
   await db.batch([
+    owedAudit(
+      db,
+      orgId,
+      'sso.connection_removed',
+      `SELECT json_object('actorId', ?6, 'issuer', issuer) AS data FROM sso_connections WHERE organization_id = ?2`,
+      userId,
+    ),
     db.prepare('DELETE FROM sso_connections WHERE organization_id = ?1').bind(orgId),
     db.prepare('DELETE FROM sso_identities WHERE organization_id = ?1 AND removed_at IS NULL').bind(orgId),
   ]);

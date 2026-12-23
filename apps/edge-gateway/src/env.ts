@@ -183,6 +183,13 @@ export interface GatewayEnv extends GitViseBindings {
   readonly PUBLIC_APP_URL?: string | undefined;
 
   /**
+   * The account's workers.dev subdomain, without `.workers.dev`. A team's identity provider may not be under it. Needed
+   * only where no configured URL is on workers.dev; while none names it, no workers.dev issuer is taken at all. Plain
+   * var in wrangler.jsonc.
+   */
+  readonly WORKERS_DEV_SUBDOMAIN?: string | undefined;
+
+  /**
    * WebAuthn relying party for passkeys, passed to the apps/api container. The RP ID must be the host the browser is
    * on (`web.gitvise.com`), and the origin list must be the https origin of that host. Plain vars in wrangler.jsonc.
    */
