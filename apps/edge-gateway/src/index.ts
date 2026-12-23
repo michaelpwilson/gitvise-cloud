@@ -1,4 +1,5 @@
 import {
+  createSwarmDeadLetterConsumer,
   createSwarmTaskConsumer,
   type SwarmTaskHandler,
   type SwarmTaskMessage,
@@ -7,7 +8,8 @@ import { app } from './app';
 import { createEdgeServices } from './composition';
 import type { GatewayEnv } from './env';
 import { createBaselineHandlers } from './swarm/handlers';
-import { createApiBuildHandlers } from './swarm/api-build-handler';
+import { API_BUILD_QUEUES, createApiBuildHandlers, recordAttempt } from './swarm/api-build-handler';
+import { isSwarmDeadLetterQueue } from './swarm/swarm-queue-name';
 import { expireTeamGrace } from './billing/credit-events';
 import { retirePenceBalances } from './billing/pence-retirement';
 import { billStorage } from './billing/storage-billing';
@@ -54,8 +56,20 @@ export default {
       await deliverDeadApiJobs(batch as MessageBatch<ApiJobMessage>, env);
       return;
     }
-    // Every other queue on this Worker is the swarm queue, which carries only SwarmFlowWorkflow messages.
+    // Every other queue on this Worker is the swarm queue or its dead letters, which carry only SwarmFlowWorkflow messages.
     const services = createEdgeServices(env);
+    const isBuildStep = (task: SwarmTaskMessage) => (API_BUILD_QUEUES as readonly string[]).includes(task.queue);
+    if (isSwarmDeadLetterQueue(batch.queue)) {
+      await createSwarmDeadLetterConsumer({
+        swarm: services.swarmQueue,
+        onFailed: async (task) => {
+          if (isBuildStep(task)) {
+            await recordAttempt(services.swarmQueue, task, new Error('the step could not be run'), { attempt: 1 });
+          }
+        },
+      })(batch as MessageBatch<SwarmTaskMessage>);
+      return;
+    }
     const handlers: Readonly<Record<string, SwarmTaskHandler>> = {
       ...createBaselineHandlers(services),
       ...createApiBuildHandlers(env),
@@ -65,6 +79,9 @@ export default {
       swarm: services.swarmQueue,
       recordResult: (task: SwarmTaskMessage, result) =>
         services.swarmQueue.recordStepResult(task.flowId, task.taskId, result),
+      onAttemptFailed: async (task, error, attempt) => {
+        if (isBuildStep(task)) await recordAttempt(services.swarmQueue, task, error, attempt);
+      },
       onUnhandled: (task: SwarmTaskMessage, reason) =>
         services.swarmQueue.appendProgress(task.flowId, {
           taskId: task.taskId,
