@@ -135,3 +135,15 @@ describe('the API container instance', () => {
     expect(names).toEqual(['api-9', 'api-9']);
   });
 });
+
+describe('apiContainerEnv and the platform workspace', () => {
+  const workspace = (value: string | undefined) => apiContainerEnv({ ...base, FEEDBACK_PLATFORM_WORKSPACE_ID: value } as GatewayEnv);
+
+  it('passes it to apps/api, whose platform admins are that workspace’s owners and admins', () => {
+    expect(workspace(' 33333333-3333-4333-8333-333333333333 ').FEEDBACK_PLATFORM_WORKSPACE_ID).toBe('33333333-3333-4333-8333-333333333333');
+  });
+
+  it.each([undefined, '', '  '])('leaves it out when it is %j, so nobody is a platform admin', (value) => {
+    expect('FEEDBACK_PLATFORM_WORKSPACE_ID' in workspace(value)).toBe(false);
+  });
+});

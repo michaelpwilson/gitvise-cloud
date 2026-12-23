@@ -168,6 +168,13 @@ export interface GatewayEnv extends GitViseBindings {
    * three are forwarded to the apps/api container. See ./self-host/loop.ts.
    */
   readonly SELF_HOST_WORKSPACE_ID?: string | undefined;
+
+  /**
+   * Optional. The id of the platform's own workspace, forwarded to the apps/api container: its owners and admins see
+   * every feedback report and may repair transferred repositories. Unset, nobody can. Set it per deployment with
+   * `wrangler secret put FEEDBACK_PLATFORM_WORKSPACE_ID`, so that a deploy keeps it.
+   */
+  readonly FEEDBACK_PLATFORM_WORKSPACE_ID?: string | undefined;
   readonly SELF_HOST_REPOSITORY_ID?: string | undefined;
   readonly SELF_HOST_DAILY_TOKEN_CEILING?: string | undefined;
 

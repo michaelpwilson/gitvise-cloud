@@ -162,3 +162,45 @@ describe('a signed-in session reaches apps/api with signed identity', () => {
     for (const name of IDENTITY_HEADERS) expect(seen[0]!.headers.get(name)).toBeNull();
   });
 });
+
+describe('the platform routes of apps/api', () => {
+  const PATH = '/api/v1/platform/transferred-repositories';
+  const forged = {
+    'x-gitvise-user-id': '11111111-1111-4111-8111-111111111111',
+    'x-gitvise-org-id': '22222222-2222-4222-8222-222222222222',
+    'x-gitvise-user-email': 'forged@example.test',
+    'x-gitvise-timestamp': String(Date.now()),
+    'x-gitvise-signature': 'a'.repeat(64),
+  };
+
+  it.each(['GET', 'POST'])('forwards a signed-in %s with the identity the gateway verified, not the caller’s', async (method) => {
+    const seen: Forwarded[] = [];
+    const env = httpEnv({ GitViseApiContainer: namespaceRecording(seen) });
+    const account = await registerAccount(env);
+
+    const response = await app.request(
+      `${ORIGIN}${PATH}`,
+      { method, headers: { ...forged, cookie: account.cookie, 'content-type': 'application/json' }, ...(method === 'POST' ? { body: '{}' } : {}) },
+      env,
+    );
+
+    expect(response.status).toBe(201);
+    expect(seen).toHaveLength(1);
+    const headers = seen[0]!.headers;
+    expect(headers.get('x-gitvise-user-id')).toBe(account.userId);
+    expect(headers.get('x-gitvise-org-id')).toBe(account.orgId);
+    expect(headers.get('x-gitvise-user-email')).toBeNull();
+    const timestamp = headers.get('x-gitvise-timestamp') ?? '';
+    expect(headers.get('x-gitvise-signature')).toBe(
+      await containerSignature({ method, path: PATH, userId: account.userId, orgId: account.orgId, email: '', timestamp }),
+    );
+  });
+
+  it.each(['GET', 'POST'])('forwards a %s with no session with no identity at all', async (method) => {
+    const seen: Forwarded[] = [];
+    await app.request(`${ORIGIN}${PATH}`, { method, headers: forged }, httpEnv({ GitViseApiContainer: namespaceRecording(seen) }));
+
+    expect(seen).toHaveLength(1);
+    for (const name of IDENTITY_HEADERS) expect(seen[0]!.headers.get(name)).toBeNull();
+  });
+});

@@ -220,6 +220,8 @@ export type ApiContainerEnv = {
   readonly INTERNAL_GATEWAY_SECRET: string;
   readonly AUDIT_SIGNING_KEY: string;
   readonly SECRETS_ENCRYPTION_KEY?: string;
+  /** Omitted when unset, and apps/api then has no platform admin. */
+  readonly FEEDBACK_PLATFORM_WORKSPACE_ID?: string;
   readonly NATIVE_CORE_HEALTH_METRICS_URL: string;
   readonly WEBAUTHN_RP_ID: string;
   readonly WEBAUTHN_RP_NAME: string;
@@ -249,6 +251,7 @@ export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
     ...stripeContainerEnv(env),
     ...selfHostContainerEnv(env),
     ...secretsContainerEnv(env),
+    ...platformContainerEnv(env),
     ...githubContainerEnv(env),
     ...pullRequestPreviewContainerEnv(env),
     ...(env.USAGE_CREDITS_ENFORCED === 'true' ? { USAGE_CREDITS_ENFORCED: 'true' as const } : {}),
@@ -273,6 +276,15 @@ export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
 function secretsContainerEnv(env: GatewayEnv): Pick<ApiContainerEnv, 'SECRETS_ENCRYPTION_KEY'> {
   const key = env.SECRETS_ENCRYPTION_KEY?.trim();
   return key === undefined || key === '' ? {} : { SECRETS_ENCRYPTION_KEY: key };
+}
+
+/**
+ * The workspace whose owners and admins are apps/api's platform admins (the feedback board, and repair of transferred
+ * repositories). Left out when unset or blank, so nobody is. apps/api refuses to start on a value that is not a UUID.
+ */
+function platformContainerEnv(env: GatewayEnv): Pick<ApiContainerEnv, 'FEEDBACK_PLATFORM_WORKSPACE_ID'> {
+  const workspaceId = env.FEEDBACK_PLATFORM_WORKSPACE_ID?.trim();
+  return workspaceId === undefined || workspaceId === '' ? {} : { FEEDBACK_PLATFORM_WORKSPACE_ID: workspaceId };
 }
 
 export interface PullRequestPreviewSettings {
