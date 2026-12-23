@@ -9,9 +9,10 @@
 // PATH. `install` runs where the project is: by then nothing can leave the container. The lockfile's URLs are enforced
 // by the Worker, not here. npm does not come through this file (see `installArgv`).
 
-import { spawnSync } from 'node:child_process';
+import { spawn, spawnSync } from 'node:child_process';
 import { lstatSync, mkdirSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { createRequire } from 'node:module';
 import { pathToFileURL } from 'node:url';
 
 const WORKSPACE = process.env.GITVISE_WORKSPACE ?? '/workspace';
@@ -22,7 +23,13 @@ const STAGE = path.join(ROOT, 'stage');
 const CACHE = path.join(ROOT, 'cache');
 
 const MAX_FILE_BYTES = 5 * 1024 * 1024;
-const MAX_MANIFESTS = 500;
+const MAX_LOCKFILE_BYTES = 20 * 1024 * 1024;
+const MAX_MANIFESTS = 5_000;
+const MAX_MANIFESTS_BYTES = 50 * 1024 * 1024;
+/** npm's own, which the image has. Set by the tests of this file, on machines that keep it elsewhere. */
+const SEMVER = process.env.GITVISE_SEMVER ?? '/usr/local/lib/node_modules/npm/package.json';
+/** The index pip uses anyway: naming it changes nothing, so the line is dropped. */
+const DEFAULT_INDEX = /^--index-url https:\/\/pypi\.org\/simple\/?$/;
 
 const tool = (name) => (TOOLS === undefined ? `${name === 'python3' ? '/usr/bin' : '/usr/local/bin'}/${name}` : path.join(TOOLS, name));
 
@@ -52,7 +59,7 @@ function patchFiles(lockfile) {
 
 /** One `name==version` with its hashes, and at most a marker. No `-`, `$`, `#` or `\` can be in a marker. */
 const REQUIREMENT =
-  /^([A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?) *== *([A-Za-z0-9.+!]+)( *; *[A-Za-z0-9_ .<>=!~'"()]+?)?((?:\s+--hash=sha256:[0-9a-f]{64})+)$/;
+  /^([A-Za-z0-9][A-Za-z0-9._-]*(?:\[[A-Za-z0-9._,-]+\])?) *== *([A-Za-z0-9.+!]+)( *; *[A-Za-z0-9_ .<>=!~,'"()]+?)?((?:\s+--hash=sha256:[0-9a-f]{64})+)$/;
 
 /**
  * The requirements file pip is given. Only pinned, hashed packages: an option (`-e`, `-r`, `--index-url`), a URL or a
@@ -64,7 +71,7 @@ export function cleanRequirements(text) {
     .replace(/\\\r?\n/g, ' ')
     .split(/\r?\n/)
     .map((line) => line.replace(/(^|\s)#.*$/, '').trim())
-    .filter((line) => line !== '');
+    .filter((line) => line !== '' && !DEFAULT_INDEX.test(line));
   if (lines.length === 0) throw new Error('requirements.txt lists no package');
   return lines
     .map((line) => {
@@ -79,17 +86,50 @@ export function cleanRequirements(text) {
     .join('');
 }
 
-/** A file of the repository, as data: a link is not followed. */
-function repositoryFile(relative) {
+/** A file of the repository, as data: no link is followed, neither the file's nor one of a directory above it. */
+function repositoryFile(relative, most = MAX_FILE_BYTES) {
   const file = path.join(WORKSPACE, relative);
   const stat = lstatSync(file, { throwIfNoEntry: false });
-  if (stat === undefined || !stat.isFile() || stat.size > MAX_FILE_BYTES) {
-    throw new Error(`${relative} must be a file of at most 5 MiB`);
+  if (stat === undefined || !stat.isFile() || stat.size > most) {
+    throw new Error(`${relative} must be a file of at most ${most / 1024 / 1024} MiB`);
+  }
+  if (realpathSync(file) !== path.join(realpathSync(WORKSPACE), relative)) {
+    throw new Error(`${relative} must be a file of the repository, not one reached through a link`);
   }
   return readFileSync(file, 'utf8');
 }
 
-/** Every package.json of the repository, for yarn's workspaces. Linked directories are not entered. */
+/** A package.json's contents, or nothing for one that is not a JSON object. A byte-order mark is allowed. */
+function manifestOf(text) {
+  try {
+    const value = JSON.parse(text.replace(/^\uFEFF/, ''));
+    return typeof value === 'object' && value !== null && !Array.isArray(value) ? value : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+/**
+ * Two things a pnpm project can ask for that the offline install cannot give. Said here, before anything is downloaded:
+ * after the close they would read as an install script failing.
+ */
+function refuseUnsupportedPnpm() {
+  const settings = lstatSync(path.join(WORKSPACE, 'pnpm-workspace.yaml'), { throwIfNoEntry: false });
+  const inYaml = settings !== undefined && /^\s*["']?configDependencies["']?\s*:/m.test(repositoryFile('pnpm-workspace.yaml'));
+  const exists = lstatSync(path.join(WORKSPACE, 'package.json'), { throwIfNoEntry: false }) !== undefined;
+  const manifest = exists ? manifestOf(repositoryFile('package.json')) : undefined;
+  if (inYaml || manifest?.pnpm?.configDependencies !== undefined) throw new Error('pnpm configDependencies are not supported');
+
+  const range = manifest?.engines?.pnpm;
+  if (typeof range !== 'string') return;
+  const semver = createRequire(SEMVER)('semver');
+  // The entry file is `pnpm/bin/pnpm.cjs`; the version is in `pnpm/package.json`.
+  const { version } = JSON.parse(readFileSync(path.join(path.dirname(realpathSync(tool('pnpm'))), '..', 'package.json'), 'utf8'));
+  if (semver.validRange(range) !== null && !semver.satisfies(version, range)) {
+    throw new Error(`this project's engines.pnpm asks for ${range.slice(0, 80)}, and the sandbox has pnpm ${version}`);
+  }
+}
+
 function manifests(directory = '', found = []) {
   for (const entry of readdirSync(path.join(WORKSPACE, directory), { withFileTypes: true })) {
     const relative = path.join(directory, entry.name);
@@ -125,11 +165,8 @@ const WHEELS_ONLY = ['--only-binary=:all:', '--no-deps', '--require-hashes'];
 const MANAGERS = {
   pnpm: {
     prepare() {
-      const lockfile = repositoryFile('pnpm-lock.yaml');
-      const settings = lstatSync(path.join(WORKSPACE, 'pnpm-workspace.yaml'), { throwIfNoEntry: false });
-      if (settings !== undefined && /^\s*["']?configDependencies["']?\s*:/m.test(repositoryFile('pnpm-workspace.yaml'))) {
-        throw new Error('pnpm configDependencies are not supported');
-      }
+      refuseUnsupportedPnpm();
+      const lockfile = repositoryFile('pnpm-lock.yaml', MAX_LOCKFILE_BYTES);
       stage('pnpm-lock.yaml', lockfile);
       for (const relative of patchFiles(lockfile)) stage(relative, repositoryFile(relative));
     },
@@ -139,18 +176,28 @@ const MANAGERS = {
     }),
     install: () => ({
       file: tool('pnpm'),
-      args: ['install', '--offline', '--frozen-lockfile', '--store-dir', CACHE, '--config.dangerouslyAllowAllBuilds=true', '--reporter=append-only'],
+      // Which packages may run their build scripts is the project's own list, as in its own CI.
+      args: ['install', '--offline', '--frozen-lockfile', '--store-dir', CACHE, '--reporter=append-only'],
       cwd: WORKSPACE,
       env: { npm_config_manage_package_manager_versions: 'false', CI: 'true' },
     }),
   },
   yarn: {
     prepare() {
-      const lockfile = repositoryFile('yarn.lock');
+      const lockfile = repositoryFile('yarn.lock', MAX_LOCKFILE_BYTES);
       if (/^__metadata:/m.test(lockfile)) throw new Error('yarn 2 and later is not supported: only a yarn 1 yarn.lock is installed');
       stage('yarn.lock', lockfile);
+      let bytes = 0;
       for (const relative of manifests()) {
-        const manifest = JSON.parse(repositoryFile(relative));
+        const text = repositoryFile(relative);
+        bytes += Buffer.byteLength(text);
+        if (bytes > MAX_MANIFESTS_BYTES) throw new Error('the package.json files are more than 50 MiB together');
+        const manifest = manifestOf(text);
+        if (manifest === undefined) {
+          // A broken fixture is not a package of the project's. The project's own must be read.
+          if (relative === 'package.json') throw new Error('package.json is not valid JSON');
+          continue;
+        }
         // It names a package manager to switch to. Nothing about what is downloaded depends on it.
         delete manifest.packageManager;
         stage(relative, JSON.stringify(manifest));
@@ -159,7 +206,7 @@ const MANAGERS = {
     fetch: () =>
       yarn(['--no-default-rc', 'install', '--frozen-lockfile', '--ignore-scripts', '--ignore-engines', '--ignore-platform', '--non-interactive', '--cache-folder', CACHE]),
     install: () => ({
-      ...yarn(['--no-default-rc', 'install', '--frozen-lockfile', '--offline', '--non-interactive', '--cache-folder', CACHE]),
+      ...yarn(['--no-default-rc', 'install', '--frozen-lockfile', '--offline', '--ignore-engines', '--non-interactive', '--cache-folder', CACHE]),
       cwd: WORKSPACE,
       env: { YARN_IGNORE_PATH: '1' },
     }),
@@ -186,7 +233,38 @@ const MANAGERS = {
   },
 };
 
-function main(phase, name) {
+/** The offline install's exit status when the disk filled. The adapter reports it as not run, not as a failure. */
+const EXIT_DISK_FULL = 75;
+const DISK_FULL = /ENOSPC|No space left on device/;
+
+/** Runs the offline install, passing its output on as it comes and watching it for a full disk. */
+function offline(file, args, options) {
+  return new Promise((resolve, reject) => {
+    const child = spawn(file, args, { ...options, stdio: ['inherit', 'pipe', 'pipe'] });
+    let full = false;
+    for (const [from, to] of [[child.stdout, process.stdout], [child.stderr, process.stderr]]) {
+      let carry = '';
+      from.on('data', (chunk) => {
+        const text = carry + chunk;
+        full ||= DISK_FULL.test(text);
+        carry = text.slice(-64);
+      });
+      from.pipe(to, { end: false });
+    }
+    child.on('error', reject);
+    child.on('close', (status) => {
+      if (status === 0) return resolve(0);
+      if (full) {
+        process.stderr.write('\nThe sandbox’s disk is full, so this did not run.\n');
+        return resolve(EXIT_DISK_FULL);
+      }
+      // A script's own exit status is passed on, except the one that means something here.
+      resolve(status === null || status === EXIT_DISK_FULL ? 1 : status);
+    });
+  });
+}
+
+async function main(phase, name) {
   const manager = Object.hasOwn(MANAGERS, name) ? MANAGERS[name] : undefined;
   if (manager === undefined || (phase !== 'fetch' && phase !== 'install')) {
     throw new Error('usage: install.mjs fetch|install pnpm|yarn|pip');
@@ -197,14 +275,31 @@ function main(phase, name) {
     manager.prepare();
   }
   const { file, args, cwd = STAGE, env } = manager[phase]();
-  const result = spawnSync(file, args, { cwd, env: phase === 'fetch' ? fetchEnv() : { ...process.env, ...env }, stdio: 'inherit' });
+  if (phase === 'install') {
+    process.exitCode = await offline(file, args, { cwd, env: { ...process.env, ...env } });
+    return;
+  }
+  // pip's errors are read, to add what its own do not say.
+  const read = name === 'pip';
+  const result = spawnSync(file, args, {
+    cwd,
+    env: fetchEnv(),
+    stdio: read ? ['ignore', 'inherit', 'pipe'] : 'inherit',
+    ...(read ? { encoding: 'utf8', maxBuffer: 32 * 1024 * 1024 } : {}),
+  });
   if (result.error !== undefined) throw result.error;
-  process.exit(result.status ?? 1);
+  if (read) {
+    process.stderr.write(result.stderr);
+    if (result.status !== 0 && /\b413 Client Error\b/.test(result.stderr)) {
+      process.stderr.write('\nA file this install needs is larger than the 100 MiB one download may be.\n');
+    }
+  }
+  process.exitCode = result.status ?? 1;
 }
 
 if (process.argv[1] !== undefined && import.meta.url === pathToFileURL(process.argv[1]).href) {
   try {
-    main(process.argv[2], process.argv[3]);
+    await main(process.argv[2], process.argv[3]);
   } catch (error) {
     console.error(error instanceof Error ? error.message : String(error));
     process.exit(1);

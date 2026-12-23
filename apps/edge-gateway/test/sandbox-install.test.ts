@@ -240,7 +240,8 @@ describe('the handlers that let an install out', () => {
   it('refuses a download that says it is over 100 MiB', async () => {
     await whileOpen(async ({ env }) => {
       registry(() => new Response('x', { headers: { 'content-length': String(100 * 1024 * 1024 + 1) } }));
-      expect((await lockfileEgress(new Request(URL_), env, context)).status).toBe(403);
+      // Its own status, so the manager in the container can say which limit it met.
+      expect((await lockfileEgress(new Request(URL_), env, context)).status).toBe(413);
     });
   });
 
@@ -675,6 +676,14 @@ describe('a run that installs with pnpm, yarn or pip', () => {
     expect(instance.execs.map((exec) => exec.argv)).not.toContainEqual(REQUEST.command);
   });
 
+  it.each(MANAGED)('%s: a full disk during the offline install is not the project failing', async (_manager, command) => {
+    const { result, instance } = await run(command, {
+      exec: (argv) => (argv.includes('/opt/gitvise/install.mjs') && argv.includes('install') && !argv.includes('fetch') ? { exitCode: 75, stdout: '', stderr: 'full' } : undefined),
+    });
+    expect(result).toMatchObject({ installFailure: 'download', exitCode: 75, stderr: 'full' });
+    expect(instance.execs.map((exec) => exec.argv)).not.toContainEqual(REQUEST.command);
+  });
+
   it('keeps pnpm from turning into the version the project names, which the step could not download', async () => {
     const values: (string | undefined)[] = [];
     for (const [, command] of MANAGED) {
@@ -682,6 +691,19 @@ describe('a run that installs with pnpm, yarn or pip', () => {
       values.push(instance.leasedEnv?.['npm_config_manage_package_manager_versions']);
     }
     expect(values).toEqual(['false', undefined, undefined]);
+  });
+
+  it('says what had no time left when the download took it all', async () => {
+    const realNow = Date.now.bind(Date);
+    let late = 0;
+    vi.spyOn(Date, 'now').mockImplementation(() => realNow() + late);
+    const { result } = await run(['pnpm', 'fetch'], {
+      exec: (argv) => {
+        if (argv.includes('fetch')) late = INSTALL.timeoutMs;
+        return undefined;
+      },
+    });
+    expect(result).toMatchObject({ installFailure: 'script', timedOut: true, stderr: 'no time was left to install what was downloaded' });
   });
 
   it('puts what pip installs for the user on the step’s PATH', async () => {

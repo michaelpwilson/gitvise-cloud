@@ -535,13 +535,21 @@ async function runAfterInstall(
   if (after !== undefined) {
     const leftMs = install.timeoutMs - tookMs;
     if (leftMs < MIN_TIMEOUT_MS) {
-      return { ...notRun('script', 'no install time was left for the install scripts'), exitCode: EXIT_TIMED_OUT, timedOut: true };
+      const why = manager === undefined ? 'no install time was left for the install scripts' : 'no time was left to install what was downloaded';
+      return { ...notRun('script', why), exitCode: EXIT_TIMED_OUT, timedOut: true };
     }
     const scripts = await lease.executeOnce(after, leftMs);
-    if (scripts.exitCode !== 0 || scripts.timedOut) return failed('script', scripts);
+    if (scripts.exitCode !== 0 || scripts.timedOut) {
+      // The offline install of a manager says when the disk filled: nothing of the project's failed.
+      const full = manager !== undefined && scripts.exitCode === EXIT_DISK_FULL;
+      return failed(full ? 'download' : 'script', scripts);
+    }
   }
   return lease.executeOnce(request.command, request.timeoutMs);
 }
+
+/** `container/install.mjs`'s status for a disk that filled during the offline install. */
+const EXIT_DISK_FULL = 75;
 
 /** The failing step's result. A command that timed out with exit 0 still reads as a failure. */
 function failed(installFailure: SandboxInstallFailure, result: SandboxExecResult): StagedExecResult {

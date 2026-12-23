@@ -4,7 +4,7 @@
 //   node --test scripts/install-stage.test.mjs     (part of `npm test`)
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, truncateSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
@@ -12,6 +12,8 @@ import { cleanRequirements } from '../container/install.mjs';
 
 const SCRIPT = new URL('../container/install.mjs', import.meta.url).pathname;
 const HASH = `--hash=sha256:${'a'.repeat(64)}`;
+/** The image reads npm's own `semver`; this machine has the repository's. */
+const SEMVER = new URL('../../../node_modules/semver/package.json', import.meta.url).pathname;
 
 test('a requirements file is rewritten from what was understood, and nothing else reaches pip', () => {
   const text = [
@@ -56,6 +58,8 @@ function project(files) {
   const install = path.join(root, 'install');
   const tools = path.join(root, 'tools');
   mkdirSync(tools, { recursive: true });
+  // Where the version of the image's pnpm is read: two directories above its entry file.
+  writeFileSync(path.join(root, 'package.json'), '{"version":"10.34.10"}');
   for (const [name, content] of Object.entries(files)) {
     mkdirSync(path.dirname(path.join(workspace, name)), { recursive: true });
     writeFileSync(path.join(workspace, name), content);
@@ -66,16 +70,17 @@ function project(files) {
       `#!${process.execPath}
 const fs = require('fs'), path = require('path');
 const list = (d, p = '') => fs.readdirSync(path.join(d, p), { withFileTypes: true }).flatMap((e) => e.isDirectory() ? list(d, path.join(p, e.name)) : [path.join(p, e.name)]);
+if (process.env.FAKE_STDERR || process.env.FAKE_STDOUT) { process.stderr.write(process.env.FAKE_STDERR ?? ''); process.stdout.write(process.env.FAKE_STDOUT ?? ''); process.exit(Number(process.env.FAKE_STATUS ?? 1)); }
 console.log(JSON.stringify({ tool: '${tool}', args: process.argv.slice(2), cwd: process.cwd(), env: process.env, files: list(process.cwd()).sort() }));
 `,
     );
     chmodSync(path.join(tools, tool), 0o755);
   }
-  const run = (phase, manager) => {
+  const run = (phase, manager, extra = {}) => {
     const result = spawnSync(process.execPath, [SCRIPT, phase, manager], {
       cwd: workspace,
       encoding: 'utf8',
-      env: { GITVISE_WORKSPACE: workspace, GITVISE_INSTALL_DIR: install, GITVISE_TOOLS: tools, NODE_EXTRA_CA_CERTS: '/ca.crt' },
+      env: { GITVISE_WORKSPACE: workspace, GITVISE_INSTALL_DIR: install, GITVISE_TOOLS: tools, NODE_EXTRA_CA_CERTS: '/ca.crt', GITVISE_SEMVER: SEMVER, ...extra },
     });
     return { ...result, call: result.stdout.startsWith('{') ? JSON.parse(result.stdout) : undefined };
   };
@@ -251,6 +256,197 @@ test('pnpm’s config dependencies are refused: they would be fetched by the ins
     assert.notEqual(status, 0);
     assert.equal(stdout, '');
     assert.match(stderr, /configDependencies/);
+  } finally {
+    p.done();
+  }
+});
+
+test('pnpm’s offline install leaves the build list to the project, as its own CI does', () => {
+  const p = project({ 'pnpm-lock.yaml': '' });
+  try {
+    p.run('fetch', 'pnpm');
+    const { call } = p.run('install', 'pnpm');
+    assert.ok(!call.args.some((arg) => /dangerously/i.test(arg)));
+  } finally {
+    p.done();
+  }
+});
+
+test('yarn’s offline install does not stop on the project’s engines, as npm and pnpm do not', () => {
+  const p = project({ 'package.json': '{"engines":{"node":"20.x"}}', 'yarn.lock': '' });
+  try {
+    p.run('fetch', 'yarn');
+    assert.ok(p.run('install', 'yarn').call.args.includes('--ignore-engines'));
+  } finally {
+    p.done();
+  }
+});
+
+test('yarn’s download copies what parses: a byte-order mark is stripped, a broken fixture is left out', () => {
+  const p = project({
+    'package.json': '\uFEFF{"name":"a","packageManager":"yarn@1.22.19"}',
+    'fixtures/broken/package.json': '{ not json',
+    'fixtures/null/package.json': 'null',
+    'yarn.lock': '# yarn lockfile v1\n',
+  });
+  try {
+    const { status, stderr, call } = p.run('fetch', 'yarn');
+    assert.equal(status, 0, stderr);
+    assert.deepEqual(staged(call), ['package.json', 'yarn.lock']);
+    assert.equal(readFileSync(path.join(call.cwd, 'package.json'), 'utf8'), '{"name":"a"}');
+  } finally {
+    p.done();
+  }
+});
+
+test('yarn’s root package.json must parse', () => {
+  const p = project({ 'package.json': '{ not json', 'yarn.lock': '' });
+  try {
+    const { status, stdout, stderr } = p.run('fetch', 'yarn');
+    assert.notEqual(status, 0);
+    assert.equal(stdout, '');
+    assert.match(stderr, /package\.json is not valid JSON/);
+  } finally {
+    p.done();
+  }
+});
+
+for (const [what, manager, linked, files] of [
+  ['a patch', 'pnpm', 'patches', { 'pnpm-lock.yaml': PATCHED }],
+  ['a lockfile', 'yarn', 'sub', { 'package.json': '{}' }],
+]) {
+  test(`${what} is not read through a directory that is a link out of the repository`, () => {
+    const p = project(files);
+    try {
+      const outside = path.join(p.root, 'outside');
+      mkdirSync(outside);
+      for (const name of ['b.patch', '@s__c.patch', 'yarn.lock']) writeFileSync(path.join(outside, name), 'from outside');
+      symlinkSync(outside, path.join(p.workspace, linked));
+      if (manager === 'yarn') symlinkSync(path.join(linked, 'yarn.lock'), path.join(p.workspace, 'yarn.lock'));
+      const { status, stdout, stderr } = p.run('fetch', manager);
+      assert.notEqual(status, 0);
+      assert.equal(stdout, '');
+      assert.match(stderr, /file of the repository|at most/);
+    } finally {
+      p.done();
+    }
+  });
+}
+
+test('a project whose engines.pnpm excludes the sandbox’s pnpm is told so', () => {
+  const p = project({ 'package.json': '{"engines":{"pnpm":"^9.0.0"}}', 'pnpm-lock.yaml': '' });
+  try {
+    const { status, stdout, stderr } = p.run('fetch', 'pnpm');
+    assert.notEqual(status, 0);
+    assert.equal(stdout, '');
+    assert.match(stderr, /engines\.pnpm asks for \^9\.0\.0, and the sandbox has pnpm 10\.34\.10/);
+  } finally {
+    p.done();
+  }
+});
+
+for (const range of ['>=9', '^10.0.0', 'not a range']) {
+  test(`engines.pnpm ${range} is left to pnpm`, () => {
+    const p = project({ 'package.json': JSON.stringify({ engines: { pnpm: range } }), 'pnpm-lock.yaml': '' });
+    try {
+      assert.equal(p.run('fetch', 'pnpm').status, 0);
+    } finally {
+      p.done();
+    }
+  });
+}
+
+test('a lockfile may be up to 20 MiB, and the reason past it says so', () => {
+  const p = project({ 'package.json': '{}', 'yarn.lock': '', 'pnpm-lock.yaml': '' });
+  try {
+    for (const [manager, file] of [['yarn', 'yarn.lock'], ['pnpm', 'pnpm-lock.yaml']]) {
+      truncateSync(path.join(p.workspace, file), 20 * 1024 * 1024);
+      assert.equal(p.run('fetch', manager).status, 0, manager);
+      truncateSync(path.join(p.workspace, file), 20 * 1024 * 1024 + 1);
+      const { status, stderr } = p.run('fetch', manager);
+      assert.notEqual(status, 0);
+      assert.match(stderr, /at most 20 MiB/);
+    }
+  } finally {
+    p.done();
+  }
+});
+
+test('hundreds of fixture package.json files do not stop yarn', () => {
+  const files = { 'package.json': '{}', 'yarn.lock': '' };
+  for (let i = 0; i < 600; i += 1) files[`fixtures/f${i}/package.json`] = '{}';
+  const p = project(files);
+  try {
+    const { status, stderr } = p.run('fetch', 'yarn');
+    assert.equal(status, 0, stderr);
+  } finally {
+    p.done();
+  }
+});
+
+for (const index of ['--index-url https://pypi.org/simple', '--index-url https://pypi.org/simple/']) {
+  test(`pip drops the line \`${index}\`, the index it uses anyway`, () => {
+    assert.equal(cleanRequirements(`${index}\nsix==1.16.0 ${HASH}\n`), `six==1.16.0 ${HASH}\n`);
+  });
+}
+
+test('a marker may hold a comma', () => {
+  const line = `six==1.16.0 ; python_version in "3.10, 3.11" ${HASH}`;
+  assert.equal(cleanRequirements(line), `${line}\n`);
+});
+
+test('pip’s failure on a file over the limit says why', () => {
+  const p = project({ 'requirements.txt': `six==1.16.0 ${HASH}\n` });
+  try {
+    // The fetch runs with a cleared environment, so the stand-in is told by a file of its own.
+    const tool = path.join(p.root, 'tools', 'python3');
+    writeFileSync(tool, `#!${process.execPath}\nprocess.stderr.write('ERROR: 413 Client Error: Payload Too Large for url: https://files.pythonhosted.org/x.whl\\n');process.exit(1);\n`);
+    const { status, stderr } = p.run('fetch', 'pip');
+    assert.equal(status, 1);
+    assert.match(stderr, /413 Client Error/);
+    assert.match(stderr, /larger than the 100 MiB one download may be/);
+  } finally {
+    p.done();
+  }
+});
+
+test('config dependencies named in package.json are refused too', () => {
+  const p = project({ 'package.json': '{"pnpm":{"configDependencies":{"x":"1.0.0+sha512-a"}}}', 'pnpm-lock.yaml': '' });
+  try {
+    const { status, stdout, stderr } = p.run('fetch', 'pnpm');
+    assert.notEqual(status, 0);
+    assert.equal(stdout, '');
+    assert.match(stderr, /configDependencies are not supported/);
+  } finally {
+    p.done();
+  }
+});
+
+for (const [manager, stream, said] of [
+  ['pnpm', 'FAKE_STDOUT', ' ERR_PNPM_ENOSPC  ENOSPC: no space left on device, copyfile'],
+  ['yarn', 'FAKE_STDERR', 'error Error: ENOSPC: no space left on device, copyfile'],
+  ['pip', 'FAKE_STDERR', 'OSError: [Errno 28] No space left on device'],
+]) {
+  test(`${manager}: a disk that fills during the offline install is told apart from a failing project`, () => {
+    const p = project({ 'package.json': '{}', 'yarn.lock': '', 'pnpm-lock.yaml': '', 'requirements.txt': `six==1.16.0 ${HASH}\n` });
+    try {
+      p.run('fetch', manager);
+      const { status, stdout, stderr } = p.run('install', manager, { [stream]: `${said}\n` });
+      assert.equal(status, 75);
+      assert.match(stream === 'FAKE_STDOUT' ? stdout : stderr, new RegExp(said.slice(-20)));
+      assert.match(stderr, /The sandbox’s disk is full/);
+    } finally {
+      p.done();
+    }
+  });
+}
+
+test('a script that exits 75 on its own does not read as a full disk', () => {
+  const p = project({ 'package.json': '{}', 'yarn.lock': '' });
+  try {
+    p.run('fetch', 'yarn');
+    const { status } = p.run('install', 'yarn', { FAKE_STDERR: 'no\n', FAKE_STATUS: '75' });
+    assert.equal(status, 1);
   } finally {
     p.done();
   }

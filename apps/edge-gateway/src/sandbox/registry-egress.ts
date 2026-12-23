@@ -153,20 +153,20 @@ export class DownloadBudget {
 export async function fetchListed(url: string, spend: (bytes: number) => boolean): Promise<Response> {
   const response = await fetch(new Request(url, { headers: { accept: '*/*' }, redirect: 'manual' }));
   if (response.status >= 300 && response.status < 400) return discard(response, 'redirects are not followed');
-  if (Number(response.headers.get('content-length') ?? 0) > MAX_DOWNLOAD_BYTES) return discard(response, 'the download is too large');
+  if (Number(response.headers.get('content-length') ?? 0) > MAX_DOWNLOAD_BYTES) return discard(response, 'the download is too large', 413);
 
   const headers = new Headers(response.headers);
   headers.delete(EGRESS_CLOSED_HEADER);
   return new Response(response.body?.pipeThrough(capped(spend)) ?? null, { status: response.status, headers });
 }
 
-function refused(why: string): Response {
-  return new Response(why, { status: 403 });
+function refused(why: string, status = 403): Response {
+  return new Response(why, { status });
 }
 
-async function discard(response: Response, why: string): Promise<Response> {
+async function discard(response: Response, why: string, status = 403): Promise<Response> {
   await response.body?.cancel();
-  return refused(why);
+  return refused(why, status);
 }
 
 /** Breaks a body that passes the limit of one download, or of the install, whatever its headers said. */
