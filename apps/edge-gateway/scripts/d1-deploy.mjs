@@ -27,6 +27,8 @@
  *   GITVISE_DEPLOY_ENV      `staging` targets gitvise-staging through wrangler.staging.jsonc. Unset means production.
  *   GITVISE_API_DRIZZLE_D1  path to the Drizzle folder (default: ../../../gitvise/apps/api/drizzle-d1)
  *   GITVISE_D1_TARGET       `remote` (default) or `local`. `local` exists so the apply path can be exercised safely.
+ *   GITVISE_CONTAINERS_ROLLOUT  `immediate` replaces production containers at once, as staging always does. It
+ *                           interrupts whatever runs in them. Unset keeps the gradual rollout; other values are refused.
  *
  * Requires Node 22.13 or later (for the built-in `node:sqlite`).
  */
@@ -45,6 +47,12 @@ if (deployEnv !== 'production' && deployEnv !== 'staging') {
   process.exit(1);
 }
 const staging = deployEnv === 'staging';
+// Checked here, before anything is read or applied.
+const rollout = process.env.GITVISE_CONTAINERS_ROLLOUT;
+if (rollout !== undefined && rollout !== 'immediate') {
+  console.error(`[d1-deploy] ERROR: unknown GITVISE_CONTAINERS_ROLLOUT "${rollout}". Use "immediate" or leave it unset.`);
+  process.exit(1);
+}
 const DATABASE = staging ? 'gitvise-staging' : 'gitvise';
 /** Appended to every Wrangler call, so no call can read the production config by default while staging is the target. */
 const configArgs = staging ? ['--config', 'wrangler.staging.jsonc'] : [];
@@ -223,8 +231,9 @@ function main() {
 
   log('deploying the gateway');
   // Staging replaces its containers at once: there is no traffic to protect, and a gradual rollout would leave the
-  // old image serving the checks that follow a deploy.
-  const deployArgs = staging ? ['deploy', ...configArgs, '--containers-rollout=immediate'] : ['deploy'];
+  // old image serving the checks that follow a deploy. Production does so only when asked.
+  const immediate = staging || rollout === 'immediate';
+  const deployArgs = ['deploy', ...configArgs, ...(immediate ? ['--containers-rollout=immediate'] : [])];
   let commitArgs;
   try {
     // Which commits this gateway is built from, for /api/health. See scripts/commit-vars.mjs.
