@@ -256,6 +256,16 @@ async function onDisputeClosed(event: StripeEvent, deps: CreditEventDeps): Promi
   return 'applied';
 }
 
+/** A subscription other than the one the organization's live Team is. */
+function isSecondSubscription(team: { readonly stripe_subscription_id: string; readonly status: string }, subscriptionId: string): boolean {
+  return team.stripe_subscription_id !== subscriptionId && !['canceled', 'incomplete_expired', 'incomplete'].includes(team.status);
+}
+
+/** Someone is paying twice. Nothing here cancels or refunds it: an operator does, in Stripe. Ids only. */
+function secondSubscription(event: StripeEvent, orgId: string, kept: string, extra: string): void {
+  console.error(JSON.stringify({ event: 'usage_credits.second_team_subscription', stripeEvent: event.id, orgId, kept, extra }));
+}
+
 /** Checkout finished for a Team. The subscription's own events carry the status; this links it to the organization at once. */
 async function onTeamCheckout(event: StripeEvent, deps: CreditEventDeps, metadata: Record<string, string>): Promise<CreditEventOutcome> {
   const session = event.data.object;
@@ -265,6 +275,11 @@ async function onTeamCheckout(event: StripeEvent, deps: CreditEventDeps, metadat
   if (!(await organizationExists(deps.db, orgId))) return 'ignored';
   const seats = /^\d{1,5}$/.test(metadata['seats'] ?? '') ? Math.max(1, Number(metadata['seats'])) : 1;
   const paid = stringField(session, 'payment_status') !== 'unpaid';
+  const existing = await findTeam(deps.db, orgId);
+  if (existing !== null && isSecondSubscription(existing, subscriptionId)) {
+    if (paid) secondSubscription(event, orgId, existing.stripe_subscription_id, subscriptionId);
+    return 'ignored';
+  }
   await upsertTeam(deps, {
     orgId,
     customerId: stringField(session, 'customer') ?? null,
@@ -297,7 +312,10 @@ async function onSubscription(event: StripeEvent, deps: CreditEventDeps): Promis
   if (!(await organizationExists(deps.db, orgId))) return 'ignored';
   const existing = await findTeam(deps.db, orgId);
   // Another subscription's event must not rewrite the Team the organization has now.
-  if (existing !== null && existing.stripe_subscription_id !== subscriptionId && !['canceled', 'incomplete_expired', 'incomplete'].includes(existing.status)) {
+  if (existing !== null && isSecondSubscription(existing, subscriptionId)) {
+    if (['active', 'trialing', 'past_due'].includes(stringField(subscription, 'status') ?? '') && event.type !== 'customer.subscription.deleted') {
+      secondSubscription(event, orgId, existing.stripe_subscription_id, subscriptionId);
+    }
     return 'ignored';
   }
   const item = firstItem(subscription);

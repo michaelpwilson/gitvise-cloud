@@ -19,35 +19,48 @@ import { createUsageCreditsStore } from './usage-credits';
 export const creditRoutes = new Hono<AppEnv>();
 
 /**
- * Which organization a billing request is about: the one of the caller's credential, or the one `?org=` names.
+ * Which organization a billing request is about, and the role the person has in it now.
  *
- * The id from the browser is never trusted. For another organization, the signed-in person's role in it is read from
- * the database. An owner or admin acts on it. A member is told to ask one. Anyone else, and an API key (it belongs to
- * one organization), gets the answer an organization that does not exist gets. After this, `principal.orgId` is the
- * organization the request is about.
+ * The organization is the one of the caller's credential, or the one `?org=` names. The id from the browser is never
+ * trusted, and neither is the role a session was signed in with: both come from `organization_members` on every
+ * session request. For another organization, anyone outside it, and an API key (it belongs to one organization), gets
+ * the answer an organization that does not exist gets. A member of it is told to ask an owner or admin, except where
+ * `members` lets them in. After this, `principal.orgId` and `principal.role` are those of the request.
  */
-export const billingAccount: MiddlewareHandler<AppEnv> = async (c, next) => {
-  const principal = c.get('principal');
-  const asked = c.req.query('org');
-  if (asked === undefined || asked === principal.orgId) return next();
-  const row =
-    principal.via === 'session'
-      ? await c.env.D1.prepare('SELECT role FROM organization_members WHERE organization_id = ?1 AND user_id = ?2')
-          .bind(asked, principal.userId)
-          .first<{ role: string }>()
-      : null;
-  if (row === null) return c.json({ error: { code: 'NOT_FOUND', message: 'no such organization' } }, 404);
-  if (row.role !== 'owner' && row.role !== 'admin') {
-    return c.json({ error: { code: 'FORBIDDEN', message: 'ask an owner or admin of the organization' } }, 403);
-  }
-  c.set('principal', { ...principal, orgId: asked });
-  c.set('otherOrgBilling', true);
-  return next();
-};
+function accountFor(members: boolean): MiddlewareHandler<AppEnv> {
+  return async (c, next) => {
+    const principal = c.get('principal');
+    const asked = c.req.query('org') ?? principal.orgId;
+    const other = asked !== principal.orgId;
+    const row =
+      principal.via === 'session'
+        ? await c.env.D1.prepare('SELECT role FROM organization_members WHERE organization_id = ?1 AND user_id = ?2')
+            .bind(asked, principal.userId)
+            .first<{ role: string }>()
+        : null;
+    if (other && row === null) return c.json({ error: { code: 'NOT_FOUND', message: 'no such organization' } }, 404);
+    // An API key keeps the role it was made with, for the one organization it belongs to.
+    if (principal.via !== 'session') return next();
+    // Someone with no membership of their session's organization keeps a member's reads and nothing more.
+    const role = row?.role ?? 'member';
+    if (other && !members && role !== 'owner' && role !== 'admin') {
+      return c.json({ error: { code: 'FORBIDDEN', message: 'ask an owner or admin of the organization' } }, 403);
+    }
+    c.set('principal', { ...principal, orgId: asked, role: role === 'owner' ? 'owner' : 'member' });
+    c.set('billingRole', role);
+    if (other) c.set('otherOrgBilling', true);
+    return next();
+  };
+}
+
+/** Billing that only an owner or admin of another organization may reach. */
+export const billingAccount = accountFor(false);
+/** Billing a member of another organization may read too: the caps that stop their own work. */
+const billingMember = accountFor(true);
 
 /**
- * Owners and admins. The gateway's session knows two roles, `owner` and `member`, so an admin is looked up on the
- * user's own row for the organization the session is for.
+ * Owners and admins. A session's role is the membership `billingAccount` read. An API key knows two roles, `owner` and
+ * `member`, so an admin is looked up on the user's own row for its organization.
  */
 export const requireBillingAdmin: MiddlewareHandler<AppEnv> = async (c, next) => {
   if (!(await isBillingAdmin(c))) {
@@ -57,8 +70,8 @@ export const requireBillingAdmin: MiddlewareHandler<AppEnv> = async (c, next) =>
 };
 
 export async function isBillingAdmin(c: Context<AppEnv>): Promise<boolean> {
-  // `billingAccount` lets only an owner or admin of another organization through. The session's role is not theirs there.
-  if (c.get('otherOrgBilling') === true) return true;
+  const membership = c.get('billingRole');
+  if (membership !== undefined) return membership === 'owner' || membership === 'admin';
   const principal = c.get('principal');
   if (principal.role === 'owner') return true;
   const row = await c.env.D1.prepare('SELECT role FROM users WHERE id = ?1 AND org_id = ?2')
@@ -106,6 +119,8 @@ creditRoutes.post('/team', billingAccount, requireBillingAdmin, async (c) => {
     userId,
     seats: body.seats,
     seatPriceId: c.env.STRIPE_PRICE_TEAM_SEAT,
+    locks: c.env.KV_ENTRIES,
+    now: Date.now(),
     returnOrg: c.get('otherOrgBilling') === true ? orgId : undefined,
   });
   return c.json(started, 201);
@@ -138,14 +153,23 @@ function capIdOf(value: unknown, label: string): string | null {
 }
 
 /**
- * The monthly spend limits in force, each with what has been spent and held against it this UTC month. Any member
- * may read them: a member who is refused for a cap is told which one.
+ * The monthly spend limits in force, each with what has been spent and held against it this UTC month. An owner or
+ * admin reads them all. A member reads the ones that can stop their own work: their own, the repositories' (one, with
+ * `?repo=`), and the organization's once it has been reached. Never another person's.
  */
-creditRoutes.get('/caps', billingAccount, async (c) => {
-  const { orgId } = c.get('principal');
+creditRoutes.get('/caps', billingMember, async (c) => {
+  const { orgId, userId } = c.get('principal');
   const store = createUsageCreditsStore(c.env.D1);
   const wallet = await store.findWallet('org', orgId);
-  const caps = wallet === undefined ? [] : await store.listCaps(wallet.id);
+  const all = wallet === undefined ? [] : await store.listCaps(wallet.id);
+  const repo = c.req.query('repo');
+  const caps = (await isBillingAdmin(c))
+    ? all
+    : all.filter((cap) => {
+        if (cap.userId !== null) return cap.userId === userId;
+        if (cap.repoId !== null) return repo === undefined || cap.repoId === repo;
+        return cap.spentMicro >= (cap.monthlyLimitMicro ?? 0);
+      });
   return c.json({
     caps: caps.map((cap) => ({ userId: cap.userId, repoId: cap.repoId, monthlyLimitMicro: cap.monthlyLimitMicro, spentMicro: cap.spentMicro })),
   });

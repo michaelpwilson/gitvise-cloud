@@ -10,6 +10,7 @@ import {
 } from '@galelight/usage-credits';
 import { stringField, stripeRequest, type StripeObject } from './stripe';
 import type { StripeAccess } from './stripe-access';
+import type { GatewayKvEntry } from '../kv/gateway-kv-entry';
 
 /**
  * Buying Galelight Usage Credits and Team seats through Stripe Checkout.
@@ -23,6 +24,11 @@ import type { StripeAccess } from './stripe-access';
  */
 
 type ReadyStripe = Extract<StripeAccess, { ok: true }>;
+/** Where an open Team checkout is noted: one Durable Object per organization. */
+type Locks = DurableObjectNamespace<GatewayKvEntry>;
+/** Stripe needs a Checkout Session to live at least 30 minutes. */
+const TEAM_CHECKOUT_WINDOW_S = 30 * 60;
+const TEAM_CHECKOUT_SPARE_S = 2 * 60;
 type Params = [string, string][];
 
 const MICRO_PER_CENT = MICRO_USD_PER_USD / 100;
@@ -164,12 +170,17 @@ export interface TeamCheckoutInput {
   /** A Stripe price id for one seat a month. Empty sends the $15 price inline. */
   readonly seatPriceId?: string | undefined;
   readonly returnOrg?: string | undefined;
+  readonly locks: Locks;
+  readonly now: number;
 }
 
 /**
  * Starts a Team subscription: $15 a seat a month, charged by Stripe Billing and never taken from Usage Credits. A
  * personal account cannot be a Team (a Team is an organization that shares one balance), and an organization with a
  * Team changes its seats instead of buying a second one.
+ *
+ * One checkout is open at a time for an organization, so two admins cannot both pay for one. The session ends by
+ * itself after 32 to 62 minutes, and only then can another be started.
  */
 export async function startTeamCheckout(input: TeamCheckoutInput): Promise<CheckoutStarted & { readonly seats: number }> {
   const seats = teamSeats(input.seats);
@@ -183,6 +194,19 @@ export async function startTeamCheckout(input: TeamCheckoutInput): Promise<Check
   }
   if (teamOpen(await findTeam(input.db, input.orgId))) {
     throw new GalelightError('CONFLICT', 'this organization already has a Team: change its seats instead');
+  }
+  await refuseFewerSeatsThanPeople(input.db, input.orgId, seats);
+  const nowSeconds = Math.floor(input.now / 1000);
+  const window = Math.floor(nowSeconds / TEAM_CHECKOUT_WINDOW_S);
+  // Fixed by the window, so a repeat of the same request is the same request to Stripe.
+  const expiresAt = (window + 2) * TEAM_CHECKOUT_WINDOW_S + TEAM_CHECKOUT_SPARE_S;
+  const open = input.locks.getByName(`team-checkout:${input.orgId}`);
+  if (!(await open.put(String(expiresAt), { ifAbsent: true, ttlMs: expiresAt * 1000 - input.now }))) {
+    const until = Number(await open.get());
+    throw new GalelightError(
+      'CONFLICT',
+      `a Team checkout is already open for this organization: finish it, or try again after ${new Date(until * 1000).toISOString().slice(11, 16)} UTC`,
+    );
   }
   const priceId = (input.seatPriceId ?? '').trim();
   const price: Params =
@@ -198,6 +222,7 @@ export async function startTeamCheckout(input: TeamCheckoutInput): Promise<Check
     ['mode', 'subscription'],
     ...returnUrls(input.stripe, 'team', input.returnOrg),
     ['client_reference_id', input.orgId],
+    ['expires_at', String(expiresAt)],
     ['line_items[0][quantity]', String(seats)],
     ...price,
     ['metadata[kind]', 'team'],
@@ -208,8 +233,15 @@ export async function startTeamCheckout(input: TeamCheckoutInput): Promise<Check
     ['subscription_data[metadata][orgId]', input.orgId],
     ...(org.stripe_customer_id === null ? [] : ([['customer', org.stripe_customer_id]] as Params)),
   ];
-  const session = sessionOf(await stripeRequest(input.stripe.secretKey, 'POST', '/checkout/sessions', params, input.stripe.fetchImpl));
-  return { ...session, seats };
+  try {
+    const session = sessionOf(
+      await stripeRequest(input.stripe.secretKey, 'POST', '/checkout/sessions', params, input.stripe.fetchImpl, `team-checkout:${input.orgId}:${window}`),
+    );
+    return { ...session, seats };
+  } catch (error) {
+    await open.delete();
+    throw error;
+  }
 }
 
 /**
@@ -227,8 +259,40 @@ export async function changeTeamSeats(input: {
   if (team === null || !['active', 'trialing', 'past_due'].includes(team.status)) {
     throw new GalelightError('INVALID_STATE', 'there is no Team subscription to change');
   }
-  const { secretKey, fetchImpl } = input.stripe;
-  const id = encodeURIComponent(team.stripe_subscription_id);
+  await refuseFewerSeatsThanPeople(input.db, input.orgId, seats);
+  // Fewer seats are written here before Stripe is asked, in one statement that counts the people: nobody can then be
+  // added into a seat that is being given up. More seats are written only by Stripe's webhook.
+  if (seats < team.seats) {
+    const lowered = await input.db
+      .prepare(
+        `UPDATE team_subscriptions SET seats = ?1
+          WHERE org_id = ?2 AND (SELECT COUNT(*) FROM organization_members WHERE organization_id = ?2) <= ?1`,
+      )
+      .bind(seats, input.orgId)
+      .run();
+    if ((lowered.meta.changes ?? 0) === 0) await refuseFewerSeatsThanPeople(input.db, input.orgId, seats);
+  }
+  try {
+    await changeStripeSeats(input.stripe, team.stripe_subscription_id, seats);
+  } catch (error) {
+    await input.db.prepare('UPDATE team_subscriptions SET seats = ?1 WHERE org_id = ?2 AND seats = ?3').bind(team.seats, input.orgId, seats).run();
+    throw error;
+  }
+  return { seats };
+}
+
+/** A Team holds at most as many people as it has seats, the owner included. Agents and pending invites are free. */
+async function refuseFewerSeatsThanPeople(db: D1Database, orgId: string, seats: number): Promise<void> {
+  const row = await db.prepare('SELECT COUNT(*) AS n FROM organization_members WHERE organization_id = ?1').bind(orgId).first<{ n: number }>();
+  const people = row?.n ?? 0;
+  if (seats < people) {
+    throw new GalelightError('CONFLICT', `this organization has ${people} people, so it needs at least ${people} seats`);
+  }
+}
+
+async function changeStripeSeats(stripe: ReadyStripe, subscriptionId: string, seats: number): Promise<void> {
+  const { secretKey, fetchImpl } = stripe;
+  const id = encodeURIComponent(subscriptionId);
   const subscription = await stripeRequest(secretKey, 'GET', `/subscriptions/${id}`, [], fetchImpl);
   const itemId = firstItem(subscription)?.['id'];
   if (typeof itemId !== 'string') throw new GalelightError('UPSTREAM_FAILURE', 'Stripe returned a subscription without a line item');
@@ -243,7 +307,6 @@ export async function changeTeamSeats(input: {
     ],
     fetchImpl,
   );
-  return { seats };
 }
 
 /** A link to Stripe's customer portal, where the payer updates a card, sees invoices or cancels the Team. */

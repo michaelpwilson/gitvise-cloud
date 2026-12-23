@@ -11,7 +11,9 @@ export type AppEnv = {
   Variables: {
     principal: Principal;
     timer: RequestTimer;
-    /** Set when a billing request named another organization and the person is an owner or admin of it. */
+    /** The signed-in person's role in the organization a billing request is about, as the database has it now. */
+    billingRole?: string;
+    /** Set when a billing request named an organization other than the session's own. */
     otherOrgBilling?: true;
   };
 };

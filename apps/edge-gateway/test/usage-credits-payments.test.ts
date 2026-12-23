@@ -174,7 +174,10 @@ describe('Usage Credits top-ups', () => {
     expect((await post(env, member, '/api/billing/portal', {})).status).toBe(403);
     expect(stripe.calls).toHaveLength(0);
 
-    await testEnv.D1.prepare("UPDATE users SET role = 'admin' WHERE id = ?1").bind(member.userId).run();
+    // An admin is one by their membership of the organization.
+    await testEnv.D1.prepare("INSERT INTO organization_members (organization_id, user_id, role) VALUES (?1, ?2, 'admin')")
+      .bind(member.orgId, member.userId)
+      .run();
     expect((await post(env, member, '/api/billing/topup', { amountUsd: 5 })).status).toBe(201);
   });
 

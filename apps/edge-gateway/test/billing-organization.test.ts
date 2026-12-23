@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest';
+import { Hono } from 'hono';
+import { describe, expect, it, vi } from 'vitest';
 import { app } from '../src/app';
+import type { AppEnv } from '../src/app-env';
+import { billingAccount } from '../src/billing/credit-routes';
 import type { GatewayEnv } from '../src/env';
 import { computeStripeSignature } from '../src/billing/stripe';
 import { createUsageCreditsStore } from '../src/billing/usage-credits';
@@ -12,11 +15,17 @@ import { mintKey, bearer, registerAccount, type Account } from './support/auth';
  */
 
 function fakeStripe() {
-  const calls: { path: string; params: URLSearchParams }[] = [];
+  const calls: { path: string; params: URLSearchParams; headers: Headers }[] = [];
   const fetcher = {
     fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
-      calls.push({ path: url.pathname.replace(/^\/v1/, ''), params: new URLSearchParams(typeof init?.body === 'string' ? init.body : url.search) });
+      const path = url.pathname.replace(/^\/v1/, '');
+      calls.push({
+        path,
+        params: new URLSearchParams(typeof init?.body === 'string' ? init.body : url.search),
+        headers: new Headers(init?.headers),
+      });
+      if (path.startsWith('/subscriptions/')) return Response.json({ items: { data: [{ id: 'si_1', quantity: 2 }] } });
       return Response.json({ id: `cs_test_${crypto.randomUUID()}`, url: 'https://checkout.stripe.test/pay' });
     }) as typeof fetch,
   };
@@ -132,6 +141,8 @@ describe('billing for another organization', () => {
     const person = await registerAccount(env);
     const b = await organizationWith(person, 'member');
     for (const reply of await answers(env, person, b)) {
+      // Which cap stopped them is theirs to read (see below).
+      if (reply.path === '/api/billing/caps' && reply.status === 200) continue;
       expect(reply).toMatchObject({ status: 403, body: { error: { code: 'FORBIDDEN', message: 'ask an owner or admin of the organization' } } });
     }
     expect(stripe.calls).toHaveLength(0);
@@ -191,5 +202,171 @@ describe('billing for another organization', () => {
     expect(await balanceOf(b)).toBe(20_000_000);
     expect(await balanceOf(c)).toBe(0);
     expect(await balanceOf(person.orgId)).toBe(0);
+  });
+});
+
+async function giveTeam(orgId: string, subscriptionId: string, status = 'active') {
+  await testEnv.D1.batch([
+    testEnv.D1.prepare(
+      `INSERT INTO team_subscriptions (org_id, stripe_customer_id, stripe_subscription_id, status, seats, event_created, created_at, updated_at)
+       VALUES (?1, ?2, ?3, ?4, 2, 1, 1, 1)`,
+    ).bind(orgId, `cus_${orgId}`, subscriptionId, status),
+    testEnv.D1.prepare('UPDATE organizations SET stripe_customer_id = ?1 WHERE id = ?2').bind(`cus_${orgId}`, orgId),
+  ]);
+}
+
+describe('Team checkout, seats and the portal for another organization', () => {
+  it('starts a Team for B, carrying B’s id in the metadata and returning to B’s billing page', async () => {
+    const stripe = fakeStripe();
+    const env = httpEnv({ ...STRIPE_ON, STRIPE_FETCHER: stripe.fetcher });
+    const person = await registerAccount(env);
+    const b = await organizationWith(person, 'admin');
+    await testEnv.D1.prepare('UPDATE organizations SET stripe_customer_id = ?1 WHERE id = ?2').bind(`cus_${b}`, b).run();
+
+    expect((await send(env, person, 'POST', `/api/billing/team?org=${b}`, { seats: 3 })).status).toBe(201);
+
+    const { params, headers } = stripe.calls[0]!;
+    expect(params.get('customer')).toBe(`cus_${b}`);
+    expect(params.get('client_reference_id')).toBe(b);
+    expect(params.get('metadata[orgId]')).toBe(b);
+    expect(params.get('subscription_data[metadata][orgId]')).toBe(b);
+    expect(params.get('success_url')).toBe(`https://web.example.test/settings/billing?billing=team&org=${b}`);
+    expect(params.get('cancel_url')).toBe(`https://web.example.test/settings/billing?billing=cancelled&org=${b}`);
+    expect(headers.get('idempotency-key')).toMatch(new RegExp(`^team-checkout:${b}:\\d+$`));
+    const expiresIn = Number(params.get('expires_at')) - Math.floor(Date.now() / 1000);
+    expect(expiresIn).toBeGreaterThan(30 * 60);
+    expect(expiresIn).toBeLessThan(65 * 60);
+  });
+
+  it('refuses a second Team checkout while one is open, so two admins cannot both buy one', async () => {
+    const stripe = fakeStripe();
+    const env = httpEnv({ ...STRIPE_ON, STRIPE_FETCHER: stripe.fetcher });
+    const first = await registerAccount(env);
+    const second = await registerAccount(env);
+    const b = await organizationWith(first, 'owner');
+    await testEnv.D1.prepare("INSERT INTO organization_members (organization_id, user_id, role) VALUES (?1, ?2, 'admin')").bind(b, second.userId).run();
+
+    const both = await Promise.all([first, second].map((person) => send(env, person, 'POST', `/api/billing/team?org=${b}`, { seats: 2 })));
+    expect(both.map((response) => response.status).sort()).toEqual([201, 409]);
+    expect((await send(env, first, 'POST', `/api/billing/team?org=${b}`, { seats: 2 })).status).toBe(409);
+    expect(stripe.calls).toHaveLength(1);
+  });
+
+  it('lets a Team checkout be tried again when Stripe did not open one', async () => {
+    let fail = true;
+    const fetcher = {
+      fetch: (async () => {
+        if (fail) return Response.json({ error: { message: 'no' } }, { status: 500 });
+        return Response.json({ id: 'cs_test_retry', url: 'https://checkout.stripe.test/pay' });
+      }) as typeof fetch,
+    };
+    const env = httpEnv({ ...STRIPE_ON, STRIPE_FETCHER: fetcher });
+    const person = await registerAccount(env);
+    const b = await organizationWith(person, 'owner');
+    expect((await send(env, person, 'POST', `/api/billing/team?org=${b}`, { seats: 2 })).status).not.toBe(201);
+    fail = false;
+    expect((await send(env, person, 'POST', `/api/billing/team?org=${b}`, { seats: 2 })).status).toBe(201);
+  });
+
+  it('changes B’s seats and opens B’s customer portal', async () => {
+    const stripe = fakeStripe();
+    const env = httpEnv({ ...STRIPE_ON, STRIPE_FETCHER: stripe.fetcher });
+    const person = await registerAccount(env);
+    const b = await organizationWith(person, 'admin');
+    await giveTeam(b, `sub_${b}`);
+
+    expect((await send(env, person, 'POST', `/api/billing/seats?org=${b}`, { seats: 5 })).status).toBe(200);
+    expect(stripe.calls.map((call) => call.path)).toEqual([`/subscriptions/sub_${b}`, `/subscriptions/sub_${b}`]);
+    expect(stripe.calls[1]!.params.get('items[0][quantity]')).toBe('5');
+
+    expect((await send(env, person, 'POST', `/api/billing/portal?org=${b}`, {})).status).toBe(201);
+    expect(stripe.calls[2]!.params.get('customer')).toBe(`cus_${b}`);
+    expect(stripe.calls[2]!.params.get('return_url')).toBe(`https://web.example.test/settings/billing?org=${b}`);
+  });
+
+  it('refuses fewer seats than the organization has people', async () => {
+    const stripe = fakeStripe();
+    const env = httpEnv({ ...STRIPE_ON, STRIPE_FETCHER: stripe.fetcher });
+    const person = await registerAccount(env);
+    const other = await registerAccount(env);
+    const b = await organizationWith(person, 'owner');
+    await testEnv.D1.prepare("INSERT INTO organization_members (organization_id, user_id, role) VALUES (?1, ?2, 'member')").bind(b, other.userId).run();
+    await giveTeam(b, `sub_${b}`);
+
+    const refused = await send(env, person, 'POST', `/api/billing/seats?org=${b}`, { seats: 1 });
+    expect(refused.status).toBe(409);
+    expect(await refused.text()).toContain('2 people');
+    expect(stripe.calls).toHaveLength(0);
+    expect((await send(env, person, 'POST', `/api/billing/seats?org=${b}`, { seats: 2 })).status).toBe(200);
+  });
+
+  it('keeps the first Team and logs an error when a second subscription is paid', async () => {
+    const env = httpEnv(STRIPE_ON);
+    const person = await registerAccount(env);
+    const b = await organizationWith(person, 'owner');
+    await giveTeam(b, `sub_first_${b}`);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+
+    const session = { id: 'cs_2', subscription: 'sub_second', payment_status: 'paid', client_reference_id: b, metadata: { kind: 'team', orgId: b, seats: '2' } };
+    await deliver(env, { id: uniqueId('evt'), type: 'checkout.session.completed', data: { object: session } });
+    const subscription = { id: 'sub_second', status: 'active', customer: 'cus_x', metadata: { kind: 'team', orgId: b }, items: { data: [{ id: 'si_2', quantity: 2 }] } };
+    await deliver(env, { id: uniqueId('evt'), type: 'customer.subscription.created', data: { object: subscription } });
+
+    expect(await testEnv.D1.prepare('SELECT stripe_subscription_id FROM team_subscriptions WHERE org_id = ?1').bind(b).first()).toEqual({
+      stripe_subscription_id: `sub_first_${b}`,
+    });
+    const logged = errors.mock.calls.map(([line]) => String(line)).filter((line) => line.includes('usage_credits.second_team_subscription'));
+    expect(logged).toHaveLength(2);
+    expect(logged[0]).toContain('sub_second');
+    errors.mockRestore();
+  });
+});
+
+describe('the role a session billing request acts with', () => {
+  it('is read from the membership on every request, not from the session', async () => {
+    const env = httpEnv();
+    const person = await registerAccount(env);
+    expect((await send(env, person, 'PUT', '/api/billing/caps', { monthlyLimitMicro: 1_000_000 })).status).toBe(200);
+    await testEnv.D1.prepare("UPDATE organization_members SET role = 'member' WHERE organization_id = ?1").bind(person.orgId).run();
+    expect((await send(env, person, 'PUT', '/api/billing/caps', { monthlyLimitMicro: 2_000_000 })).status).toBe(403);
+    await testEnv.D1.prepare('DELETE FROM organization_members WHERE organization_id = ?1').bind(person.orgId).run();
+    expect((await send(env, person, 'POST', '/api/billing/portal', {})).status).toBe(403);
+  });
+
+  it('replaces the principal’s role along with its organization', async () => {
+    const person = await registerAccount(httpEnv());
+    const b = await organizationWith(person, 'admin');
+    const probe = new Hono<AppEnv>();
+    probe.use('*', async (c, next) => {
+      c.set('principal', { orgId: person.orgId, userId: person.userId, role: 'owner', via: 'session' });
+      await next();
+    });
+    probe.get('/', billingAccount, (c) => c.json(c.get('principal')));
+    expect(await (await probe.request(`/?org=${b}`, {}, httpEnv())).json()).toMatchObject({ orgId: b, role: 'member' });
+  });
+
+  it('lets a member of B read the caps that block them, and nothing else of B’s money', async () => {
+    const env = httpEnv();
+    const person = await registerAccount(env);
+    const other = await registerAccount(env);
+    const b = await organizationWith(person, 'member');
+    const store = createUsageCreditsStore(testEnv.D1);
+    const wallet = await store.ensureWallet('org', b);
+    await store.setCap(wallet.id, { userId: person.userId, repoId: null }, 1_000_000);
+    await store.setCap(wallet.id, { userId: other.userId, repoId: null }, 2_000_000);
+    await store.setCap(wallet.id, { userId: null, repoId: 'repo-1' }, 3_000_000);
+    await store.setCap(wallet.id, { userId: null, repoId: null }, 4_000_000);
+
+    const read = async (query = '') => {
+      const response = await send(env, person, 'GET', `/api/billing/caps?org=${b}${query}`);
+      expect(response.status).toBe(200);
+      return ((await response.json()) as { caps: { monthlyLimitMicro: number }[] }).caps.map((cap) => cap.monthlyLimitMicro).sort();
+    };
+    expect(await read()).toEqual([1_000_000, 3_000_000]);
+    expect(await read('&repo=repo-2')).toEqual([1_000_000]);
+    // The organization's own cap is named only once it is what blocks them.
+    await store.setCap(wallet.id, { userId: null, repoId: null }, 0);
+    expect(await read()).toEqual([0, 1_000_000, 3_000_000]);
+    expect((await send(env, person, 'GET', `/api/billing/status?org=${b}`)).status).toBe(403);
   });
 });

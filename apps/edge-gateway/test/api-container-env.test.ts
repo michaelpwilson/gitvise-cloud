@@ -91,8 +91,8 @@ describe('apiContainerEnv', () => {
   });
 
   it('runs on a new container instance, because a running instance keeps the environment it started with', async () => {
-    const { API_CONTAINER_INSTANCE } = await import('../src/api-container');
-    expect(API_CONTAINER_INSTANCE).toBe('api-9');
+    const { apiContainerInstance } = await import('../src/api-container');
+    expect(apiContainerInstance({})).toBe('api-9');
   });
 
   it('sends a blank audit key when the secret is unset, so apps/api reports it as missing', () => {
@@ -127,5 +127,19 @@ describe('auditSigningConfigured', () => {
   it('is false when the key is unset or blank', () => {
     expect(auditSigningConfigured({})).toBe(false);
     expect(auditSigningConfigured({ AUDIT_SIGNING_KEY: '   ' })).toBe(false);
+  });
+});
+
+describe('the API container instance', () => {
+  it('has its own name while Usage Credits are enforced, so a deploy that changes the flag takes effect', async () => {
+    const { apiContainerInstance, apiContainer } = await import('../src/api-container');
+    expect(apiContainerInstance({})).toBe('api-9');
+    expect(apiContainerInstance({ USAGE_CREDITS_ENFORCED: 'false' })).toBe('api-9');
+    expect(apiContainerInstance({ USAGE_CREDITS_ENFORCED: 'true' })).toBe('api-9-credits');
+    const names: string[] = [];
+    const namespace = { getByName: (name: string) => names.push(name) } as unknown as GatewayEnv['GitViseApiContainer'];
+    apiContainer({ GitViseApiContainer: namespace, USAGE_CREDITS_ENFORCED: 'true' });
+    apiContainer({ GitViseApiContainer: namespace });
+    expect(names).toEqual(['api-9-credits', 'api-9']);
   });
 });

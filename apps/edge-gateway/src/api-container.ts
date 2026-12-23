@@ -9,8 +9,8 @@ import type { GatewayEnv } from './env';
 export const API_CONTAINER_PORT = 3000;
 
 /**
- * The single apps/api instance. Every request and queue delivery addresses this name, so one container serves
- * them all. The container sleeps after five minutes without traffic, and wakes on the next request or delivery.
+ * The single apps/api instance. Every request and queue delivery addresses one name (see `apiContainerInstance`), so
+ * one container serves them all. The container sleeps after five minutes without traffic, and wakes on the next request or delivery.
  */
 // Bumped from api-2. A Durable Object keeps the constructor output (its envVars) it started with, so a new name is
 // the only way to make the container pick up new environment settings such as the Stripe keys.
@@ -21,12 +21,21 @@ export const API_CONTAINER_PORT = 3000;
 export const API_CONTAINER_INSTANCE = 'api-9';
 
 /**
+ * The name in use. It differs while Usage Credits are enforced, because a running container keeps the environment it
+ * started with and apps/api lifts its monthly limits on that flag. So turning enforcement on or off takes effect with
+ * the deploy that does it: the new requests go to the other container, and the old one sleeps once it has drained.
+ */
+export function apiContainerInstance(env: Pick<GatewayEnv, 'USAGE_CREDITS_ENFORCED'>): string {
+  return env.USAGE_CREDITS_ENFORCED === 'true' ? `${API_CONTAINER_INSTANCE}-credits` : API_CONTAINER_INSTANCE;
+}
+
+/**
  * The one way to reach the API container. Its Durable Object stays where it was first created and every request passes
  * through it, so it is asked for in Western Europe, where the container and the databases are. One left in America
  * added about 300ms to each request. The hint only counts when a name is first used.
  */
-export function apiContainer(env: Pick<GatewayEnv, 'GitViseApiContainer'>) {
-  return env.GitViseApiContainer.getByName(API_CONTAINER_INSTANCE, { locationHint: 'weur' });
+export function apiContainer(env: Pick<GatewayEnv, 'GitViseApiContainer' | 'USAGE_CREDITS_ENFORCED'>) {
+  return env.GitViseApiContainer.getByName(apiContainerInstance(env), { locationHint: 'weur' });
 }
 
 /** Where the health daemon in the apps/api container serves its metrics. Keep it in step with start-container.sh. */
