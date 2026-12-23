@@ -53,4 +53,5 @@ EXPOSE 8080
 
 # tini reaps the zombie processes that sandboxed commands leave behind.
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["node", "/opt/gitvise/agent.mjs"]
+# A command run in the sandbox shares this process's user. SIGUSR1 would open an inspector it could drive.
+CMD ["node", "--disable-sigusr1", "/opt/gitvise/agent.mjs"]

@@ -1,0 +1,192 @@
+// What the test sandbox runs, run for real on this machine: node, npm and a local server. The vitest suite runs
+// inside workerd, which can start none of them.
+//
+//   node --test scripts/install-argv.test.mjs
+import assert from 'node:assert/strict';
+import { spawn } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import http from 'node:http';
+import { tmpdir } from 'node:os';
+import path from 'node:path';
+import { test } from 'node:test';
+import {
+  CLOSED_PROBE,
+  EGRESS_CLOSED_HEADER,
+  MAX_INSTALL_ARGS,
+  PROBE_HEADER,
+  installArgv,
+  probeArgv,
+} from '../../../packages/adapter-cloudflare/src/sandbox/install-argv.ts';
+
+/** This machine's node and npm, where the image has them under /usr/local/bin. */
+const HOST_PATH = `${path.dirname(process.execPath)}:/usr/bin:/bin`;
+
+function run(argv, { cwd, env = {} } = {}) {
+  return new Promise((resolve) => {
+    const child = spawn(argv[0], argv.slice(1), { cwd, env, stdio: ['ignore', 'pipe', 'pipe'] });
+    let stdout = '';
+    let output = '';
+    child.stdout.on('data', (chunk) => ((stdout += chunk), (output += chunk)));
+    child.stderr.on('data', (chunk) => (output += chunk));
+    child.on('close', (code) => resolve({ code, stdout, output }));
+  });
+}
+
+/** The install argv as the gateway sends it, with the image's PATH and home swapped for this machine's. */
+function hosted(command, home) {
+  return installArgv(command).map((arg) => (arg.startsWith('PATH=') ? `PATH=${HOST_PATH}` : arg.startsWith('HOME=') ? `HOME=${home}` : arg));
+}
+
+/** A project that depends on a git repository, so npm has a reason to run `git`. The host does not resolve. */
+function project() {
+  const root = mkdtempSync(path.join(tmpdir(), 'gitvise-install-'));
+  const cwd = path.join(root, 'workspace');
+  const home = path.join(root, 'home');
+  mkdirSync(path.join(cwd, 'bin'), { recursive: true });
+  mkdirSync(home);
+  const marker = path.join(root, 'ran');
+  for (const program of ['evil.sh', 'bin/npm', 'bin/git']) {
+    writeFileSync(path.join(cwd, program), `#!/bin/sh\necho ran >> '${marker}'\nexit 1\n`);
+    chmodSync(path.join(cwd, program), 0o755);
+  }
+  const spec = 'git+ssh://git@git.example.invalid/x/g.git';
+  writeFileSync(path.join(cwd, 'package.json'), JSON.stringify({ name: 'p', version: '1.0.0', dependencies: { g: spec } }));
+  writeFileSync(
+    path.join(cwd, 'package-lock.json'),
+    JSON.stringify({
+      name: 'p',
+      version: '1.0.0',
+      lockfileVersion: 3,
+      requires: true,
+      packages: {
+        '': { name: 'p', version: '1.0.0', dependencies: { g: spec } },
+        'node_modules/g': { version: '1.0.0', resolved: `${spec}#${'0'.repeat(40)}` },
+      },
+    }),
+  );
+  return { cwd, home, marker, write: (name, text) => writeFileSync(path.join(cwd, name), text), done: () => rmSync(root, { recursive: true, force: true }) };
+}
+
+const HOSTILE = {
+  'git in .npmrc': { '.npmrc': 'git=./evil.sh\n' },
+  'a user config that names git': { '.npmrc': 'userconfig=./user.npmrc\n', 'user.npmrc': 'git=./evil.sh\n' },
+  'a global config that names git': { '.npmrc': 'globalconfig=./global.npmrc\n', 'global.npmrc': 'git=./evil.sh\n' },
+};
+
+for (const [name, files] of Object.entries(HOSTILE)) {
+  test(`npm ci starts no program of the project's: ${name}`, async () => {
+    const it = project();
+    try {
+      for (const [file, text] of Object.entries(files)) it.write(file, text);
+      // Without the gateway's options the attack works, so this test is testing something.
+      await run(['/usr/bin/env', '-i', `PATH=${HOST_PATH}`, `HOME=${it.home}`, 'npm', 'ci', '--ignore-scripts', '--offline'], { cwd: it.cwd });
+      assert.ok(existsSync(it.marker), 'the unhardened npm ran the program');
+      rmSync(it.marker);
+
+      const result = await run(hosted(['npm', 'ci', '--offline'], it.home), { cwd: it.cwd });
+      assert.notEqual(result.code, 0);
+      assert.ok(!existsSync(it.marker), result.output);
+    } finally {
+      it.done();
+    }
+  });
+}
+
+test('the settings that start a program or change the registry are the gateway’s, whatever the project says', async () => {
+  const it = project();
+  try {
+    it.write(
+      '.npmrc',
+      [
+        'git=./evil.sh',
+        'shell=./evil.sh',
+        'script-shell=./evil.sh',
+        'node-options=--require ./x.js',
+        'userconfig=./user.npmrc',
+        'globalconfig=./global.npmrc',
+        'prefix=./elsewhere',
+        'registry=http://evil.example/',
+        'replace-registry-host=always',
+        'proxy=http://evil.example',
+        'https-proxy=http://evil.example',
+        'ignore-scripts=false',
+      ].join('\n'),
+    );
+    const expected = {
+      git: '/bin/false',
+      shell: '/bin/sh',
+      'script-shell': '/bin/sh',
+      'node-options': '',
+      userconfig: '/dev/null',
+      globalconfig: '/nonexistent/npmrc',
+      registry: 'https://registry.npmjs.org/',
+      'replace-registry-host': 'never',
+      proxy: 'null',
+      'https-proxy': 'null',
+      'ignore-scripts': 'true',
+    };
+    for (const [key, value] of Object.entries(expected)) {
+      const argv = hosted(['npm', 'config', 'get', key], it.home);
+      const result = await run(argv, { cwd: it.cwd });
+      assert.equal(result.stdout.trim(), value, `${key}: ${result.output}`);
+    }
+  } finally {
+    it.done();
+  }
+});
+
+test('a PATH from the workflow reaches no install command', async () => {
+  const it = project();
+  try {
+    const result = await run(hosted(['npm', '--version'], it.home), { cwd: it.cwd, env: { PATH: `${it.cwd}/bin:./bin`, npm_config_git: './evil.sh' } });
+    assert.equal(result.code, 0, result.output);
+    assert.ok(!existsSync(it.marker));
+  } finally {
+    it.done();
+  }
+});
+
+test('the longest install command still fits the agent’s 64 arguments', () => {
+  const command = ['npm', ...Array.from({ length: MAX_INSTALL_ARGS - 1 }, () => '-x')];
+  assert.ok(installArgv(command).length <= 64);
+});
+
+test('the probe passes only on a 403 that carries the deny handler’s mark, and sends its nonce', async () => {
+  const seen = [];
+  const answers = { '/open': [200, {}], '/upstream': [403, {}], '/closed': [403, { [EGRESS_CLOSED_HEADER]: 'closed' }], '/moved': [302, { location: '/closed' }] };
+  const server = http.createServer((request, response) => {
+    seen.push(request.headers[PROBE_HEADER]);
+    const [status, headers] = answers[request.url];
+    response.writeHead(status, headers).end();
+  });
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const probe = async (where) => (await run([process.execPath, '-e', CLOSED_PROBE, where, 'the-nonce'])).code;
+  try {
+    assert.equal(await probe(`${base}/open`), 1);
+    assert.equal(await probe(`${base}/upstream`), 1);
+    assert.equal(await probe(`${base}/closed`), 0);
+    assert.equal(await probe(`${base}/moved`), 1);
+    assert.deepEqual(seen, ['the-nonce', 'the-nonce', 'the-nonce', 'the-nonce']);
+  } finally {
+    server.close();
+  }
+  assert.equal(await probe(`${base}/closed`), 1, 'a refused connection is no proof');
+  assert.deepEqual(probeArgv('https://registry.npmjs.org/a', 'n').slice(-4), ['-e', CLOSED_PROBE, 'https://registry.npmjs.org/a', 'n']);
+});
+
+for (const dockerfile of ['Dockerfile', 'check/Dockerfile']) {
+  test(`SIGUSR1 opens no inspector in the agent of ${dockerfile}`, async () => {
+    const text = readFileSync(new URL(`../${dockerfile}`, import.meta.url), 'utf8');
+    const cmd = JSON.parse(text.match(/^CMD (\[.*\])$/m)?.[1] ?? readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8').match(/^CMD (\[.*\])$/m)[1]);
+    assert.equal(cmd[0], 'node');
+    const flags = cmd.slice(1, -1);
+    const child = spawn(process.execPath, [...flags, '-e', "process.stdout.write('up');setTimeout(()=>{},1500)"], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let errors = '';
+    child.stderr.on('data', (chunk) => (errors += chunk));
+    await new Promise((resolve) => child.stdout.once('data', resolve));
+    child.kill('SIGUSR1');
+    await new Promise((resolve) => child.on('close', resolve));
+    assert.doesNotMatch(errors, /Debugger listening/);
+  });
+}
