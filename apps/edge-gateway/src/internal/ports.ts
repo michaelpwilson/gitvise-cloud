@@ -66,6 +66,9 @@ const MAX_SNAPSHOT_ID_CHARS = 128;
 const GIT_OBJECT_ID = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const MAX_TIMEOUT_MS = 60 * 60 * 1000;
 const MAX_BLOB_BYTES = 8 * 1024 * 1024 * 1024;
+/** R2's own cap on the parts of one upload. */
+const MAX_PARTS = 10_000;
+const MAX_UPLOAD_ID_CHARS = 2_048;
 const BLOB_BYTE_HEADER = 'x-gitvise-blob-byte-length';
 const BLOB_ENCODING_HEADER = 'x-gitvise-blob-encoding';
 const SHA256_HEX = /^[0-9a-f]{64}$/;
@@ -226,6 +229,47 @@ portRoutes.put('/ports/blob/:kind/:sha256', async (c) => {
   return c.json({ created }, created ? 201 : 200);
 });
 
+// A blob longer than the edge takes in one request arrives as an R2 multipart upload. Each part is a buffered body whose
+// digest the signature covers, so no route here is signed as `UNSIGNED-PAYLOAD`.
+
+portRoutes.post('/ports/blob/:kind/:sha256/multipart', async (c) => {
+  const ref = blobRef(c);
+  const body = objectBody(await readJson<unknown>(c.req.raw));
+  const byteLength = intField(body['byteLength'], 'byteLength', 1, MAX_BLOB_BYTES);
+  const encoding = blobEncoding(typeof body['encoding'] === 'string' ? body['encoding'] : undefined);
+  const { blobs } = createEdgeServices(c.env);
+  const uploadId = await blobs.startUpload(ref, { byteLength, encoding });
+  return uploadId === undefined ? c.json({ exists: true }) : c.json({ uploadId }, 201);
+});
+
+portRoutes.put('/ports/blob/:kind/:sha256/multipart/part', async (c) => {
+  const ref = blobRef(c);
+  const uploadId = uploadIdOf(c.req.query('uploadId'));
+  const partNumber = intField(Number(c.req.query('partNumber')), 'partNumber', 1, MAX_PARTS);
+  // The bytes the signature check read, not a second copy of them.
+  const bytes = await c.req.arrayBuffer();
+  const { blobs } = createEdgeServices(c.env);
+  const part = await blobs.uploadPart(ref, uploadId, partNumber, bytes);
+  return c.json({ partNumber: part.partNumber, etag: part.etag });
+});
+
+portRoutes.post('/ports/blob/:kind/:sha256/multipart/complete', async (c) => {
+  const ref = blobRef(c);
+  const body = objectBody(await readJson<unknown>(c.req.raw));
+  const byteLength = intField(body['byteLength'], 'byteLength', 1, MAX_BLOB_BYTES);
+  const { blobs } = createEdgeServices(c.env);
+  const created = await blobs.completeUpload(ref, uploadIdOf(body['uploadId']), byteLength, uploadedParts(body['parts']));
+  return c.json({ created }, created ? 201 : 200);
+});
+
+portRoutes.post('/ports/blob/:kind/:sha256/multipart/abort', async (c) => {
+  const ref = blobRef(c);
+  const body = objectBody(await readJson<unknown>(c.req.raw));
+  const { blobs } = createEdgeServices(c.env);
+  await blobs.abortUpload(ref, uploadIdOf(body['uploadId']));
+  return c.json({ aborted: true });
+});
+
 portRoutes.get('/ports/blob/:kind/:sha256', async (c) => {
   const { engine } = createEdgeServices(c.env);
   const blob = await engine.blobs.load(blobRef(c));
@@ -322,6 +366,21 @@ function blobRef(c: Context<AppEnv>): { kind: BlobKind; sha256: string } {
   if (!(BLOB_KINDS as readonly string[]).includes(kind)) throw invalid('blob kind is not recognised');
   if (!SHA256_HEX.test(sha256)) throw invalid('blob digest must be lowercase hex SHA-256');
   return { kind: kind as BlobKind, sha256 };
+}
+
+function uploadIdOf(value: unknown): string {
+  return stringField(value, 'uploadId', MAX_UPLOAD_ID_CHARS, 1);
+}
+
+function uploadedParts(value: unknown): { partNumber: number; etag: string }[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_PARTS) throw invalid('parts must be a list');
+  return value.map((entry) => {
+    const part = objectBody(entry, 'part');
+    return {
+      partNumber: intField(part['partNumber'], 'partNumber', 1, MAX_PARTS),
+      etag: stringField(part['etag'], 'etag', 256, 1),
+    };
+  });
 }
 
 function blobByteLength(header: string | undefined): number {

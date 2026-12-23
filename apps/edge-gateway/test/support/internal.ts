@@ -7,10 +7,11 @@ import { httpEnv, TEST_SECRETS } from './bindings';
 export async function signedHeaders(
   method: string,
   path: string,
-  body: string,
+  body: string | Uint8Array,
   options: { timestamp?: number; secret?: string } = {},
 ): Promise<Record<string, string>> {
-  const sha = hex(await crypto.subtle.digest('SHA-256', new TextEncoder().encode(body)));
+  const bytes = typeof body === 'string' ? new TextEncoder().encode(body) : body;
+  const sha = hex(await crypto.subtle.digest('SHA-256', bytes));
   const timestamp = String(options.timestamp ?? Date.now());
   const nonce = `nonce-${crypto.randomUUID()}`;
   const key = await crypto.subtle.importKey(
