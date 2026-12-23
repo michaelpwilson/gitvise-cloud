@@ -190,7 +190,11 @@ export class PreviewAppFailed extends Error {}
  * An app's install runs inside its preview command, so these exit it as a fault of its own would.
  */
 const INSTALL_FAULT =
-  /ENOSPC|no space left on device|\bnpm (?:ERR!|error) (?:code (?:E5\d\d|E429|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ENETUNREACH|ERR_SOCKET_TIMEOUT)\b|network\b)|registry\.(?:yarnpkg\.com|npmjs\.org)\S*: (?:ESOCKETTIMEDOUT|ETIMEDOUT|ECONNRESET|Request failed)|ERR_PNPM_(?:META_)?FETCH_(?:FAIL|5\d\d|429)/i;
+  /ENOSPC|no space left on device|\bnpm (?:ERR!|error) (?:code (?:E5\d\d|E429|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ENETUNREACH|ERR_SOCKET_TIMEOUT|ECONNABORTED|EPIPE|SELF_SIGNED_CERT_IN_CHAIN|UNABLE_TO_GET_ISSUER_CERT_LOCALLY)\b|network\b)|registry\.(?:yarnpkg\.com|npmjs\.org)\S{0,300}: (?:ESOCKETTIMEDOUT|ETIMEDOUT|ECONNRESET|Request failed)|ERR_PNPM_(?:META_)?FETCH_(?:FAIL|5\d\d|429)/i;
+
+/** The output is the app's own, so only its end is read: the install's error is there, and the cost is bounded. */
+const FAULT_SEARCH_CHARS = 20_000;
+const installFaulted = (output: string): boolean => INSTALL_FAULT.test(output.slice(-FAULT_SEARCH_CHARS));
 
 type SupervisorNotReady = { readonly ready?: unknown; readonly exitCode?: unknown; readonly logs?: unknown; readonly reason?: unknown };
 
@@ -224,13 +228,13 @@ export async function waitForApp(container: PreviewStub, overtaken?: () => Promi
     if (response.status === 500) {
       const exited = `the preview exited: ${text.slice(0, 500)}`;
       const logs = typeof said?.logs === 'string' ? said.logs : '';
-      if (typeof said?.exitCode !== 'number' || INSTALL_FAULT.test(logs)) throw new Error(exited);
+      if (typeof said?.exitCode !== 'number' || installFaulted(logs)) throw new Error(exited);
       throw new PreviewAppFailed(exited);
     }
     if (Date.now() >= deadline) {
       const late = 'the preview did not answer in time';
       // "not started" comes from a container that was replaced while the app was being waited for.
-      if (said === undefined || said.reason === 'not started' || INSTALL_FAULT.test(await appLogs(container))) throw new Error(late);
+      if (said === undefined || said.reason === 'not started' || installFaulted(await appLogs(container))) throw new Error(late);
       throw new PreviewAppFailed(late);
     }
     if (overtaken !== undefined && (await overtaken())) return;

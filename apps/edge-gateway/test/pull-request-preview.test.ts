@@ -24,6 +24,7 @@ import { httpEnv, TEST_SECRETS, testEnv, uniqueId } from './support/bindings';
 
 // A burst of pushes is debounced in production. Tests build at once.
 previewTiming.debounceMs = 0;
+previewTiming.reportRetryMs = 0;
 
 const HEAD = 'a'.repeat(40);
 const ORIGIN = 'https://previews.gitvise.test';
@@ -332,6 +333,10 @@ describe('runPullRequestPreview', () => {
       exit('error An unexpected error occurred: "https://registry.yarnpkg.com/vite: ESOCKETTIMEDOUT".'),
       exit(' ERR_PNPM_META_FETCH_FAIL  GET https://registry.npmjs.org/vite failed'),
       exit('npm warn tar TAR_ENTRY_ERROR ENOSPC: no space left on device, write'),
+      exit('npm error code SELF_SIGNED_CERT_IN_CHAIN'),
+      exit('npm error code UNABLE_TO_GET_ISSUER_CERT_LOCALLY'),
+      exit('npm error code ECONNABORTED'),
+      exit('npm ERR! code EPIPE'),
       // Not the supervisor's answer: the container library's, for a container that is gone.
       () => new Response('Failed to start container: the container exited', { status: 500 }),
     ];
@@ -380,6 +385,48 @@ describe('runPullRequestPreview', () => {
       expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, ...said }]);
     }
     clock.mockRestore();
+  });
+
+  it('reads output written to make its fault patterns slow in no time at all', async () => {
+    const hostile = [
+      'registry.npmjs.org'.repeat(12_000),
+      // One repeated character each, for what starts the other patterns.
+      ...['n', ' ', 'E', 'r', '.', ':', '5'].map((character) => character.repeat(200_000)),
+    ];
+    for (const logs of hostile) {
+      const real = Date.now.bind(Date);
+      let skipped = 0;
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + skipped);
+      const w = world();
+      const pullRequestId = crypto.randomUUID();
+      const container = w.container(pullRequestId);
+      const original = container.containerFetch.bind(container);
+      container.containerFetch = async (request, port) =>
+        new URL(request.url).pathname === '/logs' ? new Response(logs) : original(request, port);
+      container.ready = () => {
+        skipped += 9 * 60 * 1000;
+        return Response.json({ ready: false, reason: 'no answer yet' }, { status: 503 });
+      };
+      const began = performance.now();
+      await runPullRequestPreview(w.env, { pullRequestId });
+      const took = performance.now() - began;
+      clock.mockRestore();
+      expect(took, `${logs.slice(0, 20)} took ${took} ms`).toBeLessThan(500);
+      expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true }]);
+    }
+  }, 120_000);
+
+  it('writes a final report again, without building again, when apps/api could not take it', async () => {
+    for (const [failures, sent] of [[2, 3], [9, 3]] as const) {
+      let left = failures;
+      const w = world({ state: () => (left-- > 0 ? new Response(null, { status: 503 }) : { stored: true }) });
+      const pullRequestId = crypto.randomUUID();
+      w.container(pullRequestId).ready = () => Response.json({ ready: false, exitCode: 1 }, { status: 500 });
+      await expect(runPullRequestPreview(w.env, { pullRequestId })).resolves.toBeUndefined();
+      expect(reports(w)).toEqual(Array(sent).fill({ pullRequestId, commitSha: HEAD, phase: 'failed', final: true }));
+      expect(w.container(pullRequestId).control().filter((call) => call === 'POST /start')).toHaveLength(1);
+      expect(w.container(pullRequestId).ended).toEqual(['failed']);
+    }
   });
 
   it('sends a report again in the old form to an apps/api that does not know the new fields or reasons', async () => {

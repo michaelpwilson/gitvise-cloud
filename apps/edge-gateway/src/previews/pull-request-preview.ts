@@ -28,7 +28,10 @@ const GENERATION_TTL_MS = 60 * 60 * 1000;
  * How long a build waits before it starts, to see whether a newer push has replaced it. A burst of pushes then
  * builds once, at the last head. Tests set it to zero.
  */
-export const previewTiming = { debounceMs: 3_000 };
+export const previewTiming = { debounceMs: 3_000, reportRetryMs: 2_000 };
+
+/** How often a report no later attempt will replace is written before it is given up. */
+const FINAL_REPORT_TRIES = 3;
 
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 
@@ -214,12 +217,13 @@ export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob
           : error instanceof NothingToStart
             ? { phase: 'failed', commitSha: begin.commitSha }
             : { phase: 'refused', commitSha: begin.commitSha, reason: 'unavailable' };
-      await report(env, job.pullRequestId, state).catch(() => undefined);
       // Nothing is served from a build that failed, so its container must not keep running, or keep being charged.
       await container.endRun('failed').catch(() => undefined);
+      await (settles(error) ? reportAgain(env, job.pullRequestId, state) : report(env, job.pullRequestId, state)).catch(
+        () => undefined,
+      );
     }
-    // No preview to run in this commit, or an app that does not start: the same commit fails the same way.
-    if (error instanceof NothingToStart || error instanceof PreviewAppFailed) return;
+    if (settles(error)) return;
     throw error;
   }
   if (await overtaken()) return;
@@ -262,6 +266,27 @@ async function isRunning(container: PreviewStub): Promise<boolean> {
 
 function generationEntry(env: GatewayEnv, pullRequestId: string) {
   return env.KV_ENTRIES.getByName(`pull-preview-generation:${pullRequestId.toLowerCase()}`);
+}
+
+/** No preview to run in this commit, or an app that does not start: the same commit fails the same way. */
+function settles(error: unknown): boolean {
+  return error instanceof NothingToStart || error instanceof PreviewAppFailed;
+}
+
+/**
+ * `report`, tried again after a short wait while apps/api cannot take it. For a job that settles: nothing else would
+ * ever say how it ended. apps/api refusing the report (a 4xx) is an answer, and is not asked again.
+ */
+async function reportAgain(env: GatewayEnv, pullRequestId: string, state: StateReport): Promise<void> {
+  for (let tries = 1; ; tries += 1) {
+    try {
+      await report(env, pullRequestId, state);
+      return;
+    } catch (error: unknown) {
+      if (tries >= FINAL_REPORT_TRIES || (error instanceof PreviewApiError && error.status < 500)) throw error;
+      await new Promise((resolve) => setTimeout(resolve, previewTiming.reportRetryMs));
+    }
+  }
 }
 
 /** Writes a preview's state through apps/api's signed route, and answers what apps/api did with it. */
