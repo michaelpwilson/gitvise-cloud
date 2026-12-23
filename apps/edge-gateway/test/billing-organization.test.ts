@@ -14,22 +14,48 @@ import { mintKey, bearer, registerAccount, type Account } from './support/auth';
  * signed-in person's role in that organization from the database. No request leaves the test Worker.
  */
 
+/** A Stripe that keeps its sessions, and answers a repeated idempotency key as Stripe does: the same answer, errors included. */
 function fakeStripe() {
   const calls: { path: string; params: URLSearchParams; headers: Headers }[] = [];
+  const sessions = new Map<string, { id: string; url: string; status: 'open' | 'complete' | 'expired'; subscription?: string }>();
+  const byKey = new Map<string, { sent: string; status: number; body: unknown }>();
+  const control = { failCreate: false, failExpire: false, onCreate: undefined as undefined | (() => Promise<void>) };
   const fetcher = {
     fetch: (async (input: RequestInfo | URL, init?: RequestInit) => {
       const url = new URL(typeof input === 'string' ? input : input instanceof URL ? input.href : input.url);
       const path = url.pathname.replace(/^\/v1/, '');
-      calls.push({
-        path,
-        params: new URLSearchParams(typeof init?.body === 'string' ? init.body : url.search),
-        headers: new Headers(init?.headers),
-      });
+      const headers = new Headers(init?.headers);
+      const sent = typeof init?.body === 'string' ? init.body : url.search;
+      calls.push({ path, params: new URLSearchParams(sent), headers });
       if (path.startsWith('/subscriptions/')) return Response.json({ items: { data: [{ id: 'si_1', quantity: 2 }] } });
-      return Response.json({ id: `cs_test_${crypto.randomUUID()}`, url: 'https://checkout.stripe.test/pay' });
+      const one = /^\/checkout\/sessions\/([^/]+)(\/expire)?$/.exec(path);
+      if (one !== null) {
+        const session = sessions.get(one[1]!);
+        if (session === undefined) return Response.json({ error: {} }, { status: 404 });
+        if (one[2] !== undefined) {
+          if (control.failExpire || session.status !== 'open') return Response.json({ error: {} }, { status: 400 });
+          session.status = 'expired';
+        }
+        return Response.json(session);
+      }
+      const key = headers.get('idempotency-key');
+      const known = key === null ? undefined : byKey.get(key);
+      if (known !== undefined) {
+        if (known.sent !== sent) return Response.json({ error: { type: 'idempotency_error' } }, { status: 400 });
+        return Response.json(known.body, { status: known.status });
+      }
+      await control.onCreate?.();
+      const id = `cs_test_${crypto.randomUUID()}`;
+      const reply = control.failCreate
+        ? { status: 500, body: { error: { message: 'no' } } }
+        : { status: 200, body: { id, url: `https://checkout.stripe.test/pay/${id}` } };
+      if (!control.failCreate) sessions.set(id, { id, url: `https://checkout.stripe.test/pay/${id}`, status: 'open' });
+      if (key !== null) byKey.set(key, { sent, ...reply });
+      return Response.json(reply.body, { status: reply.status });
     }) as typeof fetch,
   };
-  return { calls, fetcher };
+  const created = () => calls.filter((call) => call.path === '/checkout/sessions').length;
+  return { calls, fetcher, sessions, control, created };
 }
 
 const STRIPE_ON = { STRIPE_SECRET_KEY: 'sk_test_fake', BILLING_RETURN_URL: 'https://web.example.test/' };
@@ -232,7 +258,7 @@ describe('Team checkout, seats and the portal for another organization', () => {
     expect(params.get('subscription_data[metadata][orgId]')).toBe(b);
     expect(params.get('success_url')).toBe(`https://web.example.test/settings/billing?billing=team&org=${b}`);
     expect(params.get('cancel_url')).toBe(`https://web.example.test/settings/billing?billing=cancelled&org=${b}`);
-    expect(headers.get('idempotency-key')).toMatch(new RegExp(`^team-checkout:${b}:\\d+$`));
+    expect(headers.get('idempotency-key')).toMatch(new RegExp(`^team-checkout:${b}:[0-9a-f-]{36}$`));
     const expiresIn = Number(params.get('expires_at')) - Math.floor(Date.now() / 1000);
     expect(expiresIn).toBeGreaterThan(30 * 60);
     expect(expiresIn).toBeLessThan(65 * 60);
@@ -246,26 +272,80 @@ describe('Team checkout, seats and the portal for another organization', () => {
     const b = await organizationWith(first, 'owner');
     await testEnv.D1.prepare("INSERT INTO organization_members (organization_id, user_id, role) VALUES (?1, ?2, 'admin')").bind(b, second.userId).run();
 
+    // Stripe takes a moment, so the second admin asks while the first checkout is still being made.
+    stripe.control.onCreate = () => new Promise((resolve) => setTimeout(resolve, 200));
     const both = await Promise.all([first, second].map((person) => send(env, person, 'POST', `/api/billing/team?org=${b}`, { seats: 2 })));
     expect(both.map((response) => response.status).sort()).toEqual([201, 409]);
-    expect((await send(env, first, 'POST', `/api/billing/team?org=${b}`, { seats: 2 })).status).toBe(409);
-    expect(stripe.calls).toHaveLength(1);
+    expect(stripe.created()).toBe(1);
   });
 
-  it('lets a Team checkout be tried again when Stripe did not open one', async () => {
-    let fail = true;
-    const fetcher = {
-      fetch: (async () => {
-        if (fail) return Response.json({ error: { message: 'no' } }, { status: 500 });
-        return Response.json({ id: 'cs_test_retry', url: 'https://checkout.stripe.test/pay' });
-      }) as typeof fetch,
-    };
-    const env = httpEnv({ ...STRIPE_ON, STRIPE_FETCHER: fetcher });
+  /** An owner of a new organization, and a way to ask for its Team checkout. */
+  async function buyer() {
+    const stripe = fakeStripe();
+    const env = httpEnv({ ...STRIPE_ON, STRIPE_FETCHER: stripe.fetcher });
     const person = await registerAccount(env);
     const b = await organizationWith(person, 'owner');
-    expect((await send(env, person, 'POST', `/api/billing/team?org=${b}`, { seats: 2 })).status).not.toBe(201);
-    fail = false;
-    expect((await send(env, person, 'POST', `/api/billing/team?org=${b}`, { seats: 2 })).status).toBe(201);
+    const buy = async (seats: number) => {
+      const response = await send(env, person, 'POST', `/api/billing/team?org=${b}`, { seats });
+      return { status: response.status, body: (await response.json()) as { url?: string; sessionId?: string; error?: { message: string } } };
+    };
+    return { stripe, b, buy };
+  }
+
+  it('gives back the open checkout to someone who pressed Back and asks for the same thing', async () => {
+    const { stripe, buy } = await buyer();
+    const first = await buy(2);
+    const again = await buy(2);
+    expect(again).toMatchObject({ status: 201, body: { url: first.body.url, sessionId: first.body.sessionId } });
+    expect(stripe.created()).toBe(1);
+  });
+
+  it('expires the open checkout before starting one for another number of seats', async () => {
+    const { stripe, buy } = await buyer();
+    const first = await buy(2);
+    const second = await buy(3);
+    expect(second.status).toBe(201);
+    expect(second.body.sessionId).not.toBe(first.body.sessionId);
+    expect(stripe.sessions.get(first.body.sessionId!)?.status).toBe('expired');
+  });
+
+  it('starts no other checkout while the open one cannot be expired', async () => {
+    const { stripe, buy } = await buyer();
+    await buy(2);
+    stripe.control.failExpire = true;
+    expect((await buy(3)).status).toBe(409);
+    expect(stripe.created()).toBe(1);
+  });
+
+  it('starts a new checkout once the last one has expired, and none once it has been paid', async () => {
+    const { stripe, buy } = await buyer();
+    const first = await buy(2);
+    stripe.sessions.get(first.body.sessionId!)!.status = 'expired';
+    const second = await buy(2);
+    expect(second.status).toBe(201);
+    stripe.sessions.get(second.body.sessionId!)!.status = 'complete';
+    const third = await buy(2);
+    expect(third.status).toBe(409);
+    expect(third.body.error?.message).toContain('the Team is being set up');
+  });
+
+  it('can be tried again at once when Stripe did not open a checkout', async () => {
+    const { stripe, buy } = await buyer();
+    stripe.control.failCreate = true;
+    expect((await buy(2)).status).not.toBe(201);
+    stripe.control.failCreate = false;
+    expect((await buy(2)).status).toBe(201);
+  });
+
+  it('holds a checkout that is still being made for no more than a minute', async () => {
+    const { stripe, b, buy } = await buyer();
+    let heldFor = 0;
+    stripe.control.onCreate = async () => {
+      heldFor = await testEnv.KV_ENTRIES.getByName(`team-checkout:${b}`).remainingMs();
+    };
+    await buy(2);
+    expect(heldFor).toBeGreaterThan(0);
+    expect(heldFor).toBeLessThanOrEqual(60_000);
   });
 
   it('changes B’s seats and opens B’s customer portal', async () => {
@@ -368,5 +448,194 @@ describe('the role a session billing request acts with', () => {
     await store.setCap(wallet.id, { userId: null, repoId: null }, 0);
     expect(await read()).toEqual([0, 1_000_000, 3_000_000]);
     expect((await send(env, person, 'GET', `/api/billing/status?org=${b}`)).status).toBe(403);
+  });
+});
+
+describe('what people are told about an organization’s billing', () => {
+  async function setUp() {
+    const env = httpEnv(STRIPE_ON);
+    const owner = await registerAccount(env);
+    const member = await registerAccount(env);
+    const b = await organizationWith(owner, 'owner');
+    await testEnv.D1.prepare("INSERT INTO organization_members (organization_id, user_id, role) VALUES (?1, ?2, 'member')").bind(b, member.userId).run();
+    const team = async () => ((await (await send(env, owner, 'GET', `/api/billing/status?org=${b}`)).json()) as { team: Record<string, unknown> }).team;
+    return { env, owner, member, b, team };
+  }
+
+  it('counts the people, so seats lowered in Stripe can be shown as too few', async () => {
+    const { b, team } = await setUp();
+    await giveTeam(b, `sub_${b}`);
+    expect(await team()).toMatchObject({ seats: 2, members: 2, secondSubscription: false });
+  });
+
+  it('records a second paid subscription as a payment exception, until Stripe says it has ended', async () => {
+    const { env, b, team } = await setUp();
+    await giveTeam(b, `sub_first_${b}`);
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const extra = { id: `sub_extra_${b}`, status: 'active', customer: 'cus_x', metadata: { kind: 'team', orgId: b }, items: { data: [{ id: 'si_2', quantity: 3 }] } };
+    for (const type of ['customer.subscription.created', 'customer.subscription.updated']) {
+      await deliver(env, { id: uniqueId('evt'), type, data: { object: extra } });
+    }
+
+    const rows = await testEnv.D1.prepare("SELECT provider_session_id, amount_micro, status FROM credit_orders WHERE org_id = ?1").bind(b).all();
+    expect(rows.results).toEqual([{ provider_session_id: extra.id, amount_micro: 45_000_000, status: 'mismatch' }]);
+    expect(await team()).toMatchObject({ secondSubscription: true });
+    expect(await balanceOf(b)).toBe(0);
+
+    await deliver(env, { id: uniqueId('evt'), type: 'customer.subscription.deleted', data: { object: extra } });
+    expect(await team()).toMatchObject({ secondSubscription: false, status: 'active' });
+    expect((await testEnv.D1.prepare('SELECT COUNT(*) AS n FROM credit_orders WHERE org_id = ?1').bind(b).first<{ n: number }>())?.n).toBe(1);
+    errors.mockRestore();
+  });
+
+  it('stops a removed person’s API key from changing anything', async () => {
+    const stripe = fakeStripe();
+    const env = httpEnv({ ...STRIPE_ON, STRIPE_FETCHER: stripe.fetcher });
+    const person = await registerAccount(env);
+    const key = await mintKey(env, person);
+    const put = () =>
+      app.request('/api/billing/caps', { method: 'PUT', headers: { ...bearer(key.key), 'content-type': 'application/json' }, body: JSON.stringify({ monthlyLimitMicro: 1_000_000 }) }, env);
+    expect((await put()).status).toBe(200);
+
+    await testEnv.D1.prepare("UPDATE organization_members SET role = 'member' WHERE organization_id = ?1").bind(person.orgId).run();
+    expect((await put()).status).toBe(403);
+    await testEnv.D1.prepare('DELETE FROM organization_members WHERE organization_id = ?1').bind(person.orgId).run();
+    for (const [method, path, body] of EVERY_ROUTE.filter(([method]) => method !== 'GET')) {
+      const init = { method, headers: { ...bearer(key.key), 'content-type': 'application/json' }, body: JSON.stringify(body) };
+      expect([path, (await app.request(path, init, env)).status]).toEqual([path, 403]);
+    }
+    expect(stripe.calls).toHaveLength(0);
+  });
+
+  it('shows a member the organization cap that refused them short of its limit', async () => {
+    const { env, member, b } = await setUp();
+    const store = createUsageCreditsStore(testEnv.D1);
+    const wallet = await store.ensureWallet('org', b);
+    await store.creditDeposit({ walletId: wallet.id, userId: member.userId, amountMicro: 10_000_000, idempotencyKey: `stripe:${uniqueId('pi')}` });
+    await store.setCap(wallet.id, { userId: null, repoId: null }, 1_000_000);
+    const read = async () =>
+      ((await (await send(env, member, 'GET', `/api/billing/caps?org=${b}`)).json()) as { caps: { monthlyLimitMicro: number }[] }).caps.map((cap) => cap.monthlyLimitMicro);
+    expect(await read()).toEqual([]);
+
+    await expect(
+      store.reserveBalanceHold({ walletId: wallet.id, userId: member.userId, repoId: null, estimatedMicro: 2_000_000, idempotencyKey: `hold:${uniqueId('req')}` }),
+    ).rejects.toMatchObject({ code: 'SPEND_CAP_REACHED' });
+    expect(await read()).toEqual([1_000_000]);
+    // A refusal is not one of the notices an owner reads.
+    const status = (await (await send(env, member, 'GET', `/api/billing/status?org=${b}`)).status);
+    expect(status).toBe(403);
+  });
+});
+
+describe('an API key, whatever organization it asks about', () => {
+  it('cannot reach another organization its maker owns, so their ownership there never acts on the key’s own', async () => {
+    const stripe = fakeStripe();
+    const env = httpEnv({ ...STRIPE_ON, STRIPE_FETCHER: stripe.fetcher });
+    const person = await registerAccount(env);
+    const key = await mintKey(env, person);
+    await giveTeam(person.orgId, `sub_a_${person.orgId}`);
+    const b = await organizationWith(person, 'owner');
+    await testEnv.D1.prepare('DELETE FROM organization_members WHERE organization_id = ?1').bind(person.orgId).run();
+
+    const writes = EVERY_ROUTE.filter(([method]) => method !== 'GET');
+    expect(writes).toHaveLength(5);
+    for (const [method, path, body] of writes) {
+      const init = { method, headers: { ...bearer(key.key), 'content-type': 'application/json' }, body: JSON.stringify(body) };
+      expect([path, (await app.request(`${path}?org=${b}`, init, env)).status]).toEqual([path, 404]);
+      expect([path, (await app.request(path, init, env)).status]).toEqual([path, 403]);
+    }
+    expect(stripe.calls).toHaveLength(0);
+  });
+});
+
+describe('when “charged twice” is said', () => {
+  async function setUp() {
+    const env = httpEnv(STRIPE_ON);
+    const owner = await registerAccount(env);
+    const b = await organizationWith(owner, 'owner');
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const kept = `sub_kept_${b}`;
+    const extra = `sub_extra_${b}`;
+    const at = Math.floor(Date.now() / 1000);
+    const event = (id: string, status: string, type = 'updated', created = at) =>
+      deliver(env, {
+        id: uniqueId('evt'),
+        type: `customer.subscription.${type}`,
+        created,
+        data: { object: { id, status, customer: 'cus_x', metadata: { kind: 'team', orgId: b }, items: { data: [{ id: 'si', quantity: 2 }] } } },
+      });
+    const team = async () =>
+      ((await (await send(env, owner, 'GET', `/api/billing/status?org=${b}`)).json()) as { team: { status: string; secondSubscription: boolean } }).team;
+    await giveTeam(b, kept);
+    await event(extra, 'active', 'created');
+    expect(await team()).toMatchObject({ secondSubscription: true });
+    return { kept, extra, at, event, team, errors };
+  }
+
+  it('is not said once the kept Team has ended, before or after the other one takes its place', async () => {
+    const { kept, extra, at, event, team } = await setUp();
+    await event(kept, 'canceled', 'deleted', at + 1);
+    expect(await team()).toMatchObject({ status: 'canceled', secondSubscription: false });
+    await event(extra, 'active', 'updated', at + 2);
+    expect(await team()).toMatchObject({ status: 'active', secondSubscription: false });
+  });
+
+  it('closes the record of the subscription that became the Team', async () => {
+    const { kept, extra, at, event, team } = await setUp();
+    await event(kept, 'canceled', 'deleted', at + 1);
+    await event(extra, 'active', 'updated', at + 2);
+    // Another one opened later is compared with the new Team, and the old record does not count against it.
+    await testEnv.D1.prepare("UPDATE team_subscriptions SET stripe_subscription_id = ?2 WHERE stripe_subscription_id = ?1").bind(extra, `sub_third_${extra}`).run();
+    expect(await team()).toMatchObject({ secondSubscription: false });
+  });
+
+  it('is not said again by an active event that arrives after the deletion', async () => {
+    const { extra, at, event, team } = await setUp();
+    await event(extra, 'canceled', 'deleted', at + 2);
+    await event(extra, 'active', 'updated', at + 1);
+    expect(await team()).toMatchObject({ secondSubscription: false });
+  });
+
+  it('is not said by a late event for a subscription whose deletion arrived first', async () => {
+    const { extra, at, event, team } = await setUp();
+    await event(extra, 'canceled', 'deleted', at + 1);
+    const other = `sub_late_${extra}`;
+    await event(other, 'canceled', 'deleted', at + 2);
+    await event(other, 'active', 'updated', at + 1);
+    expect(await team()).toMatchObject({ secondSubscription: false });
+  });
+
+  it('never brings an ended subscription back as the Team', async () => {
+    const { kept, at, event, team } = await setUp();
+    await event(`sub_extra_x`, 'canceled', 'deleted', at);
+    await event(kept, 'canceled', 'deleted', at + 2);
+    await event(`sub_extra_x`, 'active', 'updated', at + 1);
+    expect(await team()).toMatchObject({ status: 'canceled' });
+  });
+});
+
+describe('noting which cap refused a member', () => {
+  it('leaves the refusal a refusal when the note cannot be written', async () => {
+    const broken = new Proxy(testEnv.D1, {
+      get(target, property) {
+        if (property === 'prepare') {
+          return (sql: string) => {
+            if (/insert\s+into\s+usage_notices/i.test(sql)) throw new Error('D1 is unavailable');
+            return target.prepare(sql);
+          };
+        }
+        const value = Reflect.get(target, property) as unknown;
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    const errors = vi.spyOn(console, 'error').mockImplementation(() => undefined);
+    const store = createUsageCreditsStore(broken);
+    const wallet = await store.ensureWallet('org', uniqueId('org'));
+    await store.creditDeposit({ walletId: wallet.id, userId: 'u', amountMicro: 10_000_000, idempotencyKey: `stripe:${uniqueId('pi')}` });
+    await store.setCap(wallet.id, { userId: null, repoId: null }, 1_000_000);
+    await expect(
+      store.reserveBalanceHold({ walletId: wallet.id, userId: 'u', repoId: null, estimatedMicro: 2_000_000, idempotencyKey: `hold:${uniqueId('req')}` }),
+    ).rejects.toMatchObject({ code: 'SPEND_CAP_REACHED' });
+    errors.mockRestore();
   });
 });

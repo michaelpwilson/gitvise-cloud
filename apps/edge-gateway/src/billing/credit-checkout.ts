@@ -26,9 +26,23 @@ import type { GatewayKvEntry } from '../kv/gateway-kv-entry';
 type ReadyStripe = Extract<StripeAccess, { ok: true }>;
 /** Where an open Team checkout is noted: one Durable Object per organization. */
 type Locks = DurableObjectNamespace<GatewayKvEntry>;
-/** Stripe needs a Checkout Session to live at least 30 minutes. */
-const TEAM_CHECKOUT_WINDOW_S = 30 * 60;
-const TEAM_CHECKOUT_SPARE_S = 2 * 60;
+/** Stripe needs a Checkout Session to live at least 30 minutes: this leaves a little to spare. */
+const TEAM_CHECKOUT_LIFE_S = 32 * 60;
+/** How long a claim made by a request that has not yet heard from Stripe holds. */
+const TEAM_CHECKOUT_CLAIM_MS = 60_000;
+
+/** What is noted about an organization's Team checkout. `creating` until Stripe has answered with the session. */
+type TeamCheckoutNote =
+  | { readonly attempt: string; readonly state: 'creating' }
+  | {
+      readonly attempt: string;
+      readonly state: 'open';
+      readonly sessionId: string;
+      readonly url: string;
+      readonly seats: number;
+      readonly returnOrg: string | null;
+      readonly expiresAt: number;
+    };
 type Params = [string, string][];
 
 const MICRO_PER_CENT = MICRO_USD_PER_USD / 100;
@@ -179,8 +193,8 @@ export interface TeamCheckoutInput {
  * personal account cannot be a Team (a Team is an organization that shares one balance), and an organization with a
  * Team changes its seats instead of buying a second one.
  *
- * One checkout is open at a time for an organization, so two admins cannot both pay for one. The session ends by
- * itself after 32 to 62 minutes, and only then can another be started.
+ * One checkout is open at a time for an organization, so two admins cannot both pay for one. Asking again for the same
+ * seats gives back the open one, so pressing Back costs nothing; asking for something else expires it first.
  */
 export async function startTeamCheckout(input: TeamCheckoutInput): Promise<CheckoutStarted & { readonly seats: number }> {
   const seats = teamSeats(input.seats);
@@ -196,18 +210,14 @@ export async function startTeamCheckout(input: TeamCheckoutInput): Promise<Check
     throw new GalelightError('CONFLICT', 'this organization already has a Team: change its seats instead');
   }
   await refuseFewerSeatsThanPeople(input.db, input.orgId, seats);
-  const nowSeconds = Math.floor(input.now / 1000);
-  const window = Math.floor(nowSeconds / TEAM_CHECKOUT_WINDOW_S);
-  // Fixed by the window, so a repeat of the same request is the same request to Stripe.
-  const expiresAt = (window + 2) * TEAM_CHECKOUT_WINDOW_S + TEAM_CHECKOUT_SPARE_S;
-  const open = input.locks.getByName(`team-checkout:${input.orgId}`);
-  if (!(await open.put(String(expiresAt), { ifAbsent: true, ttlMs: expiresAt * 1000 - input.now }))) {
-    const until = Number(await open.get());
-    throw new GalelightError(
-      'CONFLICT',
-      `a Team checkout is already open for this organization: finish it, or try again after ${new Date(until * 1000).toISOString().slice(11, 16)} UTC`,
-    );
+  const note = input.locks.getByName(`team-checkout:${input.orgId}`);
+  const attempt = crypto.randomUUID();
+  const claim = JSON.stringify({ attempt, state: 'creating' } satisfies TeamCheckoutNote);
+  if (!(await note.put(claim, { ifAbsent: true, ttlMs: TEAM_CHECKOUT_CLAIM_MS }))) {
+    const open = await openTeamCheckout(input, note, claim, seats);
+    if (open !== undefined) return { ...open, seats };
   }
+  const expiresAt = Math.floor(input.now / 1000) + TEAM_CHECKOUT_LIFE_S;
   const priceId = (input.seatPriceId ?? '').trim();
   const price: Params =
     priceId !== ''
@@ -233,15 +243,74 @@ export async function startTeamCheckout(input: TeamCheckoutInput): Promise<Check
     ['subscription_data[metadata][orgId]', input.orgId],
     ...(org.stripe_customer_id === null ? [] : ([['customer', org.stripe_customer_id]] as Params)),
   ];
+  let session: CheckoutStarted;
   try {
-    const session = sessionOf(
-      await stripeRequest(input.stripe.secretKey, 'POST', '/checkout/sessions', params, input.stripe.fetchImpl, `team-checkout:${input.orgId}:${window}`),
+    session = sessionOf(
+      await stripeRequest(input.stripe.secretKey, 'POST', '/checkout/sessions', params, input.stripe.fetchImpl, `team-checkout:${input.orgId}:${attempt}`),
     );
-    return { ...session, seats };
   } catch (error) {
-    await open.delete();
+    await note.swap(claim, undefined);
     throw error;
   }
+  const opened: TeamCheckoutNote = { attempt, state: 'open', ...session, seats, returnOrg: input.returnOrg ?? null, expiresAt };
+  if (!(await note.swap(claim, JSON.stringify(opened), { ttlMs: expiresAt * 1000 - input.now }))) {
+    // Stripe took longer than the claim holds and another request has it now: only one of the two may be paid.
+    await expireSession(input.stripe, session.sessionId);
+    throw beingStarted();
+  }
+  return { ...session, seats };
+}
+
+function beingStarted(): GalelightError {
+  return new GalelightError('CONFLICT', 'a Team checkout for this organization is being started: try again in a minute');
+}
+
+async function expireSession(stripe: ReadyStripe, sessionId: string): Promise<void> {
+  await stripeRequest(stripe.secretKey, 'POST', `/checkout/sessions/${encodeURIComponent(sessionId)}/expire`, [], stripe.fetchImpl);
+}
+
+/**
+ * Another request holds the note. Answers with its session when it can be used as it is. Otherwise returns undefined
+ * once `claim` has taken its place, so a new session may be made, or throws why none may.
+ */
+async function openTeamCheckout(
+  input: TeamCheckoutInput,
+  note: DurableObjectStub<GatewayKvEntry>,
+  claim: string,
+  seats: number,
+): Promise<CheckoutStarted | undefined> {
+  const value = await note.get();
+  if (value === undefined) {
+    if (await note.put(claim, { ifAbsent: true, ttlMs: TEAM_CHECKOUT_CLAIM_MS })) return undefined;
+    throw beingStarted();
+  }
+  const held = JSON.parse(value) as TeamCheckoutNote;
+  if (held.state === 'creating') throw beingStarted();
+  const session = await stripeRequest(
+    input.stripe.secretKey,
+    'GET',
+    `/checkout/sessions/${encodeURIComponent(held.sessionId)}`,
+    [],
+    input.stripe.fetchImpl,
+  );
+  const status = stringField(session, 'status');
+  if (status === 'complete') {
+    // A Team bought there and since cancelled is no reason to refuse another.
+    const team = await findTeam(input.db, input.orgId);
+    if (team === null || team.stripe_subscription_id !== stringField(session, 'subscription') || teamOpen(team)) {
+      throw new GalelightError('CONFLICT', 'the Team is being set up: it will show here shortly');
+    }
+  }
+  if (status === 'open') {
+    if (held.seats === seats && held.returnOrg === (input.returnOrg ?? null)) return { sessionId: held.sessionId, url: held.url };
+    try {
+      await expireSession(input.stripe, held.sessionId);
+    } catch {
+      throw new GalelightError('CONFLICT', 'the open Team checkout could not be closed: finish it, or try again shortly');
+    }
+  }
+  if (!(await note.swap(value, claim, { ttlMs: TEAM_CHECKOUT_CLAIM_MS }))) throw beingStarted();
+  return undefined;
 }
 
 /**
@@ -281,10 +350,15 @@ export async function changeTeamSeats(input: {
   return { seats };
 }
 
+/** People in the organization, the owner included. */
+export async function countMembers(db: D1Database, orgId: string): Promise<number> {
+  const row = await db.prepare('SELECT COUNT(*) AS n FROM organization_members WHERE organization_id = ?1').bind(orgId).first<{ n: number }>();
+  return row?.n ?? 0;
+}
+
 /** A Team holds at most as many people as it has seats, the owner included. Agents and pending invites are free. */
 async function refuseFewerSeatsThanPeople(db: D1Database, orgId: string, seats: number): Promise<void> {
-  const row = await db.prepare('SELECT COUNT(*) AS n FROM organization_members WHERE organization_id = ?1').bind(orgId).first<{ n: number }>();
-  const people = row?.n ?? 0;
+  const people = await countMembers(db, orgId);
   if (seats < people) {
     throw new GalelightError('CONFLICT', `this organization has ${people} people, so it needs at least ${people} seats`);
   }
