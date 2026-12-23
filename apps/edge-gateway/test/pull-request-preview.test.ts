@@ -1259,6 +1259,44 @@ describe('what the app may send back (items 4 and 6)', () => {
     expect(await (await visit(w, url)).text()).toBe('<a href="/x">x</a>');
   });
 
+  it('rewrites hostile addresses in time that grows with their length', { timeout: 30_000 }, async () => {
+    const { w, pullRequestId, url } = await running();
+    const base = new URL(url).pathname;
+    const many = (part: string) => part.repeat(Math.ceil(200_000 / part.length));
+    for (const set of [many(','), many(', '), `/a${many(',')}b`, many('a,')]) {
+      w.container(pullRequestId).app = () => new Response(`<img srcset="${set}">`, { headers: { 'content-type': 'text/html' } });
+      expect((await (await visit(w, url)).text()).length).toBeGreaterThanOrEqual(set.length);
+    }
+    for (const css of [`url(${many(' ')}`, many('url( '), many('url('), `@import${many(' ')}`, many('@import '), `url(/${many('a')}`]) {
+      w.container(pullRequestId).app = () => new Response(css, { headers: { 'content-type': 'text/css' } });
+      expect((await (await visit(w, url)).text()).length).toBeGreaterThanOrEqual(css.length);
+    }
+    w.container(pullRequestId).app = () => new Response('<img srcset=",, /a.png,, /b.png 2x, /c.png">', { headers: { 'content-type': 'text/html' } });
+    expect(await (await visit(w, url)).text()).toBe(`<img srcset=",, ${base}a.png,, ${base}b.png 2x, ${base}c.png">`);
+  });
+
+  it('rewrites a style element that arrives in pieces, and leaves one past 2 MB as it was, losing nothing', { timeout: 30_000 }, async () => {
+    const { w, pullRequestId, url } = await running();
+    const base = new URL(url).pathname;
+    const pieces = (text: string) =>
+      new ReadableStream<Uint8Array>({
+        start(controller) {
+          const bytes = new TextEncoder().encode(text);
+          for (let at = 0; at < bytes.length; at += 65_531) controller.enqueue(bytes.slice(at, at + 65_531));
+          controller.close();
+        },
+      });
+    const rule = 'a{background:url(/x.png)}';
+    const small = rule.repeat(8_000);
+    w.container(pullRequestId).app = () => new Response(pieces(`<style>${small}</style>`), { headers: { 'content-type': 'text/html' } });
+    expect((await (await visit(w, url)).text()) === `<style>${small.replaceAll('url(/', `url(${base}`)}</style>`).toBe(true);
+    const large = rule.repeat(120_000);
+    w.container(pullRequestId).app = () =>
+      new Response(pieces(`<style>${large}</style><style>${rule}</style><a href="/y">y</a>`), { headers: { 'content-type': 'text/html' } });
+    const out = await (await visit(w, url)).text();
+    expect(out === `<style>${large}</style><style>${rule.replace('url(/', `url(${base}`)}</style><a href="${base}y">y</a>`).toBe(true);
+  });
+
   it('passes only the response headers a page needs, and none that act on the host', async () => {
     const { w, pullRequestId, url } = await running();
     w.container(pullRequestId).app = () =>
