@@ -23,6 +23,9 @@ export const internalRoutes = new Hono<AppEnv>();
  */
 const STREAMED_ROUTE = /^\/internal\/ports\/blob\/(?:packfile|lfs-object|sandbox-archive)\/[0-9a-f]{64}$/;
 
+/** A part of a multipart blob upload: large, signed over its bytes, and read once. */
+const PART_ROUTE = /^\/internal\/ports\/blob\/(?:packfile|lfs-object|sandbox-archive)\/[0-9a-f]{64}\/multipart\/part$/;
+
 /**
  * Checks the signature before any route runs, then refuses a nonce the gateway has already seen. A replayed signed
  * request is therefore refused even inside the skew window. The body is buffered, except for a streamed route, so the
@@ -37,7 +40,10 @@ const requireInternal: MiddlewareHandler<AppEnv> = async (c, next) => {
   if (streamed && !(c.req.method === 'PUT' && STREAMED_ROUTE.test(c.req.path))) {
     return c.json({ code: 'UNAUTHORIZED', message: 'signature check failed' }, 401);
   }
-  const body = streamed ? STREAMED_BODY : new Uint8Array(await c.req.raw.clone().arrayBuffer());
+  // A clone would keep a second copy of a part in the Worker's memory. `c.req` keeps what it read for the route.
+  const body = streamed
+    ? STREAMED_BODY
+    : new Uint8Array(await (PART_ROUTE.test(c.req.path) ? c.req.arrayBuffer() : c.req.raw.clone().arrayBuffer()));
   const url = new URL(c.req.url);
   const ok = await verifyInternalSignature({
     secret,
