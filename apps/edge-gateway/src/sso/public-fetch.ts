@@ -80,7 +80,8 @@ export function publicFetch(own: readonly string[], base: typeof fetch = fetch):
     try {
       const signal = init?.signal ? AbortSignal.any([init.signal, deadline.signal]) : deadline.signal;
       const response = await inTime(base(url.href, { ...init, redirect: 'manual', signal }));
-      if (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400)) {
+      // In workerd a manual redirect comes back as the 3xx itself.
+      if (response.status >= 300 && response.status < 400) {
         void response.body?.cancel();
         throw new SsoUrlError('redirected');
       }

@@ -1,6 +1,9 @@
+import * as client from 'openid-client';
 import { afterEach, describe, expect, it, vi } from 'vitest';
+import { discover, issuerAllowed } from '../src/sso/oidc';
 import { publicFetch, publicHttpsUrl } from '../src/sso/public-fetch';
 import { openSecret, sealSecret, usableSecretsKey } from '../src/sso/secret';
+import { fakeIdp, type FakeIdp } from './support/fake-idp';
 
 /** A Team's identity provider connection. Every provider is a stub: no request leaves the test Worker. */
 
@@ -115,5 +118,149 @@ describe('the sealed client secret', () => {
   it.each([undefined, '', btoa('k'.repeat(16)), 'not base64!'])('takes no key but 32 bytes of base64: %s', async (bad) => {
     expect(usableSecretsKey(bad)).toBe(false);
     await expect(sealSecret(bad!, 'x', bind)).rejects.toThrow();
+  });
+});
+
+const ISSUER = 'https://idp.example.com';
+const connect = (idp: FakeIdp, issuer = ISSUER) => discover({ issuer, clientId: 'c', clientSecret: 's3cret-value' }, publicFetch(OWN, idp.fetch));
+
+/** Signs in against the fake provider as far as the ID token, which is what checks its signature. */
+async function exchange(idp: FakeIdp) {
+  const configuration = await connect(idp);
+  return client.authorizationCodeGrant(configuration, new URL('https://app.example.com/callback?code=abc&state=s1'), {
+    expectedState: 's1',
+    expectedNonce: 'n1',
+    pkceCodeVerifier: client.randomPKCECodeVerifier(),
+  });
+}
+
+describe('discovering a provider', () => {
+  it('reads the metadata and checks an ID token against the published keys, all through the safe fetch', async () => {
+    const idp = await fakeIdp({ issuer: ISSUER });
+    idp.claims = { nonce: 'n1' };
+    expect((await exchange(idp)).claims()?.sub).toBe('subject-1');
+    expect(idp.calls.map((call) => call.url)).toEqual([`${ISSUER}/.well-known/openid-configuration`, `${ISSUER}/token`, `${ISSUER}/keys`]);
+  });
+
+  it('refuses an ID token signed by another key', async () => {
+    const idp = await fakeIdp({ issuer: ISSUER });
+    const other = await fakeIdp({ issuer: ISSUER });
+    other.claims = { nonce: 'n1' };
+    const mixed: FakeIdp = {
+      ...idp,
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) =>
+        (String(input).endsWith('/token') ? other : idp).fetch(input, init)) as typeof fetch,
+    };
+    await expect(exchange(mixed)).rejects.toThrow();
+    expect(idp.calls.map((call) => call.url)).toContain(`${ISSUER}/keys`);
+  });
+
+  it('takes no fetch but the safe one', async () => {
+    const idp = await fakeIdp({ issuer: ISSUER });
+    await expect(discover({ issuer: ISSUER, clientId: 'c', clientSecret: 's' }, idp.fetch)).rejects.toMatchObject({ code: 'unsafe_fetch' });
+    expect(idp.calls).toEqual([]);
+  });
+
+  it.each(['token_endpoint', 'jwks_uri', 'authorization_endpoint'])('refuses metadata whose %s points inward', async (endpoint) => {
+    for (const value of ['https://127.0.0.1/x', 'https://idp.internal/x', 'https://api.gitvise.com/x', 'http://idp.example.com/x', undefined]) {
+      const idp = await fakeIdp({ issuer: ISSUER });
+      idp.metadata = { [endpoint]: value };
+      await expect(connect(idp)).rejects.toThrow(/url_not_allowed|endpoint_missing/);
+      expect(idp.calls).toHaveLength(1);
+    }
+  });
+
+  it('refuses a redirect at discovery and at the keys', async () => {
+    const redirect = async () => new Response(null, { status: 302, headers: { location: 'https://127.0.0.1/' } });
+    const asked: string[] = [];
+    await expect(
+      discover({ issuer: ISSUER, clientId: 'c', clientSecret: 's' }, publicFetch(OWN, (async (url: string) => (asked.push(url), redirect())) as typeof fetch)),
+    ).rejects.toMatchObject({ code: 'redirected' });
+    expect(asked).toHaveLength(1);
+    const idp = await fakeIdp({ issuer: ISSUER });
+    idp.claims = { nonce: 'n1' };
+    const moved: FakeIdp = {
+      ...idp,
+      fetch: ((input: RequestInfo | URL, init?: RequestInit) =>
+        String(input).endsWith('/keys') ? redirect() : idp.fetch(input, init)) as typeof fetch,
+    };
+    await expect(exchange(moved)).rejects.toThrow();
+    expect(idp.calls.map((call) => call.url)).not.toContain('https://127.0.0.1/');
+  });
+
+  it.each(['common', 'organizations', 'consumers', '9188040d-6c67-4c5b-b112-36a304b66dad'])('refuses the Microsoft %s issuer', async (tenant) => {
+    const issuer = `https://login.microsoftonline.com/${tenant}/v2.0`;
+    expect(issuerAllowed(new URL(issuer))).toBe(false);
+    const idp = await fakeIdp({ issuer });
+    await expect(connect(idp, issuer)).rejects.toMatchObject({ code: 'issuer_not_allowed' });
+    expect(idp.calls).toEqual([]);
+  });
+
+  it('refuses sts.windows.net and the other shared Microsoft hosts, and takes one tenant', () => {
+    const tenant = '6f1c2d3e-1111-4222-8333-444455556666';
+    for (const issuer of [
+      `https://sts.windows.net/${tenant}/`,
+      `https://login.windows.net/${tenant}/v2.0`,
+      'https://login.microsoftonline.us/common/v2.0',
+      `https://login.microsoftonline.com/${tenant}`,
+      `https://login.microsoftonline.com/${tenant}/v2.0/extra`,
+      'https://login.microsoftonline.com./common/v2.0',
+      'https://idp.example.com/.well-known/openid-configuration',
+      'https://idp.example.com/?x=1',
+      'https://idp.example.com/#x',
+    ]) {
+      expect(issuerAllowed(new URL(issuer)), issuer).toBe(false);
+    }
+    expect(issuerAllowed(new URL(`https://login.microsoftonline.com/${tenant}/v2.0`))).toBe(true);
+    expect(issuerAllowed(new URL('https://accounts.google.com'))).toBe(true);
+  });
+
+  it('refuses metadata that names another issuer, even where the library allows it', async () => {
+    const issuer = 'https://login.microsoftonline.com/6f1c2d3e-1111-4222-8333-444455556666/v2.0';
+    for (const [asked, named] of [
+      [issuer, 'https://login.microsoftonline.com/{tenantid}/v2.0'],
+      [ISSUER, 'https://other.example.com'],
+    ] as const) {
+      const idp = await fakeIdp({ issuer: asked });
+      idp.metadata = { issuer: named };
+      await expect(connect(idp, asked)).rejects.toThrow();
+    }
+  });
+
+  it('refuses a provider that cannot answer with a form POST', async () => {
+    for (const modes of [['query', 'fragment'], undefined, 'form_post']) {
+      const idp = await fakeIdp({ issuer: ISSUER });
+      idp.metadata = { response_modes_supported: modes };
+      await expect(connect(idp)).rejects.toMatchObject({ code: 'no_form_post' });
+    }
+  });
+
+  it.each([
+    [['client_secret_basic'], 'basic'],
+    [['client_secret_post'], 'post'],
+    [['client_secret_post', 'client_secret_basic'], 'basic'],
+    [undefined, 'basic'],
+  ])('sends the secret by %s', async (methods, sent) => {
+    const idp = await fakeIdp({ issuer: ISSUER });
+    idp.metadata = { token_endpoint_auth_methods_supported: methods };
+    idp.claims = { nonce: 'n1' };
+    await exchange(idp);
+    const token = idp.calls.find((call) => call.url.endsWith('/token'))!;
+    const inBody = new URLSearchParams(token.body).get('client_secret');
+    if (sent === 'basic') {
+      expect(token.headers.get('authorization')).toBe(`Basic ${btoa('c:s3cret%2Dvalue')}`);
+      expect(inBody).toBeNull();
+    } else {
+      expect(token.headers.get('authorization')).toBeNull();
+      expect(inBody).toBe('s3cret-value');
+    }
+  });
+
+  it('refuses a provider that offers neither', async () => {
+    for (const methods of [['private_key_jwt'], [], 'client_secret_basic']) {
+      const idp = await fakeIdp({ issuer: ISSUER });
+      idp.metadata = { token_endpoint_auth_methods_supported: methods };
+      await expect(connect(idp)).rejects.toMatchObject({ code: 'no_client_auth' });
+    }
   });
 });
