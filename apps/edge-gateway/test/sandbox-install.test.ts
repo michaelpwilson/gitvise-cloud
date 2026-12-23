@@ -612,6 +612,18 @@ describe('a run with an install', () => {
     expect(calls).not.toContain('step');
   });
 
+  it('says the packages were installed only when the download, the close and the scripts all succeeded', async () => {
+    const { rebuild: _rebuild, ...nothingToRebuild } = INSTALL;
+    expect((await runWithInstall()).result).toHaveProperty('installed', true);
+    expect((await runWithInstall({}, { install: nothingToRebuild })).result).toHaveProperty('installed', true);
+    for (const failing of [{ install: 1 }, { close: 500 }, { probe: 1 }, { unseen: true }, { rebuild: 1 }] as Failing[]) {
+      const { result } = await runWithInstall(failing);
+      expect(result, JSON.stringify(failing)).toHaveProperty('installFailure');
+      expect(result, JSON.stringify(failing)).not.toHaveProperty('installed');
+    }
+    expect((await runWithInstall({}, { installTookMs: 300_000 })).result).not.toHaveProperty('installed');
+  });
+
   it('proves the network closed before the step when there is nothing to rebuild', async () => {
     const { rebuild: _rebuild, ...install } = INSTALL;
     const { calls } = await runWithInstall({}, { install });
@@ -724,6 +736,21 @@ describe('a run that installs with pnpm, yarn or pip', () => {
       values.push(instance.leasedEnv?.['YARN_IGNORE_ENGINES']);
     }
     expect(values).toEqual([undefined, 'true', undefined]);
+  });
+
+  // The API goes live before the gateway, and an older gateway drops `install` and runs the step without packages.
+  // Only this field tells the two apart.
+  it.each(MANAGED)('%s: says the packages were installed, whatever the step then did', async (_manager, command) => {
+    expect((await run(command)).result).toMatchObject({ exitCode: 0, installed: true });
+    const failing = await run(command, { exec: (argv) => (argv[1] === 'test' ? { exitCode: 2, stdout: '', stderr: 'a test failed' } : undefined) });
+    expect(failing.result).toMatchObject({ exitCode: 2, installed: true });
+  });
+
+  it.each(MANAGED)('%s: says nothing of an install when the offline install fails', async (_manager, command) => {
+    const { result } = await run(command, {
+      exec: (argv) => (argv.includes('/opt/gitvise/install.mjs') && argv.includes('install') && !argv.includes('fetch') ? { exitCode: 1, stdout: '', stderr: 'nope' } : undefined),
+    });
+    expect(result).not.toHaveProperty('installed');
   });
 
   it('puts what pip installs for the user on the step’s PATH', async () => {
@@ -850,6 +877,8 @@ describe('POST /internal/ports/sandbox/exec with an install', () => {
     expect(response.status).toBe(200);
     expect(bound.sandboxes.instances()).toHaveLength(0);
     expect(bound.tests.instances()[0]?.log).toContain('egress');
+    // What the API reads to know this gateway did not drop `install`.
+    expect(await response.json()).toMatchObject({ installed: true });
   });
 
   it('runs a request without an install as before', async () => {

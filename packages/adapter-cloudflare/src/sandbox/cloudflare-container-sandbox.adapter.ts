@@ -69,8 +69,15 @@ export interface SandboxInstall {
 /** Why the command did not run: the packages did not arrive, the network was not proven closed, or a script failed. */
 export type SandboxInstallFailure = 'download' | 'not_closed' | 'script';
 
-/** A run's result. With `installFailure`, the command did not run and the output is that of the step that failed. */
-export type StagedExecResult = SandboxExecResult & { readonly installFailure?: SandboxInstallFailure };
+/**
+ * A run's result. With `installFailure`, the command did not run and the output is that of the step that failed.
+ * `installed` is set on a run that asked for an install and ran its command after it: without it, the caller cannot
+ * tell this answer from that of a gateway that dropped `install`.
+ */
+export type StagedExecResult = SandboxExecResult & {
+  readonly installFailure?: SandboxInstallFailure;
+  readonly installed?: true;
+};
 
 const PROBE_TIMEOUT_MS = 15_000;
 /**
@@ -547,7 +554,7 @@ async function runAfterInstall(
       return full ? failed('download', { ...scripts, exitCode: EXIT_DISK_FULL }) : failed('script', scripts);
     }
   }
-  return lease.executeOnce(request.command, request.timeoutMs);
+  return { ...(await lease.executeOnce(request.command, request.timeoutMs)), installed: true };
 }
 
 /** `container/install.mjs`'s status for a disk that filled during the offline install. */
