@@ -328,6 +328,29 @@ describe('runPullRequestPreview', () => {
     expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true, detail: 'exit code 1' }]);
   });
 
+  const firstPage = (more: object) => () => Response.json({ ready: false, reason: 'first page error', ...more }, { status: 503 });
+
+  it('reports an app whose first page keeps answering an error as failed, with the status and the end of its output', async () => {
+    const w = world();
+    const pullRequestId = crypto.randomUUID();
+    w.container(pullRequestId).ready = firstPage({ firstPageStatus: 500, failed: true });
+    w.container(pullRequestId).logs = 'listening on 3000\nTypeError: no database DATABASE_URL=postgres://u:p@h/d\n';
+    await expect(runPullRequestPreview(w.env, { pullRequestId })).resolves.toBeUndefined();
+    const detail = 'The first page answers with an error (500).\nlistening on 3000\nTypeError: no database DATABASE_URL=[removed]';
+    expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true, detail }]);
+    expect(w.container(pullRequestId).ended).toEqual(['failed']);
+  });
+
+  it('keeps waiting while the first page has not erred for long, and takes only a 5xx as its status', async () => {
+    const w = world();
+    const pullRequestId = crypto.randomUUID();
+    let polls = 0;
+    w.container(pullRequestId).ready = () => ((polls += 1) === 1 ? firstPage({ firstPageStatus: 503 })() : Response.json({ ready: true }));
+    await runPullRequestPreview(w.env, { pullRequestId });
+    expect(polls).toBe(2);
+    expect(reports(w)).toEqual([expect.objectContaining({ phase: 'ready' })]);
+  });
+
   const exit = (logs: string) => () => Response.json({ ready: false, exitCode: 1, logs }, { status: 500 });
 
   it('does not blame the app for a registry or network error during its install, a full disk, or a container that went away', async () => {

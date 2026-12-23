@@ -3,15 +3,16 @@
 //   POST /start       {"workflowFilePath": "...", "packageScripts": false}. Runs that file's preview. With
 //                     packageScripts, a commit whose workflow file is absent or declares no preview is started from its
 //                     package.json instead (package-preview.mjs). Replaces any run.
-//   GET  /ready       200 once the app answers on port 3000, 503 while it does not, 500 if the app exited.
+//   GET  /ready       200 once the app is listening on port 3000 and GET / is no error (readiness.mjs), 503 while it
+//                     is not, with `failed` once GET / has answered 5xx for too long, and 500 if the app exited.
 //   GET  /logs        the last part of the app's output.
 //   GET  /health      200 while the supervisor is up.
 // It has no dependencies. Node 22 runs it as it is.
 import { spawn } from 'node:child_process';
-import { connect } from 'node:net';
 import { createServer } from 'node:http';
 import { mkdir, readFile, rm } from 'node:fs/promises';
 import { previewFrom } from './package-preview.mjs';
+import { askFirstPage, portOpen, readinessCheck } from './readiness.mjs';
 
 const WORKSPACE = '/workspace';
 const SUPERVISOR_PORT = 8080;
@@ -19,6 +20,8 @@ const APP_PORT = 3000;
 const LOG_MAX_CHARS = 200_000;
 
 let child = undefined;
+/** The readiness of the app that is running now (readiness.mjs). */
+let checkReady = undefined;
 let exitCode = undefined;
 let logs = '';
 
@@ -74,23 +77,14 @@ async function start(workflowFilePath, packageScripts) {
     if (child === next) exitCode = code ?? 1;
   });
   child = next;
+  checkReady = readinessCheck({ open: () => portOpen(APP_PORT), ask: () => askFirstPage(APP_PORT) });
   return { status: 200, body: { started: true } };
 }
 
 function ready() {
   if (child === undefined) return Promise.resolve({ status: 503, body: { ready: false, reason: 'not started' } });
   if (exitCode !== undefined) return Promise.resolve({ status: 500, body: { ready: false, exitCode, logs: logs.slice(-2000) } });
-  return new Promise((resolve) => {
-    const socket = connect({ host: '127.0.0.1', port: APP_PORT }, () => {
-      socket.destroy();
-      resolve({ status: 200, body: { ready: true } });
-    });
-    socket.setTimeout(2_000, () => {
-      socket.destroy();
-      resolve({ status: 503, body: { ready: false, reason: 'no answer yet' } });
-    });
-    socket.on('error', () => resolve({ status: 503, body: { ready: false, reason: 'no answer yet' } }));
-  });
+  return checkReady();
 }
 
 function sendJson(response, result) {

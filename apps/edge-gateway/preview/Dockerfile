@@ -5,7 +5,7 @@
 FROM node:22-bookworm-slim
 
 WORKDIR /opt/preview
-COPY supervisor.mjs package-preview.mjs /opt/preview/
+COPY supervisor.mjs package-preview.mjs readiness.mjs /opt/preview/
 
 # The supervisor's control port and the app's port. Only the control port is the container's default.
 EXPOSE 8080 3000

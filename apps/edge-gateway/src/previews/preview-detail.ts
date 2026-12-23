@@ -31,8 +31,11 @@ const SECRETS: readonly (readonly [RegExp, string])[] = [
   [/([?&][A-Za-z_-]{0,40}(?:token|key|secret|sig|signature|password)=)[^&\s"']+/gi, `$1${MASK}`],
 ];
 
-/** The last whole lines of `output` that fit, with the exit code after them. Undefined when there is neither. */
-export function previewDetail(output: string, exitCode?: number): string | undefined {
+/**
+ * The last whole lines of `output` that fit, with the exit code after them. Undefined when there is neither. `lead` is
+ * ours, goes first and counts toward what fits.
+ */
+export function previewDetail(output: string, exitCode?: number, lead?: string): string | undefined {
   const tail = output.slice(-READ_CHARS);
   // A line the cut above went through is left out.
   const whole = output.length > tail.length && output[output.length - tail.length - 1] !== '\n' ? tail.slice(tail.indexOf('\n') + 1 || tail.length) : tail;
@@ -42,13 +45,14 @@ export function previewDetail(output: string, exitCode?: number): string | undef
   ).trimEnd();
   const lines = clean === '' ? [] : clean.split('\n');
   const last = exitCode === undefined ? [] : [`exit code ${exitCode}`];
-  let chars = last.join('').length;
+  const first = lead === undefined ? [] : [lead];
+  let chars = [...first, ...last].join('\n').length;
   const kept: string[] = [];
-  for (let i = lines.length - 1; i >= 0 && kept.length + last.length < PREVIEW_DETAIL_MAX_LINES; i -= 1) {
+  for (let i = lines.length - 1; i >= 0 && kept.length + first.length + last.length < PREVIEW_DETAIL_MAX_LINES; i -= 1) {
     chars += lines[i]!.length + 1;
     if (chars > PREVIEW_DETAIL_MAX_CHARS) break;
     kept.push(lines[i]!);
   }
-  const detail = [...kept.reverse(), ...last].join('\n');
+  const detail = [...first, ...kept.reverse(), ...last].join('\n');
   return detail === '' ? undefined : detail;
 }
