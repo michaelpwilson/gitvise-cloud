@@ -41,9 +41,9 @@ const INFLIGHT_TTL_MS = 10 * 60 * 1000;
 const DELIVERY_TIMEOUT_MS = 9 * 60 * 1000;
 const DELIVERY_PATH = '/internal/queues/deliver';
 const DEAD_LETTER_PATH = '/internal/queues/dead-letter';
-/** Outlasts a delivery claim, so a claim left by a dead invocation has expired at the next delivery. */
 /** The first delivery and the `max_retries` of the consumer in wrangler.jsonc; test/api-job-busy.test.ts holds them together. */
 const MAX_DELIVERIES = 6;
+/** Outlasts a delivery claim, so a claim left by a dead invocation has expired at the next delivery. */
 const HELD_RETRY_DELAY_SECONDS = INFLIGHT_TTL_MS / 1000 + 30;
 /** Origin for a container request. The container ignores it, so only the path matters. */
 const CONTAINER_ORIGIN = 'http://api-container';
