@@ -15,5 +15,7 @@ export type AppEnv = {
     billingRole?: string;
     /** Set when a billing request named an organization other than the session's own. */
     otherOrgBilling?: true;
+    /** Why the API key just presented was refused, when the caller may be told. */
+    keyRefusal?: string;
   };
 };

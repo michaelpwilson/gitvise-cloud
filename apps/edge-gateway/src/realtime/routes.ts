@@ -97,6 +97,6 @@ export async function chatSocket(c: Context<AppEnv>): Promise<Response> {
   }
   console.log(`chat.socket ${JSON.stringify({ chatId: verified.chatId, stage: 'upgrade' })}`);
   return c.env.CHAT_ROOMS.getByName(verified.chatId).fetch('https://chat-room.internal/socket', {
-    headers: { Upgrade: 'websocket' },
+    headers: { Upgrade: 'websocket', 'x-chat-id': verified.chatId, 'x-chat-user': verified.userId },
   });
 }

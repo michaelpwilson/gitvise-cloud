@@ -38,6 +38,7 @@ export async function collabSocket(c: Context<AppEnv>): Promise<Response> {
       'x-collab-user': ticket.userId,
       'x-collab-handle': encodeURIComponent(ticket.handle),
       'x-collab-write': ticket.canWrite ? '1' : '0',
+      'x-collab-repo': ticket.repoId,
     },
   });
 }

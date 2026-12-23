@@ -4,6 +4,7 @@ import type { AppEnv } from '../app-env';
 import type { GatewayEnv } from '../env';
 import { sha256Hex, timingSafeEqualText, verifyToken } from '../crypto';
 import { inOtherSharedOrg } from '../sso/reach';
+import { isCurrent, moveHome, personalOrg } from './current-org';
 import type { Principal, Role, SessionClaims } from './types';
 
 /** Every tenant API key starts with this prefix, so a bearer token can be routed to the right check. */
@@ -41,16 +42,29 @@ export async function resolvePrincipal(c: Context<AppEnv>): Promise<Principal | 
   return session === undefined ? undefined : resolveSession(c, session);
 }
 
+/** Said once to a caller whose key names an organization they were removed from. The key is revoked with it. */
+const KEY_OF_A_FORMER_MEMBER = 'This key belongs to an organization you are no longer a member of. Make a new one.';
+
 /**
  * Every key use is checked against D1, so a revoked key stops working on the next request, in every location.
- * There is no key cache to go stale. The cost is one read per API-key request.
+ * There is no key cache to go stale. The cost is one read per API-key request. A key of an organization its person is
+ * no longer in is revoked, so adding them back does not bring it to life.
  */
 async function resolveApiKey(c: Context<AppEnv>, token: string): Promise<Principal | undefined> {
   const keyHash = await sha256Hex(token);
-  const row = await c.env.D1.prepare('SELECT id, org_id, user_id, role FROM api_keys WHERE key_hash = ?1 AND revoked_at IS NULL')
+  const row = await c.env.D1.prepare(
+    `SELECT k.id, k.org_id, k.user_id, k.role, k.revoked_at, ${isCurrent('k.org_id', 'k.user_id')} AS current
+       FROM api_keys k WHERE k.key_hash = ?1`,
+  )
     .bind(keyHash)
-    .first<{ id: string; org_id: string; user_id: string; role: Role }>();
+    .first<{ id: string; org_id: string; user_id: string; role: Role; revoked_at: number | null; current: number }>();
   if (row === null) return undefined;
+  if (row.revoked_at !== null) return undefined;
+  if (row.current !== 1) {
+    await c.env.D1.prepare('UPDATE api_keys SET revoked_at = unixepoch() WHERE id = ?1 AND revoked_at IS NULL').bind(row.id).run();
+    c.set('keyRefusal', KEY_OF_A_FORMER_MEMBER);
+    return undefined;
+  }
 
   await recordKeyUse(c, row.id);
   return { orgId: row.org_id, userId: row.user_id, role: row.role, via: 'api-key', keyId: row.id };
@@ -90,13 +104,15 @@ async function resolveSession(c: Context<AppEnv>, token: string): Promise<Princi
   // The row is the authority. A token whose session was logged out, or that the server never issued, is refused
   // even though its signature checks out. This is what makes logout take effect at once.
   // `sso_sessions` marks the sessions single sign-on made. The join asks, in the same read, whether the connection that
-  // made this one is still the organization's and on, and whether the person is still a member.
+  // made this one is still the organization's and on, and whether the person is still a member of the organization the
+  // session names.
   const row = await c.env.D1.prepare(
     `SELECT s.user_id, s.org_id, s.role, s.expires_at, s.revoked_at, x.organization_id AS sso_org,
             EXISTS(SELECT 1 FROM sso_connections n
                     WHERE n.organization_id = x.organization_id AND n.id = x.connection_id AND n.enabled = 1) AS sso_connected,
             EXISTS(SELECT 1 FROM organization_members m
-                    WHERE m.organization_id = x.organization_id AND m.user_id = s.user_id) AS sso_member
+                    WHERE m.organization_id = x.organization_id AND m.user_id = s.user_id) AS sso_member,
+            ${isCurrent('s.org_id', 's.user_id')} AS current
        FROM sessions s LEFT JOIN sso_sessions x ON x.session_id = s.id
       WHERE s.id = ?1`,
   )
@@ -110,13 +126,21 @@ async function resolveSession(c: Context<AppEnv>, token: string): Promise<Princi
       sso_org: string | null;
       sso_connected: number;
       sso_member: number;
+      current: number;
     }>();
   if (row === null || row.revoked_at !== null || row.expires_at <= now) return undefined;
   if (row.user_id !== claims.sub || row.org_id !== claims.org) return undefined;
   if (row.role !== 'owner' && row.role !== 'member') return undefined;
   const principal: Principal = { orgId: row.org_id, userId: row.user_id, role: row.role, via: 'session' };
-  if (row.sso_org === null) return principal;
-  if (row.sso_connected !== 1 || row.sso_member !== 1) return undefined;
+  if (row.sso_org === null) {
+    if (row.current === 1) return principal;
+    // Removed from the organization the session names: it goes on in their own workspace, or not at all.
+    const personal = await personalOrg(c.env.D1, row.user_id);
+    if (personal === undefined) return undefined;
+    await moveHome(c.env.D1, row.user_id, row.org_id, personal).run();
+    return { ...principal, orgId: personal, role: 'owner' };
+  }
+  if (row.sso_connected !== 1 || row.sso_member !== 1 || row.current !== 1) return undefined;
   if (await inOtherSharedOrg(c.env.D1, row.user_id, row.sso_org)) return undefined;
   return { ...principal, sso: { orgId: row.sso_org } };
 }
@@ -125,7 +149,8 @@ async function resolveSession(c: Context<AppEnv>, token: string): Promise<Princi
 export const requirePrincipal: MiddlewareHandler<AppEnv> = async (c, next) => {
   const principal = await resolvePrincipal(c);
   if (principal === undefined) {
-    return c.json({ error: { code: 'UNAUTHORIZED', message: 'sign in or present a valid API key' } }, 401);
+    const message = c.get('keyRefusal') ?? 'sign in or present a valid API key';
+    return c.json({ error: { code: 'UNAUTHORIZED', message } }, 401);
   }
   const refusal = refuseCrossSiteWrite(c, principal);
   if (refusal !== undefined) return refusal;

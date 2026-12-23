@@ -10,6 +10,7 @@ import {
   SESSION_COOKIE_ATTRIBUTES,
   sessionIdFromCookie,
 } from '../auth/principal';
+import { homeOrg } from '../auth/current-org';
 import { sessionSecret, startSession, unconfigured } from '../auth/session-issue';
 import { beginPasswordAttempt } from '../auth/password-attempts';
 import { limitSignIn } from '../rate-limit';
@@ -80,10 +81,10 @@ authRoutes.post('/login', async (c) => {
   }
 
   await attempt.succeeded();
-  const role = roleFor(user.role);
-  await startSession(c, secret, { userId: user.id, orgId: user.org_id, role });
+  const home = await homeOrg(c.env.D1, user);
+  await startSession(c, secret, { userId: user.id, ...home });
   await pruneSsoRows(c.env.D1);
-  return c.json({ orgId: user.org_id, userId: user.id, role });
+  return c.json({ orgId: home.orgId, userId: user.id, role: home.role });
 });
 
 /**

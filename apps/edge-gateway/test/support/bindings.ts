@@ -3,6 +3,7 @@ import type { BillingGuardDurableObject } from '../../src/billing/billing-guard'
 import type { GatewayEnv } from '../../src/env';
 import type { RealtimeRoom, SwarmFlowState, WorktreeMutex } from '@galelight/adapter-cloudflare';
 import type { GatewayKvEntry } from '../../src/kv/gateway-kv-entry';
+import type { ChatRoomDO } from '../../src/realtime/chat-room.do';
 import type { CollabDocumentDO } from '../../src/collab/collab-document.do';
 
 /** The subset of bindings the test Worker provides. Typed locally so tests do not depend on generated wrangler types. */
@@ -16,6 +17,7 @@ export interface TestBindings {
   readonly BILLING_GUARD: DurableObjectNamespace<BillingGuardDurableObject>;
   readonly KV_ENTRIES: DurableObjectNamespace<GatewayKvEntry>;
   readonly COLLAB_DOCUMENTS: DurableObjectNamespace<CollabDocumentDO>;
+  readonly CHAT_ROOMS: DurableObjectNamespace<ChatRoomDO>;
   /** apps/api's openapi.json, read by vitest.config.mts. */
   readonly TEST_OPENAPI: { readonly paths: Record<string, Record<string, unknown>> };
 }

@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono';
 import type { AppEnv } from '../app-env';
 import { clientAddress } from '../client-address';
-import { roleFor } from '../auth/principal';
+import { homeOrg } from '../auth/current-org';
 import { sessionSecret, startSession } from '../auth/session-issue';
 import { base64url, hashPassword, randomBytes, randomHex, sha256Hex } from '../crypto';
 import { sendRecoveryEmail } from '../email/transactional';
@@ -127,10 +127,10 @@ recoveryRoutes.post('/redeem', async (c) => {
     c.env.D1.prepare("DELETE FROM sso_identities WHERE user_id = ?1 AND linked_by = 'jit' AND removed_at IS NULL").bind(user.id),
   ]);
 
-  const role = roleFor(user.role ?? '');
-  await startSession(c, secret, { userId: user.id, orgId: user.org_id, role });
+  const home = await homeOrg(c.env.D1, { id: user.id, org_id: user.org_id, role: user.role });
+  await startSession(c, secret, { userId: user.id, ...home });
   c.header('cache-control', 'no-store');
-  return c.json({ orgId: user.org_id, userId: user.id, role });
+  return c.json({ orgId: home.orgId, userId: user.id, role: home.role });
 });
 
 /** Looks the address up, and for an account, voids its earlier links, stores the new one and emails it. */

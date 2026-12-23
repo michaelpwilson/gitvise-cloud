@@ -1,5 +1,13 @@
 import { DurableObject } from 'cloudflare:workers';
+import type { GatewayEnv } from '../env';
+import { NO_LONGER_A_MEMBER, removedFromChat } from './access';
 import { broadcast, closeQuietly } from './notification-hub';
+
+/** The chat and the person of one socket, from the ticket. Kept on the socket, so it survives hibernation. */
+interface Attachment {
+  readonly chat: string;
+  readonly user: string;
+}
 
 /**
  * One chat's open sockets. A Durable Object per chat keeps that chat's fan-out in one place, so a squad line reaches
@@ -25,18 +33,45 @@ export class ChatRoomDO extends DurableObject<unknown> {
       if (client === undefined || server === undefined) {
         return new Response('WebSocket pair unavailable', { status: 500 });
       }
+      const chat = request.headers.get('x-chat-id') ?? '';
+      const user = request.headers.get('x-chat-user') ?? '';
+      if (chat === '' || user === '') {
+        return new Response('Missing identity', { status: 400 });
+      }
       this.ctx.acceptWebSocket(server);
+      server.serializeAttachment({ chat, user } satisfies Attachment);
       return new Response(null, { status: 101, webSocket: client });
     }
     if (request.method === 'POST' && url.pathname === '/push') {
       const payload = await request.text();
-      const sockets = this.ctx.getWebSockets();
+      const sockets = await this.stillMembers(this.ctx.getWebSockets());
       const delivered = broadcast(sockets, payload);
       // Zero open sockets is a normal state (the window is closed). It is logged so a push that reaches nobody is visible.
       console.log(`chat.room ${JSON.stringify({ stage: 'fanout', open: sockets.length, delivered, bytes: payload.length })}`);
       return Response.json({ delivered });
     }
     return new Response('Not found', { status: 404 });
+  }
+
+  /**
+   * The sockets a line may go to. Everyone is asked about again before each line, and whoever has left the chat's
+   * organization is closed instead of being sent it. A socket that does not say whose it is opens again.
+   */
+  private async stillMembers(sockets: WebSocket[]): Promise<WebSocket[]> {
+    const known: { socket: WebSocket; who: Attachment }[] = [];
+    for (const socket of sockets) {
+      const who = socket.deserializeAttachment() as Attachment | null;
+      if (who === null) closeQuietly(socket, 4000, 'reconnect to continue');
+      else known.push({ socket, who });
+    }
+    const chat = known[0]?.who.chat;
+    if (chat === undefined) return [];
+    const gone = await removedFromChat((this.env as GatewayEnv).D1, chat, [...new Set(known.map(({ who }) => who.user))]);
+    return known.flatMap(({ socket, who }) => {
+      if (!gone.has(who.user)) return [socket];
+      closeQuietly(socket, NO_LONGER_A_MEMBER, 'you no longer have access to this chat');
+      return [];
+    });
   }
 
   /** Sockets are server-to-client. The only client message handled is a keep-alive ping. */

@@ -39,12 +39,16 @@ const SNAPSHOT_CHUNK_BYTES = 1024 * 1024;
 
 const KIND_SNAPSHOT = 0;
 const KIND_UPDATE = 1;
+import type { GatewayEnv } from '../env';
+import { NO_LONGER_A_MEMBER, removedFromRepository } from '../realtime/access';
 
 /** Close codes 4400 to 4499 tell y-websocket not to reconnect. Any other code is retried. */
 const CLOSE_RECONNECT = 4000;
 const CLOSE_MALFORMED = 4400;
 const CLOSE_READ_ONLY = 4403;
 const CLOSE_TOO_LARGE = 4413;
+/** How long an answer about who is still a member is used. */
+const ACCESS_RECHECK_MS = 30_000;
 
 const OPEN = 1;
 
@@ -52,6 +56,8 @@ const OPEN = 1;
 interface Attachment {
   /** The person, from the ticket. */
   u: string;
+  /** The repository the document is in, to ask whether the person still has a place in it. */
+  p?: string;
   /** The name others see, from the ticket. */
   h: string;
   /** Whether the ticket allows edits. */
@@ -86,6 +92,9 @@ function isAttachment(value: unknown): value is Attachment {
  */
 export class CollabDocumentDO extends DurableObject<unknown> {
   private doc: Y.Doc | undefined;
+  /** When membership was last asked about, and the asking now in flight. */
+  private checkedAt = 0;
+  private checking: Promise<void> | undefined;
   /** Bytes in storage: an upper bound on what the document weighs. */
   private storedBytes = 0;
   /** Rows and bytes added since the last snapshot. */
@@ -125,6 +134,8 @@ export class CollabDocumentDO extends DurableObject<unknown> {
       at: now,
       c: [],
     };
+    const repository = request.headers.get('x-collab-repo');
+    if (repository !== null) attachment.p = repository;
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment(attachment);
     if (attachment.w) {
@@ -143,7 +154,13 @@ export class CollabDocumentDO extends DurableObject<unknown> {
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  override webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): void {
+  override async webSocketMessage(socket: WebSocket, message: string | ArrayBuffer): Promise<void> {
+    // Nothing is relayed unless everyone here was asked about within the interval. A failed ask relays nothing.
+    const due = this.accessCheck();
+    if (due !== undefined) {
+      await due;
+      if (socket.readyState !== OPEN) return;
+    }
     const attachment = attachmentOf(socket);
     if (attachment === undefined) {
       this.shut(socket, 1008, 'unauthorized');
@@ -185,6 +202,34 @@ export class CollabDocumentDO extends DurableObject<unknown> {
       return;
     }
     this.onEdit(socket, attachment, sync.payload);
+  }
+
+  /** Closes whoever has lost their place in the repository. Undefined while the last answer is still fresh. */
+  private accessCheck(): Promise<void> | undefined {
+    if (this.checking !== undefined) return this.checking;
+    if (Date.now() - this.checkedAt < ACCESS_RECHECK_MS) return undefined;
+    const members = this.members();
+    const repository = members.find((member) => member.attachment.p !== undefined)?.attachment.p;
+    if (repository === undefined) return undefined;
+    this.checking = removedFromRepository(
+      (this.env as GatewayEnv).D1,
+      repository,
+      [...new Set(members.map((member) => member.attachment.u))],
+    )
+      .then((gone) => {
+        for (const member of members) {
+          const lost = gone.get(member.attachment.u);
+          // A public repository can still be read by anyone, so only an editor of one is closed.
+          if (lost !== undefined && (lost.private || member.attachment.w)) {
+            this.shut(member.socket, NO_LONGER_A_MEMBER, 'you no longer have access to this file');
+          }
+        }
+        this.checkedAt = Date.now();
+      })
+      .finally(() => {
+        this.checking = undefined;
+      });
+    return this.checking;
   }
 
   override webSocketClose(socket: WebSocket): void {

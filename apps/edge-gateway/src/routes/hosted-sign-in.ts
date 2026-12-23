@@ -1,7 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { apiContainer } from '../api-container';
 import type { AppEnv } from '../app-env';
-import { roleFor } from '../auth/principal';
+import { homeOrg } from '../auth/current-org';
 import { sessionSecret, startSession } from '../auth/session-issue';
 import { signedInternalHeaders } from '../internal/outbound';
 import { limitForwardedRequest, limitSignIn, type SignInRoute } from '../rate-limit';
@@ -58,10 +58,10 @@ hostedSignInRoutes.post('/passkey/verify', async (c) => {
   const user = await signInAccount(c, reply.body['userId']);
   if (user === undefined) return refuse(c, 401, 'INVALID_CREDENTIALS', PASSKEY_REFUSED);
 
-  const role = roleFor(user.role);
-  await startSession(c, secret, { userId: user.id, orgId: user.org_id, role });
+  const home = await homeOrg(c.env.D1, user);
+  await startSession(c, secret, { userId: user.id, ...home });
   c.header('cache-control', 'no-store');
-  return c.json({ orgId: user.org_id, userId: user.id, role });
+  return c.json({ orgId: home.orgId, userId: user.id, role: home.role });
 });
 
 hostedSignInRoutes.post('/github/exchange', async (c) => {
@@ -84,8 +84,7 @@ hostedSignInRoutes.post('/github/exchange', async (c) => {
   // confirmed could have been made by anyone who typed that address, so GitHub's word does not open it.
   if (user === undefined || user.email_verified_at === null) return refuse(c, 401, 'INVALID_CREDENTIALS', GITHUB_REFUSED);
 
-  const role = roleFor(user.role);
-  await startSession(c, secret, { userId: user.id, orgId: user.org_id, role });
+  await startSession(c, secret, { userId: user.id, ...(await homeOrg(c.env.D1, user)) });
   c.header('cache-control', 'no-store');
   return c.json({ callbackUrl: sameSitePath(reply.body['callbackUrl']) });
 });
