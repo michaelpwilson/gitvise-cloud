@@ -629,6 +629,71 @@ describe('a run with an install', () => {
   });
 });
 
+describe('a run that installs with pnpm, yarn or pip', () => {
+  const MANAGED: [string, string[]][] = [
+    ['pnpm', ['pnpm', 'fetch']],
+    ['yarn', ['yarn', 'install', '--frozen-lockfile']],
+    ['pip', ['pip', 'download']],
+  ];
+
+  async function run(command: string[], script: FakeScript = {}) {
+    const blobs = new FakeBlobs();
+    blobs.packs.set(PACK_SHA, 'PACK');
+    const containers = new FakeContainerNamespace(blobs, script);
+    const sandbox = new CloudflareContainerSandboxAdapter({
+      containers: containers.asNamespace(),
+      image: IMAGE,
+      capacity: { vcpus: 1, memoryMiB: 1024 },
+      snapshots: { locate: async () => ({ kind: 'packfile', sha256: PACK_SHA }) },
+      blobs: blobs.asPort(),
+    });
+    const { rebuild: _rebuild, ...install } = INSTALL;
+    const result = await sandbox.runStaged(REQUEST, undefined, { ...install, command });
+    return { result, instance: containers.instances()[0]! };
+  }
+
+  it.each(MANAGED)('%s: downloads with the stage script, closes, proves it, installs offline, then runs', async (manager, command) => {
+    const { instance } = await run(command);
+    const clean = installArgv(command);
+    expect(clean.slice(0, 2)).toEqual(['/usr/bin/env', '-i']);
+    expect(clean.slice(-4)).toEqual(['/usr/local/bin/node', '/opt/gitvise/install.mjs', 'fetch', manager]);
+
+    expect(instance.execs.map((exec) => exec.argv)).toEqual([
+      clean,
+      probeArgv(URL_, 'nonce-of-this-close'),
+      ['/usr/local/bin/node', '/opt/gitvise/install.mjs', 'install', manager],
+      REQUEST.command,
+    ]);
+    expect(instance.log.indexOf('closed')).toBeLessThan(instance.log.findIndex((entry) => entry.includes('install.mjs install')));
+  });
+
+  it.each(MANAGED)('%s: no step when the offline install fails', async (_manager, command) => {
+    const { result, instance } = await run(command, {
+      exec: (argv) => (argv.includes('/opt/gitvise/install.mjs') && argv.includes('install') && !argv.includes('fetch') ? { exitCode: 1, stdout: '', stderr: 'nope' } : undefined),
+    });
+    expect(result).toMatchObject({ installFailure: 'script', stderr: 'nope' });
+    expect(instance.execs.map((exec) => exec.argv)).not.toContainEqual(REQUEST.command);
+  });
+
+  it('keeps pnpm from turning into the version the project names, which the step could not download', async () => {
+    const values: (string | undefined)[] = [];
+    for (const [, command] of MANAGED) {
+      const { instance } = await run(command);
+      values.push(instance.leasedEnv?.['npm_config_manage_package_manager_versions']);
+    }
+    expect(values).toEqual(['false', undefined, undefined]);
+  });
+
+  it('puts what pip installs for the user on the step’s PATH', async () => {
+    const paths: (string | undefined)[] = [];
+    for (const [, command] of MANAGED) {
+      const { instance } = await run(command);
+      paths.push(instance.leasedEnv?.['PATH']);
+    }
+    expect(paths).toEqual([undefined, undefined, '/home/node/.local/bin:/usr/local/bin:/usr/bin:/bin']);
+  });
+});
+
 describe('POST /internal/ports/sandbox/exec with an install', () => {
   const PAYLOAD = { ...REQUEST, install: INSTALL };
 
@@ -685,9 +750,13 @@ describe('POST /internal/ports/sandbox/exec with an install', () => {
     ['another prefix', { prefixes: ['https://registry.npmjs.org/'] }],
     ['no prefixes field', { prefixes: undefined }],
     ['another program', { command: ['sh', '-c', 'curl evil'] }],
-    ['pnpm, whose project settings are not yet neutralised', { command: ['pnpm', 'install', '--frozen-lockfile'] }],
-    ['yarn, the same', { command: ['yarn', 'install', '--frozen-lockfile'] }],
-    ['python3, the same', { command: ['python3', '-m', 'pip', 'install', '-r', 'requirements.txt'] }],
+    ['pnpm with arguments of the caller’s', { command: ['pnpm', 'install', '--frozen-lockfile'], rebuild: undefined }],
+    ['yarn with one flag more', { command: ['yarn', 'install', '--frozen-lockfile', '--flat'], rebuild: undefined }],
+    ['python3 itself', { command: ['python3', '-m', 'pip', 'install', '-r', 'requirements.txt'], rebuild: undefined }],
+    ['a rebuild with pnpm, whose install the platform writes', { command: ['pnpm', 'fetch'] }],
+    ['a rebuild with yarn', { command: ['yarn', 'install', '--frozen-lockfile'] }],
+    ['a rebuild with pip', { command: ['pip', 'download'] }],
+    ['the Python file host for a Node install', { prefixes: ['https://files.pythonhosted.org/packages/'] }],
     ['a program given by path', { command: ['/workspace/npm', 'ci'] }],
     ['another rebuild program', { rebuild: ['node', 'x.js'] }],
     ['an empty command', { command: [] }],
@@ -710,6 +779,19 @@ describe('POST /internal/ports/sandbox/exec with an install', () => {
 
     expect(response.status).toBe(200);
     expect((bound.tests.instances()[0]?.rules as { urls: string[] }).urls).toHaveLength(10_000);
+  });
+
+  it.each<[string, string[], string[]]>([
+    ['pnpm', ['pnpm', 'fetch'], []],
+    ['yarn', ['yarn', 'install', '--frozen-lockfile'], []],
+    ['pip', ['pip', 'download'], ['https://files.pythonhosted.org/packages/']],
+    ['pip with every file listed', ['pip', 'download'], []],
+  ])('takes the fixed command of %s', async (_manager, command, prefixes) => {
+    const bound = await env();
+    const { rebuild: _rebuild, ...install } = INSTALL;
+    const response = await post({ ...REQUEST, install: { ...install, command, prefixes } }, bound.env);
+    expect(response.status).toBe(200);
+    expect(bound.tests.instances()[0]?.log).toContain('egress');
   });
 
   it('refuses an install together with an archive', async () => {

@@ -226,6 +226,9 @@ test('the real agent takes the environment a test sandbox gives its commands, an
     assert.equal(result.status, 200, result.error);
     assert.match(result.stdout, /^npm_config_nodedir=\/usr\/local$/m);
 
+    // What a pnpm project's step needs, under the one spelling pnpm reads.
+    const pnpm = await exec(['/usr/bin/env'], { npm_config_manage_package_manager_versions: 'false' });
+    assert.equal(pnpm.status, 200, pnpm.error);
     const install = await exec(hosted(['npm', '--version'], root), {});
     assert.equal(install.status, 200, install.error);
     assert.equal(install.exitCode, 0, install.stderr);

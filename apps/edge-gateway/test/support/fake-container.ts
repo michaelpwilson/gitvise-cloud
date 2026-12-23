@@ -46,6 +46,8 @@ export interface FakeScript {
 
 export class FakeContainerInstance {
   lease: FakeLeaseState | undefined;
+  /** The environment of the last lease, kept after the release. */
+  leasedEnv: Record<string, string> | undefined;
   running = false;
   hydrated = false;
   hydrations = 0;
@@ -82,6 +84,7 @@ export class FakeContainerInstance {
     if (url.pathname === '/lease' && method === 'PUT') {
       const body = JSON.parse(String(init.body)) as { env: Record<string, string>; expiresAtMs: number; source?: FakeLeaseState['source'] };
       const refused = this.script?.lease?.();
+      this.leasedEnv = body.env;
       this.lease = { env: body.env, expiresAtMs: body.expiresAtMs, source: body.source };
       this.running = true;
       this.hydrated = false;
@@ -190,7 +193,7 @@ export function agentRefusal(argv: readonly string[], env: Record<string, string
     if (key.startsWith('LD_') || ['GLIBC_TUNABLES', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'NODE_OPTIONS'].includes(key)) {
       return `env.${key} cannot be set in a sandbox`;
     }
-    if (key !== 'npm_config_nodedir' && !/^[A-Z_][A-Z0-9_]{0,63}$/.test(key)) return `env.${key} is not a valid variable name`;
+    if (key !== 'npm_config_nodedir' && key !== 'npm_config_manage_package_manager_versions' && !/^[A-Z_][A-Z0-9_]{0,63}$/.test(key)) return `env.${key} is not a valid variable name`;
     if (typeof value !== 'string' || value.length > 4_096 || value.includes('\0')) return `env.${key} is not a valid value`;
   }
   return undefined;

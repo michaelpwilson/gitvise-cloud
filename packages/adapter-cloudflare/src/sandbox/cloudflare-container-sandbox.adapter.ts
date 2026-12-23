@@ -13,7 +13,7 @@ import {
 import type { GitViseSandbox, StoredLease } from './sandbox-container';
 import { errorMessage, invalid, upstreamError } from '../shared/errors';
 import { isGitCommitHex } from '../shared/bytes';
-import { installArgv, probeArgv } from './install-argv';
+import { installArgv, offlineArgv, probeArgv, stagedManager, type StagedManager } from './install-argv';
 
 /** Environment keys a caller may never set. Mirrors the core denylist as a backstop. */
 const DENIED_ENV_KEYS: ReadonlySet<string> = new Set([
@@ -78,6 +78,24 @@ const PROBE_TIMEOUT_MS = 15_000;
  * the probe. The step is still limited to its own `timeoutMs`, and starts with all of it.
  */
 const SETUP_ALLOWANCE_MS = 180_000;
+
+/** `pip install --user` puts a package's programs here, which the agent's PATH does not have. */
+const PIP_PATH = '/home/node/.local/bin:/usr/local/bin:/usr/bin:/bin';
+
+/**
+ * What a manager's step and install scripts need in their environment. pnpm otherwise tries to download the version a
+ * project's `packageManager` names, with the network closed. A request's own value wins.
+ */
+const MANAGER_ENV: Readonly<Record<StagedManager, Readonly<Record<string, string>>>> = {
+  pnpm: { npm_config_manage_package_manager_versions: 'false' },
+  yarn: {},
+  pip: { PATH: PIP_PATH },
+};
+
+function envFor(request: StagedExecRequest, install: SandboxInstall | undefined): Readonly<Record<string, string>> {
+  const manager = install === undefined ? undefined : stagedManager(install.command);
+  return manager === undefined ? request.env : { ...MANAGER_ENV[manager], ...request.env };
+}
 
 /** Resolves a commit to the packfile holding its tree. Implemented by the gateway over D1. */
 export interface CommitSnapshotLocator {
@@ -154,7 +172,7 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
         memoryMiB: request.sandbox.memoryMiB,
         network: 'none',
         timeoutMs: request.timeoutMs + (install === undefined ? 0 : install.timeoutMs + SETUP_ALLOWANCE_MS),
-        env: request.env,
+        env: envFor(request, install),
         source: { repoId: request.repoId, commitHash: request.commitHash },
       },
       archive,
@@ -511,12 +529,15 @@ async function runAfterInstall(
     return failed('not_closed', { ...probe, stderr: probe.stderr || 'the network was not proven closed' });
   }
 
-  if (install.rebuild !== undefined) {
+  // For npm, the scripts it did not run. For the others, the whole offline install, scripts included.
+  const manager = stagedManager(install.command);
+  const after = manager === undefined ? install.rebuild : offlineArgv(manager);
+  if (after !== undefined) {
     const leftMs = install.timeoutMs - tookMs;
     if (leftMs < MIN_TIMEOUT_MS) {
       return { ...notRun('script', 'no install time was left for the install scripts'), exitCode: EXIT_TIMED_OUT, timedOut: true };
     }
-    const scripts = await lease.executeOnce(install.rebuild, leftMs);
+    const scripts = await lease.executeOnce(after, leftMs);
     if (scripts.exitCode !== 0 || scripts.timedOut) return failed('script', scripts);
   }
   return lease.executeOnce(request.command, request.timeoutMs);

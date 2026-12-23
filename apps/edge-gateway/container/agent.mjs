@@ -39,8 +39,8 @@ const TIMEOUT_MAX_MS = 600_000;
 const COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const ENV_KEY_PATTERN = /^[A-Z_][A-Z0-9_]{0,63}$/;
 const DENIED_ENV = new Set(['GLIBC_TUNABLES', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'NODE_OPTIONS']);
-/** The one lower-case name accepted: node-gyp reads this spelling and no other (the test sandbox sets it). */
-const LOWER_CASE_ENV = 'npm_config_nodedir';
+/** The lower-case names accepted, which node-gyp and pnpm read in no other spelling (the test sandbox sets them). */
+const LOWER_CASE_ENV = new Set(['npm_config_nodedir', 'npm_config_manage_package_manager_versions']);
 
 /**
  * The dynamic loader acts on `LD_*` (`LD_AUDIT` loads a library into any program, `env -i` included) and on
@@ -300,7 +300,7 @@ function validateEnv(env) {
   if (entries.length > MAX_ENV_ENTRIES) return `env must have at most ${MAX_ENV_ENTRIES} entries`;
   for (const [key, value] of entries) {
     if (isDeniedEnv(key)) return `env.${key} cannot be set in a sandbox`;
-    if (key !== LOWER_CASE_ENV && !ENV_KEY_PATTERN.test(key)) return `env.${key} is not a valid variable name`;
+    if (!LOWER_CASE_ENV.has(key) && !ENV_KEY_PATTERN.test(key)) return `env.${key} is not a valid variable name`;
     if (typeof value !== 'string' || value.length > MAX_ENV_VALUE_LENGTH || value.includes('\0')) {
       return `env.${key} must be a string without NUL, up to 4096 characters`;
     }

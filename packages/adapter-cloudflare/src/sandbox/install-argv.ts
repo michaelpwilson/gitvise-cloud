@@ -61,10 +61,40 @@ const NPM_SETTINGS: readonly string[] = [
   '--https-proxy=null',
 ];
 
+/**
+ * The other managers' `install.command`, each exactly this. It names the manager and nothing more: what runs is the
+ * image's `container/install.mjs`, which downloads outside the repository and installs offline after the close.
+ */
+export const DOWNLOAD_COMMANDS = {
+  pnpm: ['pnpm', 'fetch'],
+  yarn: ['yarn', 'install', '--frozen-lockfile'],
+  pip: ['pip', 'download'],
+} as const;
+
+export type StagedManager = keyof typeof DOWNLOAD_COMMANDS;
+
+const INSTALL_SCRIPT = ['/usr/local/bin/node', '/opt/gitvise/install.mjs'];
+
+/** The manager `command` names, when it is one of the fixed ones. npm's commands are not. */
+export function stagedManager(command: readonly string[]): StagedManager | undefined {
+  const names = Object.keys(DOWNLOAD_COMMANDS) as StagedManager[];
+  return names.find((name) => {
+    const fixed: readonly string[] = DOWNLOAD_COMMANDS[name];
+    return fixed.length === command.length && fixed.every((arg, index) => command[index] === arg);
+  });
+}
+
 /** The install command as it runs, with the network open. */
 export function installArgv(command: readonly string[]): string[] {
   const env = Object.entries(CLEAN_ENV).map(([name, value]) => `${name}=${value}`);
-  return ['/usr/bin/env', '-i', ...env, ...command, ...(command[0] === 'npm' ? NPM_SETTINGS : [])];
+  const manager = stagedManager(command);
+  const run = manager === undefined ? [...command, ...(command[0] === 'npm' ? NPM_SETTINGS : [])] : [...INSTALL_SCRIPT, 'fetch', manager];
+  return ['/usr/bin/env', '-i', ...env, ...run];
+}
+
+/** The second half of such an install, run once the network is closed: from what was downloaded, scripts and all. */
+export function offlineArgv(manager: StagedManager): string[] {
+  return [...INSTALL_SCRIPT, 'install', manager];
 }
 
 /**

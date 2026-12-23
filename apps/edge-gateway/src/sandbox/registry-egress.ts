@@ -2,6 +2,7 @@ import {
   EGRESS_CLOSED_HEADER,
   MAX_INSTALL_ARGS,
   PROBE_HEADER,
+  stagedManager,
   type GitViseSandbox,
   type SandboxInstall,
 } from '@galelight/adapter-cloudflare';
@@ -21,10 +22,8 @@ const REGISTRY_HOSTS: ReadonlySet<string> = new Set([
 /** Python's files are not listed by name in a requirements file, so this one directory is allowed whole. */
 const PYTHON_FILES_PREFIX = 'https://files.pythonhosted.org/packages/';
 /**
- * The program that may download, with the network open: npm, whose project settings `installArgv` overrides.
- * pnpm, yarn and python3 join it only when the same is true of them: nothing in the project (`.npmrc`, `.yarnrc`,
- * `yarnPath`, `.pnpmfile.cjs`, `packageManager`, a requirements option, a `setup.py`) can start a program or name
- * another registry during their download, shown by a test that runs each against a hostile project.
+ * `npm ci` here, with its flags below. pnpm, yarn and pip are not given a command line at all: their `install.command`
+ * is one fixed list that names them (`DOWNLOAD_COMMANDS`), and the image's `container/install.mjs` runs them.
  */
 const DOWNLOAD_PROGRAMS: ReadonlySet<string> = new Set(['npm']);
 /** The programs that may run install scripts, after the close. */
@@ -186,11 +185,18 @@ function capped(spend: (bytes: number) => boolean): TransformStream<Uint8Array, 
 export function installOf(value: unknown): SandboxInstall | undefined {
   if (value === undefined) return undefined;
   const body = objectBody(value, 'install');
+  const command = downloadOf(body['command']);
+  const manager = stagedManager(command);
+  if (manager !== undefined && body['rebuild'] !== undefined) {
+    throw invalid('install.rebuild is for npm: the platform installs for the others');
+  }
+  const prefixes = prefixesOf(body['prefixes']);
+  if (manager !== 'pip' && prefixes.length > 0) throw invalid('install.prefixes is for pip');
   return {
-    command: downloadOf(body['command']),
+    command,
     ...(body['rebuild'] === undefined ? {} : { rebuild: programOf(body['rebuild'], 'install.rebuild', MAX_ARGV, REBUILD_PROGRAMS) }),
     urls: urlsOf(body['urls']),
-    prefixes: prefixesOf(body['prefixes']),
+    prefixes,
     timeoutMs: intField(body['timeoutMs'], 'install.timeoutMs', MIN_INSTALL_MS, MAX_INSTALL_MS),
   };
 }
@@ -205,6 +211,9 @@ function programOf(value: unknown, label: string, most: number, programs: Readon
 }
 
 function downloadOf(value: unknown): string[] {
+  if (Array.isArray(value) && value.every((arg) => typeof arg === 'string') && stagedManager(value) !== undefined) {
+    return value;
+  }
   const argv = programOf(value, 'install.command', MAX_INSTALL_ARGS, DOWNLOAD_PROGRAMS);
   if (argv[1] !== 'ci' || !argv.slice(2).every((flag) => DOWNLOAD_FLAG.test(flag))) {
     throw invalid('install.command must be npm ci, followed by no flags but the ones that choose what is downloaded');
