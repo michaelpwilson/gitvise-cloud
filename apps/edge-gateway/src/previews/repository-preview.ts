@@ -214,7 +214,7 @@ const INSTALL_FAULT =
 const FAULT_SEARCH_CHARS = 20_000;
 const installFaulted = (output: string): boolean => INSTALL_FAULT.test(output.slice(-FAULT_SEARCH_CHARS));
 
-type SupervisorNotReady = { readonly ready?: unknown; readonly exitCode?: unknown; readonly logs?: unknown; readonly reason?: unknown };
+type SupervisorNotReady = { readonly ready?: unknown; readonly exitCode?: unknown; readonly logs?: unknown; readonly reason?: unknown; readonly firstPageStatus?: unknown; readonly failed?: unknown };
 
 /** The supervisor's own answer to `/ready`, or nothing: the container library answers errors of its own in text. */
 function supervisorSaid(text: string): SupervisorNotReady | undefined {
@@ -251,13 +251,18 @@ export async function waitForApp(container: PreviewStub, overtaken?: () => Promi
       const all = await appLogs(container).catch(() => '');
       throw new PreviewAppFailed(exited, previewDetail(all || logs, said.exitCode));
     }
-    if (Date.now() >= deadline) {
-      const late = 'the preview did not answer in time';
+    // An app that listens and answers its first page with an error for too long (preview/readiness.mjs).
+    const status = said?.firstPageStatus;
+    const erred = typeof status === 'number' && Number.isInteger(status) && status >= 500 && status <= 599;
+    const lead = erred ? `The first page answers with an error (${status}).` : undefined;
+    const gaveUp = erred && said?.failed === true;
+    if (gaveUp || Date.now() >= deadline) {
+      const late = gaveUp ? 'the preview answers its first page with an error' : 'the preview did not answer in time';
       // "not started" comes from a container that was replaced while the app was being waited for.
       if (said === undefined || said.reason === 'not started') throw new Error(late);
       const logs = await appLogs(container);
       if (installFaulted(logs)) throw new Error(late);
-      throw new PreviewAppFailed(late, previewDetail(logs));
+      throw new PreviewAppFailed(late, previewDetail(logs, undefined, lead));
     }
     if (overtaken !== undefined && (await overtaken())) return;
     await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
