@@ -26,6 +26,7 @@ RUN apt-get update \
       tini \
       build-essential \
       python3 \
+      python-is-python3 \
       python3-pip \
       pkg-config \
  && rm -rf /var/lib/apt/lists/*

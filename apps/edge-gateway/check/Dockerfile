@@ -17,7 +17,7 @@ RUN cargo build --release --manifest-path git-engine/Cargo.toml --lib \
 FROM node:24-bookworm-slim AS runtime
 
 RUN apt-get update \
- && apt-get install -y --no-install-recommends git zstd ca-certificates tini build-essential python3 pkg-config \
+ && apt-get install -y --no-install-recommends git zstd ca-certificates tini build-essential python3 python-is-python3 python3-pip pkg-config \
  && rm -rf /var/lib/apt/lists/*
 
 # NODE_ENV is deliberately not "production": the tests need the development dependencies.
