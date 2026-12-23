@@ -84,11 +84,12 @@ const PIP_PATH = '/home/node/.local/bin:/usr/local/bin:/usr/bin:/bin';
 
 /**
  * What a manager's step and install scripts need in their environment. pnpm otherwise tries to download the version a
- * project's `packageManager` names, with the network closed. A request's own value wins.
+ * project's `packageManager` names, with the network closed. yarn 1 otherwise refuses `yarn test` for `engines` the
+ * install ignored. A request's own value wins.
  */
 const MANAGER_ENV: Readonly<Record<StagedManager, Readonly<Record<string, string>>>> = {
   pnpm: { npm_config_manage_package_manager_versions: 'false' },
-  yarn: {},
+  yarn: { YARN_IGNORE_ENGINES: 'true' },
   pip: { PATH: PIP_PATH },
 };
 
@@ -540,9 +541,10 @@ async function runAfterInstall(
     }
     const scripts = await lease.executeOnce(after, leftMs);
     if (scripts.exitCode !== 0 || scripts.timedOut) {
-      // The offline install of a manager says when the disk filled: nothing of the project's failed.
-      const full = manager !== undefined && scripts.exitCode === EXIT_DISK_FULL;
-      return failed(full ? 'download' : 'script', scripts);
+      // A full disk is nothing of the project's failing. A manager's offline install says so by its status;
+      // `npm rebuild` only in what it prints.
+      const full = manager === undefined ? DISK_FULL.test(`${scripts.stdout}\n${scripts.stderr}`) : scripts.exitCode === EXIT_DISK_FULL;
+      return full ? failed('download', { ...scripts, exitCode: EXIT_DISK_FULL }) : failed('script', scripts);
     }
   }
   return lease.executeOnce(request.command, request.timeoutMs);
@@ -550,6 +552,7 @@ async function runAfterInstall(
 
 /** `container/install.mjs`'s status for a disk that filled during the offline install. */
 const EXIT_DISK_FULL = 75;
+const DISK_FULL = /ENOSPC|No space left on device/;
 
 /** The failing step's result. A command that timed out with exit 0 still reads as a failure. */
 function failed(installFailure: SandboxInstallFailure, result: SandboxExecResult): StagedExecResult {

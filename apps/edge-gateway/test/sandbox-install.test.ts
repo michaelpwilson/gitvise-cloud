@@ -441,6 +441,8 @@ interface Failing {
   /** The deny handler never saw the probe, whatever the container says. */
   readonly unseen?: boolean;
   readonly rebuild?: number;
+  /** What a rebuild that fails prints. */
+  readonly rebuildSays?: { readonly stdout: string; readonly stderr: string };
 }
 
 const NAMES: ReadonlyArray<readonly [string, string]> = [
@@ -485,7 +487,7 @@ function harness(failing: Failing = {}, options: HarnessOptions = {}) {
         options.onCommand?.(containers);
         return result(failing.install, 'download');
       }
-      if (argv[1] === 'rebuild') return result(failing.rebuild, 'script');
+      if (argv[1] === 'rebuild') return failing.rebuildSays ? { exitCode: 1, ...failing.rebuildSays } : result(failing.rebuild, 'script');
       return undefined;
     },
   };
@@ -601,6 +603,15 @@ describe('a run with an install', () => {
     expect(calls).not.toContain('step');
   });
 
+  it.each([
+    ['stderr', { stdout: '', stderr: 'npm error code ENOSPC' }],
+    ['stdout', { stdout: 'No space left on device', stderr: '' }],
+  ])('does not read a full disk in the rebuild (said on %s) as the project failing', async (_where, said) => {
+    const { result, calls } = await runWithInstall({ rebuildSays: said });
+    expect(result).toMatchObject({ installFailure: 'download', exitCode: 75, ...said });
+    expect(calls).not.toContain('step');
+  });
+
   it('proves the network closed before the step when there is nothing to rebuild', async () => {
     const { rebuild: _rebuild, ...install } = INSTALL;
     const { calls } = await runWithInstall({}, { install });
@@ -704,6 +715,15 @@ describe('a run that installs with pnpm, yarn or pip', () => {
       },
     });
     expect(result).toMatchObject({ installFailure: 'script', timedOut: true, stderr: 'no time was left to install what was downloaded' });
+  });
+
+  it('keeps the project’s engines from stopping `yarn test`, as the offline install ignores them', async () => {
+    const values: (string | undefined)[] = [];
+    for (const [, command] of MANAGED) {
+      const { instance } = await run(command);
+      values.push(instance.leasedEnv?.['YARN_IGNORE_ENGINES']);
+    }
+    expect(values).toEqual([undefined, 'true', undefined]);
   });
 
   it('puts what pip installs for the user on the step’s PATH', async () => {
