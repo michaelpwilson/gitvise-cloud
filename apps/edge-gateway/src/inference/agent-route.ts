@@ -11,6 +11,7 @@ import {
 } from '@galelight/flow/agent-config';
 import { OWN_KEY_TOKEN_RATES } from '@galelight/usage-credits';
 import type { InferencePrincipal, ModelAttempt, ModelRoute } from '../billing/metered-inference';
+import { openAesGcm } from '../aes-gcm';
 import { providerStream } from './provider-inference';
 
 export interface AgentRouterOptions {
@@ -160,15 +161,8 @@ async function openKey(secretsKey: string | undefined, sealed: string | undefine
     throw unreadable;
   }
   try {
-    const key = await crypto.subtle.importKey('raw', bytes(secretsKey), 'AES-GCM', false, ['decrypt']);
-    const data = new Uint8Array([...bytes(ciphertext), ...bytes(tag)]);
-    return new TextDecoder().decode(await crypto.subtle.decrypt({ name: 'AES-GCM', iv: bytes(iv) }, key, data));
+    return await openAesGcm(secretsKey, { iv, tag, ciphertext });
   } catch {
     throw unreadable;
   }
-}
-
-/** Decodes base64 or base64url. */
-function bytes(value: string): Uint8Array {
-  return Uint8Array.from(atob(value.replaceAll('-', '+').replaceAll('_', '/')), (char) => char.charCodeAt(0));
 }

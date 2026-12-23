@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { publicFetch, publicHttpsUrl } from '../src/sso/public-fetch';
+import { openSecret, sealSecret, usableSecretsKey } from '../src/sso/secret';
 
 /** A Team's identity provider connection. Every provider is a stub: no request leaves the test Worker. */
 
@@ -86,5 +87,33 @@ describe('the safe fetch', () => {
       throw new Error(`could not reach ${URL_X}?code=abc`);
     };
     await expect(safe(base)(URL_X)).rejects.toThrow(/^unreachable$/);
+  });
+});
+
+describe('the sealed client secret', () => {
+  // Test keys: 32 bytes of one letter.
+  const key = btoa('k'.repeat(32));
+  const bind = { orgId: 'org-a', connectionId: 'con-1' };
+
+  it('seals as sso1 and opens only with the same key, organization and connection', async () => {
+    const sealed = await sealSecret(key, 's3cret-value', bind);
+    expect(sealed).toMatch(/^sso1\.[A-Za-z0-9_-]{16}\.[A-Za-z0-9_-]{22}\.[A-Za-z0-9_-]+$/);
+    expect(await sealSecret(key, 's3cret-value', bind)).not.toBe(sealed);
+    expect(await openSecret(key, sealed, bind)).toBe('s3cret-value');
+    await expect(openSecret(key, sealed, { ...bind, orgId: 'org-b' })).rejects.toThrow();
+    await expect(openSecret(key, sealed, { ...bind, connectionId: 'con-2' })).rejects.toThrow();
+    await expect(openSecret(btoa('j'.repeat(32)), sealed, bind)).rejects.toThrow();
+    await expect(openSecret(key, sealed.replace('sso1.', 'v1.'), bind)).rejects.toThrow();
+    await expect(openSecret(key, `${sealed}.x`, bind)).rejects.toThrow();
+  });
+
+  it('refuses a shortened tag', async () => {
+    const [version, iv, tag, data] = (await sealSecret(key, 's3cret-value', bind)).split('.');
+    await expect(openSecret(key, [version, iv, tag!.slice(0, 16), data].join('.'), bind)).rejects.toThrow();
+  });
+
+  it.each([undefined, '', btoa('k'.repeat(16)), 'not base64!'])('takes no key but 32 bytes of base64: %s', async (bad) => {
+    expect(usableSecretsKey(bad)).toBe(false);
+    await expect(sealSecret(bad!, 'x', bind)).rejects.toThrow();
   });
 });
