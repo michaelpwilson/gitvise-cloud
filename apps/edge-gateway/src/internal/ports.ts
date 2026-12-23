@@ -161,18 +161,34 @@ portRoutes.post('/ports/sandbox/exec', async (c) => {
     throw new GalelightError('INVALID_STATE', 'no sandbox that can install packages is deployed for this image');
   }
   // A check run goes to the check container, which has the repository's dependencies installed, or is refused.
+  // The API container can be replaced under its own call. Its sandbox is then given back at once, not at expiry.
+  const caller = c.req.raw.signal;
   const run = () =>
     install === undefined || tests === undefined
-      ? sandboxForImage(request.sandbox.image, sandbox, checks).runStaged(request, archive)
-      : tests.runStaged(request, undefined, install);
-  if (ci === undefined) return c.json(await run());
+      ? sandboxForImage(request.sandbox.image, sandbox, checks).runStaged(request, archive, undefined, caller)
+      : tests.runStaged(request, undefined, install, caller);
+  if (ci === undefined) return c.json(await outlivingCaller(c, run()));
   // A CI step: its container time counts against the organization's free minutes, then its Usage Credits.
   const orgId = snapshotIdOf(body['orgId'], 'orgId');
   const repoId = snapshotIdOf(body['repoId'], 'repoId');
   // The install and its scripts are container time too, so the hold covers them.
   const timeoutMs = request.timeoutMs + (install?.timeoutMs ?? 0);
-  return c.json(await meterCiRun(c.env, { ...ci, orgId, repoId, timeoutMs }, run));
+  return c.json(await outlivingCaller(c, meterCiRun(c.env, { ...ci, orgId, repoId, timeoutMs }, run)));
 });
+
+/**
+ * Work that releases and records, held open for the 30 s the runtime allows after a caller disconnects. Without this
+ * the invocation ends with the disconnect, and no `finally` of it runs.
+ */
+function outlivingCaller<T>(c: Context<AppEnv>, work: Promise<T>): Promise<T> {
+  const settled = work.then(() => undefined, () => undefined);
+  try {
+    c.executionCtx.waitUntil(settled);
+  } catch {
+    // No execution context: the app was called directly, and nothing ends the work before it is done.
+  }
+  return work;
+}
 
 portRoutes.post('/ports/sandbox/leases', async (c) => {
   const body = objectBody(await readJson<unknown>(c.req.raw));

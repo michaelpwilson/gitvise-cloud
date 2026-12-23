@@ -42,6 +42,8 @@ const DELIVERY_TIMEOUT_MS = 9 * 60 * 1000;
 const DELIVERY_PATH = '/internal/queues/deliver';
 const DEAD_LETTER_PATH = '/internal/queues/dead-letter';
 /** Outlasts a delivery claim, so a claim left by a dead invocation has expired at the next delivery. */
+/** The first delivery and the `max_retries` of the consumer in wrangler.jsonc; test/api-job-busy.test.ts holds them together. */
+const MAX_DELIVERIES = 6;
 const HELD_RETRY_DELAY_SECONDS = INFLIGHT_TTL_MS / 1000 + 30;
 /** Origin for a container request. The container ignores it, so only the path matters. */
 const CONTAINER_ORIGIN = 'http://api-container';
@@ -224,11 +226,20 @@ async function deliverOne(message: Message<ApiJobMessage>, env: GatewayEnv): Pro
   }
   const began = Date.now();
   let delivered = false;
+  // Deliveries that found no free sandbox. They count against the queue's retries, not against the job's attempts.
+  let turnedAway = 0;
   try {
-    const status = await deliver(env, job, message.attempts - 1);
+    turnedAway = Number((await entry(env, busyKey(job.jobId)).get()) ?? 0);
+    const status = await deliver(env, job, message.attempts - 1 - turnedAway, message.attempts >= MAX_DELIVERIES);
     if (status === 'no-processor') {
       deliveryFailed(message, { kind: 'processor', reason: 'no-processor', ms: Date.now() - began });
       message.retry({ delaySeconds: MAX_RETRY_DELAY_SECONDS });
+      return;
+    }
+    if (status === 'busy') {
+      await entry(env, busyKey(job.jobId)).put(String(turnedAway + 1), { ttlMs: CLAIM_TTL_MS });
+      jobLine('warn', 'api_job.busy', job, { attempt: message.attempts, ms: Date.now() - began });
+      message.retry({ delaySeconds: retryDelaySeconds(message.attempts) });
       return;
     }
     delivered = true;
@@ -242,7 +253,7 @@ async function deliverOne(message: Message<ApiJobMessage>, env: GatewayEnv): Pro
     else if (error instanceof TransportFailed) {
       deliveryFailed(message, { kind: 'transport', reason: error.reason, ...(error.status === undefined ? {} : { status: error.status }), ms });
     } else deliveryFailed(message, { kind: delivered ? 'flow' : 'gateway', reason: errorName(error), ms });
-    if (error instanceof ProcessorFailed && message.attempts >= job.maxAttempts) {
+    if (error instanceof ProcessorFailed && message.attempts - turnedAway >= job.maxAttempts) {
       // The processor threw on its last allowed attempt. Record the failure and stop, as BullMQ does.
       await entry(env, doneKey(job.jobId)).put('failed', { ttlMs: CLAIM_TTL_MS });
       jobLine('warn', 'api_job.settled', job, { outcome: 'failed', attempt: message.attempts });
@@ -271,7 +282,7 @@ const errorName = (error: unknown): string => (error instanceof Error ? error.na
  * reports. Throws `ProcessorFailed` when the processor threw (a 5xx), and `TransportFailed` for everything else,
  * which does not count as an attempt.
  */
-async function deliver(env: GatewayEnv, job: ApiJobMessage, attemptsMade: number): Promise<DeliveryStatus> {
+async function deliver(env: GatewayEnv, job: ApiJobMessage, attemptsMade: number, last: boolean): Promise<DeliveryStatus> {
   // The gateway runs the default-branch preview itself. No container processes that job name in the cloud.
   if (job.queue === PREVIEW_JOB_QUEUE && job.jobName === PREVIEW_JOB_NAME) {
     return runPreviewJob(env, job);
@@ -287,6 +298,8 @@ async function deliver(env: GatewayEnv, job: ApiJobMessage, attemptsMade: number
     data: job.data,
     attemptsMade,
     maxAttempts: job.maxAttempts,
+    // No delivery follows this one, so apps/api should end what it is doing rather than answer `busy` again.
+    ...(last ? { lastDelivery: true } : {}),
   });
   if (response.status >= 500) {
     // The containers library answers in the container's place when it cut the call, and apps/api may still finish
@@ -299,7 +312,7 @@ async function deliver(env: GatewayEnv, job: ApiJobMessage, attemptsMade: number
     throw new TransportFailed('status', response.status);
   }
   const reply = (await response.json().catch(() => undefined)) as { status?: unknown } | undefined;
-  if (reply?.status === 'completed' || reply?.status === 'unrecoverable' || reply?.status === 'no-processor') {
+  if (reply?.status === 'completed' || reply?.status === 'unrecoverable' || reply?.status === 'no-processor' || reply?.status === 'busy') {
     return reply.status;
   }
   throw new TransportFailed('unknown-reply');
@@ -490,6 +503,7 @@ function entry(env: GatewayEnv, key: string) {
 const claimKey = (queue: string, jobId: string): string => `job-claim:${queue}:${jobId}`;
 const doneKey = (jobId: string): string => `job-done:${jobId}`;
 const inflightKey = (jobId: string): string => `job-inflight:${jobId}`;
+const busyKey = (jobId: string): string => `job-busy:${jobId}`;
 const countedKey = (jobId: string): string => `flow-counted:${jobId}`;
 const pendingKey = (jobId: string): string => `flow-pending:${jobId}`;
 const nodeKey = (jobId: string): string => `flow-node:${jobId}`;

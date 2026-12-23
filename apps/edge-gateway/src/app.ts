@@ -14,7 +14,7 @@ import {
   type VectorRecord,
   type VectorRecordKind,
 } from '@galelight/core';
-import { toBase64 } from '@galelight/adapter-cloudflare';
+import { toBase64, SandboxBusyError } from '@galelight/adapter-cloudflare';
 import type { AppEnv } from './app-env';
 import { gatewayTimerFor, withGatewayTiming } from './telemetry';
 import { createEdgeServices, CommitSnapshotConflict } from './composition';
@@ -136,6 +136,9 @@ app.onError((error, c) => {
   if (error instanceof UsageCreditsRefusal) {
     // Galelight Usage Credits could not cover the work, a spend cap was reached, or the balance is frozen.
     return c.json({ error: { code: error.code, message: error.message, details: error.details } }, 402);
+  }
+  if (error instanceof SandboxBusyError) {
+    return c.json({ error: { code: error.code, message: error.message } }, 503);
   }
   if (error instanceof CommitSnapshotConflict) {
     return c.json({ error: { code: 'CONFLICT', message: error.message } }, 409);

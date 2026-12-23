@@ -28,5 +28,8 @@ export interface ApiJobMessage {
   readonly parentJobId?: string;
 }
 
-/** What apps/api answers to a delivery. `no-processor` means no processor is registered yet, so the job waits. */
-export type DeliveryStatus = 'completed' | 'unrecoverable' | 'no-processor';
+/**
+ * What apps/api answers to a delivery. `no-processor` means no processor is registered yet, so the job waits. `busy`
+ * means the job found no free sandbox and ran nothing, so it waits too and has used no attempt.
+ */
+export type DeliveryStatus = 'completed' | 'unrecoverable' | 'no-processor' | 'busy';
