@@ -541,6 +541,23 @@ describe('gateway Swarm steps with Usage Credits enforced', () => {
     expect((failure as Error).message).toContain('INSUFFICIENT_CREDITS');
     expect(inner.calls).toBe(0);
   });
+
+  it('puts the refusal code on the flow’s failure event, so it is read as a field and not from the text', async () => {
+    const events: [string, Record<string, unknown>][] = [];
+    const appendProgress = async (flowId: string, event: Record<string, unknown>) => void events.push([flowId, event]);
+    const inner = provider(reported(0, 25));
+    const handler = createBaselineHandlers({ ...services(inner.port), swarmQueue: { appendProgress } } as unknown as HandlerServices)[
+      'debate-critique'
+    ];
+    if (handler === undefined) throw new Error('no debate-critique handler');
+    const flowId = uniqueId('flow');
+
+    await expect(handler(task(uniqueId('org'), flowId))).rejects.toBeInstanceOf(NonRetryableTaskError);
+
+    expect(events).toEqual([
+      [flowId, expect.objectContaining({ taskId: 'critique-1', attempt: 1, phase: 'failed', code: 'INSUFFICIENT_CREDITS' })],
+    ]);
+  });
 });
 
 describe('the Usage Credits sweep', () => {

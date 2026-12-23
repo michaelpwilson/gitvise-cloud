@@ -10,7 +10,6 @@ import {
 } from '@galelight/core';
 import { NonRetryableTaskError, type SwarmTaskHandler, type SwarmTaskMessage } from '@galelight/adapter-cloudflare';
 import { SANDBOX_CAPACITY, SANDBOX_IMAGE, type EdgeServices } from '../composition';
-import type { MeteredInferenceDecorator } from '../billing/metered-inference';
 import { UsageCreditsRefusal } from '@galelight/usage-credits';
 import { commitPatch } from './commit-patch';
 import { childFlowFor, MAX_PATCH_CHARS, parsePlanText, PLAN_SCHEMA, rejectInvalidFlow, validatePlan } from './plan-dag';
@@ -27,7 +26,7 @@ export const BASELINE_TASK_QUEUES = ['plan-dag', 'sandbox-exec', 'debate-critiqu
 
 /** The services a handler uses. `EdgeServices` satisfies this; tests pass fakes for the parts they exercise. */
 export type HandlerServices = Pick<EdgeServices, 'engine' | 'sandbox' | 'snapshots' | 'blobs' | 'metered'> & {
-  readonly swarmQueue: SwarmQueuePort;
+  readonly swarmQueue: SwarmQueuePort & Partial<Pick<EdgeServices['swarmQueue'], 'appendProgress'>>;
 };
 
 const MAX_PROMPT_CHARS = 16_000;
@@ -53,7 +52,7 @@ export function createBaselineHandlers(services: HandlerServices): Record<string
       const commitHash = shaField(task, 'commitHash');
       const goal = textField(task, 'goal', MAX_PROMPT_CHARS);
 
-      const reply = await complete(services.metered, task, orgId, {
+      const reply = await complete(services, task, orgId, {
         memberId: 'priya',
         tier: 'architect-30b',
         maxOutputTokens: 2_048,
@@ -109,7 +108,7 @@ export function createBaselineHandlers(services: HandlerServices): Record<string
     'debate-critique': async (task) => {
       const orgId = idField(task, 'orgId');
       const proposal = textField(task, 'proposal', MAX_PROMPT_CHARS);
-      const critique = await complete(services.metered, task, orgId, {
+      const critique = await complete(services, task, orgId, {
         memberId: 'elena',
         tier: 'worker-7b',
         maxOutputTokens: 1_024,
@@ -161,7 +160,7 @@ export function createBaselineHandlers(services: HandlerServices): Record<string
  * second fee.
  */
 async function complete(
-  metered: MeteredInferenceDecorator,
+  services: HandlerServices,
   task: SwarmTaskMessage,
   orgId: string,
   call: {
@@ -183,14 +182,17 @@ async function complete(
   };
   let stream: ReadableStream<InferenceEvent>;
   try {
-    stream = await metered.open(
+    stream = await services.metered.open(
       request,
       { orgId, userId: `swarm:${task.flowId}` },
       { wallet: 'meter', charge: { key: `${task.flowId}:${task.taskId}`, type: 'swarm_step', part: 0 } },
     );
   } catch (error) {
     // Out of credit does not clear by retrying, so it fails the step at once rather than burning attempts.
-    if (error instanceof UsageCreditsRefusal) throw new NonRetryableTaskError(`${error.code}: ${error.message}`);
+    if (error instanceof UsageCreditsRefusal) {
+      await recordRefusal(services, task, error);
+      throw new NonRetryableTaskError(`${error.code}: ${error.message}`);
+    }
     // Nor does a refusal that only the workspace's settings can change: a missing key, or a teammate turned off.
     if (error instanceof GalelightError && error.code === 'INVALID_STATE') throw new NonRetryableTaskError(error.message);
     throw error;
@@ -200,6 +202,25 @@ async function complete(
     if (event.type === 'token') text += event.text;
   }
   return text;
+}
+
+/**
+ * The step's failure event, with the refusal's code as a field of its own: apps/api pauses a backlog run on it. Best
+ * effort, like any progress line: a failed write must not change the step's outcome.
+ */
+async function recordRefusal(services: HandlerServices, task: SwarmTaskMessage, refusal: UsageCreditsRefusal): Promise<void> {
+  try {
+    await services.swarmQueue.appendProgress?.(task.flowId, {
+      taskId: task.taskId,
+      attempt: 1,
+      phase: 'failed',
+      detail: `${refusal.code}: ${refusal.message}`.slice(0, 500),
+      code: refusal.code,
+      at: Date.now(),
+    });
+  } catch (error) {
+    console.error(`swarm task ${task.flowId}/${task.taskId} could not record its refusal: ${error instanceof Error ? error.message : String(error)}`);
+  }
 }
 
 /** Async iteration over a ReadableStream, which the Workers runtime supports directly. */
