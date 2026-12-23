@@ -112,16 +112,17 @@ function payerOf(value: unknown): PreviewPayer | undefined {
  *  - it claims a place, and reports `refused` (limit reached) when the repository or account has none left;
  *  - it begins the metered run, and reports `refused` (no credits) when the owner's balance cannot cover it;
  *  - it unpacks the commit into the pull request's container, starts the app, and reports `ready` with the link,
- *    `failed` when the app exited or did not answer, or `refused` (unavailable) when the fault is this system's.
+ *    `failed` when the app exited or did not answer (final: the same commit is not built again), or `refused`
+ *    (unavailable) when the fault is this system's.
  *
  * While pull request previews are off it does nothing and returns: no call to apps/api, no container, no report. A
  * start job that was queued before they were turned off therefore settles as done, and the pull request keeps the
  * status it had.
  *
- * Throws `PreviewUnrecoverable` when apps/api does not know the pull request, and any other error when the build
- * fails, so the queue retries it.
+ * Throws `PreviewUnrecoverable` when apps/api does not know the pull request, and any other error when the preview
+ * system failed the build, so the queue retries it. A failure of the app itself is not retried, and is charged once.
  */
-export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob, attempt: { readonly last?: boolean } = {}): Promise<void> {
+export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob): Promise<void> {
   const origin = previewOrigin(env);
   if (origin === undefined) return;
   const target = targetOf(job.pullRequestId);
@@ -209,7 +210,7 @@ export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob
     if (!(await overtaken().catch(() => false))) {
       const state: StateReport =
         error instanceof PreviewAppFailed
-          ? { phase: 'failed', commitSha: begin.commitSha, ...(attempt.last === true ? { final: true as const } : {}) }
+          ? { phase: 'failed', commitSha: begin.commitSha, final: true }
           : error instanceof NothingToStart
             ? { phase: 'failed', commitSha: begin.commitSha }
             : { phase: 'refused', commitSha: begin.commitSha, reason: 'unavailable' };
@@ -217,8 +218,8 @@ export async function runPullRequestPreview(env: GatewayEnv, job: PullPreviewJob
       // Nothing is served from a build that failed, so its container must not keep running, or keep being charged.
       await container.endRun('failed').catch(() => undefined);
     }
-    // The supervisor found no preview to run in this commit. The same commit fails the same way, so it is not retried.
-    if (error instanceof NothingToStart) return;
+    // No preview to run in this commit, or an app that does not start: the same commit fails the same way.
+    if (error instanceof NothingToStart || error instanceof PreviewAppFailed) return;
     throw error;
   }
   if (await overtaken()) return;

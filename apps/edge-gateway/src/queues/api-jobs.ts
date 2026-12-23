@@ -189,7 +189,7 @@ async function deliver(env: GatewayEnv, job: ApiJobMessage, attemptsMade: number
   }
   // The same holds for a pull request's preview: its start, and the stop a closed or merged pull request queues.
   if (job.queue === PREVIEW_JOB_QUEUE && (job.jobName === PULL_PREVIEW_START_JOB || job.jobName === PULL_PREVIEW_STOP_JOB)) {
-    return runPullPreviewJob(env, job, attemptsMade);
+    return runPullPreviewJob(env, job);
   }
   const secret = env.INTERNAL_GATEWAY_SECRET ?? '';
   if (secret === '') throw new TransportFailed('delivery is not configured');
@@ -282,14 +282,14 @@ async function runPreviewJob(env: GatewayEnv, job: ApiJobMessage): Promise<Deliv
 }
 
 /** A pull request preview job the gateway runs: a start, or a stop. Settled the same way as a repository preview. */
-async function runPullPreviewJob(env: GatewayEnv, job: ApiJobMessage, attemptsMade: number): Promise<DeliveryStatus> {
+async function runPullPreviewJob(env: GatewayEnv, job: ApiJobMessage): Promise<DeliveryStatus> {
   const preview = pullPreviewJobOf(job.data);
   if (preview === undefined) return 'unrecoverable';
   try {
     if (job.jobName === PULL_PREVIEW_STOP_JOB) {
       await stopPullRequestPreview(env, preview);
     } else {
-      await runPullRequestPreview(env, preview, { last: attemptsMade + 1 >= job.maxAttempts });
+      await runPullRequestPreview(env, preview);
     }
     return 'completed';
   } catch (error: unknown) {

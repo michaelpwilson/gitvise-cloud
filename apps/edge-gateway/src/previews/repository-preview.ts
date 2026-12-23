@@ -182,21 +182,57 @@ export async function supervisorCall(
   }
 }
 
-/**
- * Polls the supervisor until the app answers. A preview that exits, or never answers in time, is an error. A build
- * that a newer one has overtaken (`overtaken`) stops waiting at its next poll.
- */
 /** The app itself exited, or never answered. Every other failure of a build is the preview system's own. */
 export class PreviewAppFailed extends Error {}
 
+/**
+ * What npm, yarn and pnpm print when the registry or the network failed them, and what any tool prints on a full disk.
+ * An app's install runs inside its preview command, so these exit it as a fault of its own would.
+ */
+const INSTALL_FAULT =
+  /ENOSPC|no space left on device|\bnpm (?:ERR!|error) (?:code (?:E5\d\d|E429|ECONNRESET|ECONNREFUSED|ETIMEDOUT|EAI_AGAIN|ENOTFOUND|ENETUNREACH|ERR_SOCKET_TIMEOUT)\b|network\b)|registry\.(?:yarnpkg\.com|npmjs\.org)\S*: (?:ESOCKETTIMEDOUT|ETIMEDOUT|ECONNRESET|Request failed)|ERR_PNPM_(?:META_)?FETCH_(?:FAIL|5\d\d|429)/i;
+
+type SupervisorNotReady = { readonly ready?: unknown; readonly exitCode?: unknown; readonly logs?: unknown; readonly reason?: unknown };
+
+/** The supervisor's own answer to `/ready`, or nothing: the container library answers errors of its own in text. */
+function supervisorSaid(text: string): SupervisorNotReady | undefined {
+  try {
+    const body = JSON.parse(text) as SupervisorNotReady | null;
+    return body !== null && body.ready === false ? body : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
+async function appLogs(container: PreviewStub): Promise<string> {
+  const response = await container.containerFetch(new Request('http://preview/logs'), PREVIEW_SUPERVISOR_PORT);
+  return response.ok ? response.text() : '';
+}
+
+/**
+ * Polls the supervisor until the app answers. A preview that exits, or never answers in time, is an error:
+ * `PreviewAppFailed` only when the supervisor still says so of the app, and nothing shows that its install failed for
+ * a reason outside it. A build that a newer one has overtaken (`overtaken`) stops waiting at its next poll.
+ */
 export async function waitForApp(container: PreviewStub, overtaken?: () => Promise<boolean>): Promise<void> {
   const deadline = Date.now() + READY_TIMEOUT_MS;
   for (;;) {
     const response = await container.containerFetch(new Request('http://preview/ready'), PREVIEW_SUPERVISOR_PORT);
     if (response.ok) return;
     const text = await response.text().catch(() => '');
-    if (response.status === 500) throw new PreviewAppFailed(`the preview exited: ${text.slice(0, 500)}`);
-    if (Date.now() >= deadline) throw new PreviewAppFailed('the preview did not answer in time');
+    const said = supervisorSaid(text);
+    if (response.status === 500) {
+      const exited = `the preview exited: ${text.slice(0, 500)}`;
+      const logs = typeof said?.logs === 'string' ? said.logs : '';
+      if (typeof said?.exitCode !== 'number' || INSTALL_FAULT.test(logs)) throw new Error(exited);
+      throw new PreviewAppFailed(exited);
+    }
+    if (Date.now() >= deadline) {
+      const late = 'the preview did not answer in time';
+      // "not started" comes from a container that was replaced while the app was being waited for.
+      if (said === undefined || said.reason === 'not started' || INSTALL_FAULT.test(await appLogs(container))) throw new Error(late);
+      throw new PreviewAppFailed(late);
+    }
     if (overtaken !== undefined && (await overtaken())) return;
     await new Promise((resolve) => setTimeout(resolve, READY_POLL_MS));
   }
