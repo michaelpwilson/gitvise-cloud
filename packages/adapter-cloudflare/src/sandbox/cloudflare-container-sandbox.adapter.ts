@@ -76,7 +76,7 @@ export type SandboxInstallFailure = 'download' | 'not_closed' | 'script';
  */
 export type StagedExecResult = SandboxExecResult & {
   readonly installFailure?: SandboxInstallFailure;
-  readonly installed?: true;
+  readonly installed?: boolean;
 };
 
 const PROBE_TIMEOUT_MS = 15_000;
