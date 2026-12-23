@@ -223,6 +223,12 @@
 			"image_build_context": ".",
 			"max_instances": 10,
 			"instance_type": "standard-2"
+		},
+		{
+			"class_name": "GitViseTestSandbox",
+			"image": "./Dockerfile",
+			"max_instances": 10,
+			"instance_type": "standard-2"
 		}
 	],
 	// Durable Objects. CONTAINERS is the sandbox namespace. BILLING_GUARD is the single writer for credit balances.
@@ -276,6 +282,14 @@
 			{
 				"name": "CHAT_ROOMS",
 				"class_name": "ChatRoomDO"
+			},
+			{
+				"name": "COLLAB_DOCUMENTS",
+				"class_name": "CollabDocumentDO"
+			},
+			{
+				"name": "TEST_SANDBOXES",
+				"class_name": "GitViseTestSandbox"
 			}
 		]
 	},
@@ -325,6 +339,18 @@
 			"tag": "v7",
 			"new_sqlite_classes": [
 				"GitViseCheckSandbox"
+			]
+		},
+		{
+			"tag": "v8",
+			"new_sqlite_classes": [
+				"CollabDocumentDO"
+			]
+		},
+		{
+			"tag": "v9",
+			"new_sqlite_classes": [
+				"GitViseTestSandbox"
 			]
 		}
 	],
