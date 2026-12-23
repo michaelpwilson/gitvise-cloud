@@ -6,6 +6,7 @@ export {
   type ContainerSandboxLease,
   type ContainerSandboxOptions,
   type LeaseDescriptor,
+  SandboxBusyError,
   type SandboxArchiveRef,
   type SandboxInstall,
   type SandboxInstallFailure,

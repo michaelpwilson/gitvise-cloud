@@ -1,3 +1,4 @@
+import { SandboxBusyError } from '@galelight/adapter-cloudflare';
 import { GalelightError } from '@galelight/core';
 import { ciHoldEstimateMicro } from '@galelight/usage-credits';
 import { createUsageCreditsStore, usageCreditsEnforced } from './usage-credits';
@@ -69,20 +70,29 @@ export async function meterCiRun<T>(
         });
 
   const startedAtMs = now();
+  let noSandbox = false;
   try {
     return await run();
+  } catch (error) {
+    noSandbox = error instanceof SandboxBusyError;
+    throw error;
   } finally {
-    // The container ran whether or not the step passed, so its time counts either way.
+    // The container ran whether or not the step passed, so its time counts either way. With no free sandbox there was
+    // none: the hold goes back, and the window's one record is left for the run that does happen.
     try {
-      await store.recordCiTime({
-        walletId: wallet.id,
-        userId: ci.userId,
-        repoId: ci.repoId,
-        idempotencyKey: `ci:${ci.runId}:${ci.window}`,
-        startedAtMs,
-        stoppedAtMs: Math.max(startedAtMs, now()),
-        holdId: hold?.holdId ?? null,
-      });
+      if (noSandbox) {
+        if (hold !== undefined) await store.releaseHold(hold.holdId);
+      } else {
+        await store.recordCiTime({
+          walletId: wallet.id,
+          userId: ci.userId,
+          repoId: ci.repoId,
+          idempotencyKey: `ci:${ci.runId}:${ci.window}`,
+          startedAtMs,
+          stoppedAtMs: Math.max(startedAtMs, now()),
+          holdId: hold?.holdId ?? null,
+        });
+      }
     } catch (error) {
       console.error(
         JSON.stringify({ event: 'usage_credits.ci_meter_failed', runId: ci.runId, window: ci.window, reason: error instanceof Error ? error.message : String(error) }),

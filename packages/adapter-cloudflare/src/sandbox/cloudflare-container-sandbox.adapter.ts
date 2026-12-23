@@ -46,6 +46,25 @@ export interface SandboxArchiveRef {
   readonly byteLength: number;
 }
 
+/** Every sandbox of this kind is taken, so nothing of the run was started. */
+export class SandboxBusyError extends Error {
+  readonly code = 'SANDBOX_BUSY';
+
+  constructor() {
+    super('no sandbox is free');
+    this.name = 'SandboxBusyError';
+  }
+}
+
+/**
+ * What a start says when no instance is free: the platform's words for `max_instances`, and the containers library's
+ * for an instance it could not be given. Neither has a code.
+ */
+const NO_FREE_INSTANCE = [
+  'maximum number of running container instances exceeded',
+  'there is no container instance that can be provided to this durable object',
+] as const;
+
 /** A run's request without its archive. The archive is passed separately, as a reference. */
 export type StagedExecRequest = Omit<SandboxExecRequest, 'archive'>;
 
@@ -171,6 +190,8 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
     request: StagedExecRequest,
     archive: SandboxArchiveRef | undefined,
     install?: SandboxInstall,
+    /** Aborts when whoever asked for the run is gone. The sandbox is then destroyed at once. */
+    caller?: AbortSignal,
   ): Promise<StagedExecResult> {
     this.assertSpec(request.sandbox.image, request.sandbox.vcpus, request.sandbox.memoryMiB);
     this.assertArgv(request.command);
@@ -188,10 +209,11 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
         source: { repoId: request.repoId, commitHash: request.commitHash },
       },
       archive,
+      caller,
     );
     try {
-      if (install !== undefined) return await runAfterInstall(lease, install, request);
-      return await lease.execute(request.command, request.timeoutMs, undefined, undefined);
+      if (install !== undefined) return await runAfterInstall(lease, install, request, caller);
+      return await lease.execute(request.command, request.timeoutMs, caller, undefined);
     } finally {
       await lease.release();
     }
@@ -210,14 +232,17 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
     return new ContainerLease(this, leaseId, stub, descriptor.source ?? undefined);
   }
 
-  private async provision(request: SandboxLeaseRequest, archive?: SandboxArchiveRef): Promise<ContainerLease> {
+  private async provision(request: SandboxLeaseRequest, archive?: SandboxArchiveRef, caller?: AbortSignal): Promise<ContainerLease> {
     const source = request.source;
     if (source !== undefined && !isGitCommitHex(source.commitHash)) {
       throw invalid('source.commitHash must be a git object id');
     }
+    caller?.throwIfAborted();
     const leaseId = crypto.randomUUID();
     const stub = this.stubFor(leaseId);
     const expiresAtMs = Date.now() + request.timeoutMs;
+    // A new lease object each time: a release sent while the container was starting does not end what started after it.
+    caller?.addEventListener('abort', () => void new ContainerLease(this, leaseId, stub, source).release(), { once: true });
 
     try {
       const configured = await stub.fetch('https://sandbox.internal/lease', {
@@ -230,8 +255,14 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
         } satisfies Partial<StoredLease>),
       });
       if (!configured.ok) {
-        throw upstreamError(`sandbox ${leaseId} failed to start (${configured.status})`, new Error(await configured.text()));
+        const said = await configured.text();
+        if (NO_FREE_INSTANCE.some((words) => said.toLowerCase().includes(words))) {
+          console.warn({ event: 'sandbox.no_free_instance' });
+          throw new SandboxBusyError();
+        }
+        throw upstreamError(`sandbox ${leaseId} failed to start (${configured.status})`, new Error(said));
       }
+      caller?.throwIfAborted();
     } catch (error) {
       // The lease may be stored and the container half started. Nothing else would end it before it expires.
       await new ContainerLease(this, leaseId, stub, source).release();
@@ -243,6 +274,7 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
       try {
         await this.hydrate(stub, source);
         if (archive !== undefined) await this.unpack(stub, archive);
+        caller?.throwIfAborted();
       } catch (error) {
         await lease.release();
         throw error;
@@ -377,8 +409,11 @@ class ContainerLease implements ContainerSandboxLease {
    * Runs argv in the workspace as it stands. A container that lost its disk is an error here, never restored: a
    * restored workspace would have no packages, and the run would report the command's failure as its own.
    */
-  executeOnce(argv: readonly string[], timeoutMs: number, options: { bare?: boolean } = {}): Promise<SandboxExecResult> {
-    return this.runOnce(argv, timeoutMs, AbortSignal.timeout(timeoutMs + EXEC_ANSWER_MS), undefined, { restore: false, ...options });
+  executeOnce(argv: readonly string[], timeoutMs: number, options: { bare?: boolean; caller?: AbortSignal | undefined } = {}): Promise<SandboxExecResult> {
+    const { caller, ...rest } = options;
+    const guard = AbortSignal.timeout(timeoutMs + EXEC_ANSWER_MS);
+    const signal = caller === undefined ? guard : AbortSignal.any([guard, caller]);
+    return this.runOnce(argv, timeoutMs, signal, undefined, { restore: false, ...rest });
   }
 
   /** Lets the container fetch what `install` lists. */
@@ -524,19 +559,20 @@ async function runAfterInstall(
   lease: ContainerLease,
   install: SandboxInstall,
   request: StagedExecRequest,
+  caller: AbortSignal | undefined,
 ): Promise<StagedExecResult> {
   if (!(await lease.openEgress(install))) return notRun('download', 'the registries could not be opened');
 
   const startedAtMs = Date.now();
   // Nothing that runs before the close gets the lease's environment: not even `/usr/bin/env`, ahead of its `-i`.
-  const download = await lease.executeOnce(installArgv(install.command), install.timeoutMs, { bare: true });
+  const download = await lease.executeOnce(installArgv(install.command), install.timeoutMs, { bare: true, caller });
   const tookMs = Date.now() - startedAtMs;
   if (download.exitCode !== 0 || download.timedOut) return failed('download', download);
 
   const listed = install.urls[0] ?? '';
   const nonce = await lease.closeEgress(listed);
   if (nonce === undefined) return notRun('not_closed', 'the network could not be closed');
-  const probe = await lease.executeOnce(probeArgv(listed, nonce), PROBE_TIMEOUT_MS, { bare: true });
+  const probe = await lease.executeOnce(probeArgv(listed, nonce), PROBE_TIMEOUT_MS, { bare: true, caller });
   if (probe.exitCode !== 0 || probe.timedOut || !(await lease.egressProven())) {
     return failed('not_closed', { ...probe, stderr: probe.stderr || 'the network was not proven closed' });
   }
@@ -550,7 +586,7 @@ async function runAfterInstall(
       const why = manager === undefined ? 'no install time was left for the install scripts' : 'no time was left to install what was downloaded';
       return { ...notRun('script', why), exitCode: EXIT_TIMED_OUT, timedOut: true };
     }
-    const scripts = await lease.executeOnce(after, leftMs);
+    const scripts = await lease.executeOnce(after, leftMs, { caller });
     if (scripts.exitCode !== 0 || scripts.timedOut) {
       // A full disk is nothing of the project's failing. A manager's offline install says so by its status;
       // `npm rebuild` only in what it prints.
@@ -558,7 +594,7 @@ async function runAfterInstall(
       return full ? failed('download', { ...scripts, exitCode: EXIT_DISK_FULL }) : failed('script', scripts);
     }
   }
-  return { ...(await lease.executeOnce(request.command, request.timeoutMs)), installed: true };
+  return { ...(await lease.executeOnce(request.command, request.timeoutMs, { caller })), installed: true };
 }
 
 /** `container/install.mjs`'s status for a disk that filled during the offline install. */
