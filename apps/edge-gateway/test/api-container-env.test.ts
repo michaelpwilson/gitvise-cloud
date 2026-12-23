@@ -40,6 +40,14 @@ describe('apiContainerEnv', () => {
     expect(env.WEBAUTHN_ORIGINS).toBe('');
   });
 
+  it('tells apps/api that Usage Credits are enforced only when the gateway itself enforces them', () => {
+    const flag = (value: string | undefined) => apiContainerEnv({ ...base, USAGE_CREDITS_ENFORCED: value } as GatewayEnv).USAGE_CREDITS_ENFORCED;
+    expect(flag('true')).toBe('true');
+    expect(flag('false')).toBeUndefined();
+    expect(flag('TRUE')).toBeUndefined();
+    expect(flag(undefined)).toBeUndefined();
+  });
+
   it('forwards the audit signing key from the gateway secret to the apps/api container', () => {
     const env = apiContainerEnv({ ...base, AUDIT_SIGNING_KEY: AUDIT_KEY } as GatewayEnv);
     expect(env.AUDIT_SIGNING_KEY).toBe(AUDIT_KEY);

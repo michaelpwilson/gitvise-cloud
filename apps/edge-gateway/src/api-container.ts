@@ -175,6 +175,8 @@ export type ApiContainerEnv = {
   readonly STRIPE_SECRET_KEY?: string;
   readonly STRIPE_PRICE_PRO?: string;
   readonly BILLING_RETURN_URL?: string;
+  /** Only ever "true", and only while this gateway charges Usage Credits. apps/api then drops its monthly limits. */
+  readonly USAGE_CREDITS_ENFORCED?: 'true';
   /** All three or none. apps/api offers GitHub sign-in only when it has the whole OAuth app. */
   readonly GITHUB_OAUTH_CLIENT_ID?: string;
   readonly GITHUB_OAUTH_CLIENT_SECRET?: string;
@@ -196,6 +198,7 @@ export function apiContainerEnv(env: GatewayEnv): ApiContainerEnv {
     ...secretsContainerEnv(env),
     ...githubContainerEnv(env),
     ...pullRequestPreviewContainerEnv(env),
+    ...(env.USAGE_CREDITS_ENFORCED === 'true' ? { USAGE_CREDITS_ENFORCED: 'true' as const } : {}),
     PORT: String(API_CONTAINER_PORT),
     GITVISE_RUNTIME: 'cloudflare',
     CLOUDFLARE_GATEWAY_URL: env.CLOUDFLARE_GATEWAY_URL ?? '',
