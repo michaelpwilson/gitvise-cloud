@@ -82,6 +82,18 @@ export class GatewayKvEntry extends DurableObject<unknown> {
     return next;
   }
 
+  /**
+   * Counts one child off this pending counter, once however often it is called for that child, and answers what is
+   * left. Undefined when there is no counter. The claim and the count are one step, so an invocation that fails or
+   * ends between them cannot leave a child marked as counted and never counted.
+   */
+  countChild(childId: string, ttlMs: number): number | undefined {
+    const current = this.live(Date.now());
+    if (current === undefined) return undefined;
+    if (!this.claim(childId, ttlMs)) return parseCounter(current.value);
+    return this.increment(-1);
+  }
+
   /** Remaining lifetime in ms: -2 when the key is absent, -1 when it has no expiry. */
   remainingMs(): number {
     const now = Date.now();

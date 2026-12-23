@@ -48,6 +48,7 @@ const MAX_DELAY_SECONDS = 12 * 60 * 60;
 const MAX_RETRY_DELAY_SECONDS = 15 * 60;
 const MAX_FLOW_NODES = 500;
 const MAX_FLOW_DEPTH = 32;
+const TIMED_OUT = 'delivery timed out';
 
 export interface EnqueueJobInput {
   readonly queue: string;
@@ -169,7 +170,7 @@ export async function deliverDeadApiJobs(batch: MessageBatch<ApiJobMessage>, env
 /** POSTs a signed body to apps/api. Throws `TransportFailed` when no answer comes. */
 async function postToApi(env: GatewayEnv, path: string, payload: unknown): Promise<Response> {
   const secret = env.INTERNAL_GATEWAY_SECRET ?? '';
-  if (secret === '') throw new TransportFailed('delivery is not configured');
+  if (secret === '') throw new TransportFailed('not-configured');
   const body = new TextEncoder().encode(JSON.stringify(payload));
   const headers = await signedInternalHeaders(secret, 'POST', path, body);
   const request = new Request(`${CONTAINER_ORIGIN}${path}`, {
@@ -180,7 +181,7 @@ async function postToApi(env: GatewayEnv, path: string, payload: unknown): Promi
   try {
     return await withTimeout(apiContainer(env).fetch(request), DELIVERY_TIMEOUT_MS);
   } catch (error: unknown) {
-    throw new TransportFailed(error instanceof Error ? error.message : 'delivery request failed');
+    throw new TransportFailed(error instanceof Error && error.message === TIMED_OUT ? 'timeout' : 'no-answer');
   }
 }
 
@@ -200,29 +201,49 @@ async function deliverOne(message: Message<ApiJobMessage>, env: GatewayEnv): Pro
   const settled = await entry(env, doneKey(job.jobId)).get();
   if (settled !== undefined) {
     // Already settled. A completed job may still owe its flow parent a count if the earlier run stopped before that.
-    if (settled === 'completed') await progressFlow(env, job);
+    if (settled === 'completed') {
+      try {
+        await progressFlow(env, job);
+      } catch (error: unknown) {
+        deliveryFailed(message, { kind: 'flow', reason: errorName(error) });
+        message.retry({ delaySeconds: retryDelaySeconds(message.attempts) });
+        return;
+      }
+    }
     message.ack();
     return;
   }
 
   const inflight = inflightKey(job.jobId);
   if (!(await entry(env, inflight).put('1', { ifAbsent: true, ttlMs: INFLIGHT_TTL_MS }))) {
+    jobLine('log', 'api_job.held', job, { attempt: message.attempts });
     message.retry({ delaySeconds: HELD_RETRY_DELAY_SECONDS });
     return;
   }
+  const began = Date.now();
+  let delivered = false;
   try {
     const status = await deliver(env, job, message.attempts - 1);
     if (status === 'no-processor') {
+      deliveryFailed(message, { kind: 'processor', reason: 'no-processor', ms: Date.now() - began });
       message.retry({ delaySeconds: MAX_RETRY_DELAY_SECONDS });
       return;
     }
+    delivered = true;
     await entry(env, doneKey(job.jobId)).put(status, { ttlMs: CLAIM_TTL_MS });
     if (status === 'completed') await progressFlow(env, job);
+    else jobLine('warn', 'api_job.settled', job, { outcome: status, attempt: message.attempts });
     message.ack();
   } catch (error: unknown) {
+    const ms = Date.now() - began;
+    if (error instanceof ProcessorFailed) deliveryFailed(message, { kind: 'processor', status: error.status, ms });
+    else if (error instanceof TransportFailed) {
+      deliveryFailed(message, { kind: 'transport', reason: error.reason, ...(error.status === undefined ? {} : { status: error.status }), ms });
+    } else deliveryFailed(message, { kind: delivered ? 'flow' : 'gateway', reason: errorName(error), ms });
     if (error instanceof ProcessorFailed && message.attempts >= job.maxAttempts) {
       // The processor threw on its last allowed attempt. Record the failure and stop, as BullMQ does.
       await entry(env, doneKey(job.jobId)).put('failed', { ttlMs: CLAIM_TTL_MS });
+      jobLine('warn', 'api_job.settled', job, { outcome: 'failed', attempt: message.attempts });
       message.ack();
       return;
     }
@@ -231,6 +252,17 @@ async function deliverOne(message: Message<ApiJobMessage>, env: GatewayEnv): Pro
     await entry(env, inflight).delete().catch(() => false);
   }
 }
+
+/** One structured line about a job: its ids and names, and what happened. Never its data, or anything it answered. */
+function jobLine(level: 'log' | 'warn', event: string, job: ApiJobMessage, more: Record<string, unknown> = {}): void {
+  console[level]({ event, queue: job.queue, jobName: job.jobName, jobId: job.jobId, ...more });
+}
+
+function deliveryFailed(message: Message<ApiJobMessage>, more: Record<string, unknown>): void {
+  jobLine('warn', 'api_job.delivery_failed', message.body, { attempt: message.attempts, ...more });
+}
+
+const errorName = (error: unknown): string => (error instanceof Error ? error.name : 'unknown');
 
 /**
  * POSTs one job to apps/api, through the `GitViseApiContainer` binding. Resolves with the status the container
@@ -260,48 +292,55 @@ async function deliver(env: GatewayEnv, job: ApiJobMessage, attemptsMade: number
   }
   if (!response.ok) {
     await response.body?.cancel();
-    throw new TransportFailed(`delivery answered ${response.status}`);
+    throw new TransportFailed('status', response.status);
   }
   const reply = (await response.json().catch(() => undefined)) as { status?: unknown } | undefined;
   if (reply?.status === 'completed' || reply?.status === 'unrecoverable' || reply?.status === 'no-processor') {
     return reply.status;
   }
-  throw new TransportFailed('delivery reply was not a known status');
+  throw new TransportFailed('unknown-reply');
 }
 
-/** Counts a completed child toward its parent, and enqueues the parent once every child has completed. */
+/**
+ * Counts a completed child toward its parent, and enqueues the parent once every child has completed. Every step can
+ * be run again: a delivery that stopped anywhere in here finishes the work on the next one.
+ */
 async function progressFlow(env: GatewayEnv, job: ApiJobMessage): Promise<void> {
   if (job.parentJobId === undefined) return;
   const parent = job.parentJobId;
 
-  // Count this child once. A repeat finds the claim and skips the decrement.
-  if (await entry(env, countedKey(job.jobId)).put('1', { ifAbsent: true, ttlMs: CLAIM_TTL_MS })) {
-    if ((await entry(env, pendingKey(parent)).get()) !== undefined) {
-      await entry(env, pendingKey(parent)).increment(-1);
-    }
+  let pending: number | undefined;
+  // A child counted by the version before `countChild` holds this mark, and must not be counted again.
+  if ((await entry(env, countedKey(job.jobId)).get()) === undefined) {
+    pending = await entry(env, pendingKey(parent)).countChild(job.jobId, CLAIM_TTL_MS);
+    if (pending !== undefined) jobLine('log', 'flow.child_counted', job, { parentJobId: parent, pending });
+  } else {
+    const left = await entry(env, pendingKey(parent)).get();
+    pending = left === undefined ? undefined : Number(left);
   }
+  if (pending === undefined) return parentRecordMissing(job, parent);
+  if (pending !== 0) return;
 
-  // Release the parent once, when no children remain. A failed send gives the claim back so a retry can send it.
-  if ((await entry(env, pendingKey(parent)).get()) !== '0') return;
-  if (!(await entry(env, releasedKey(parent)).put('1', { ifAbsent: true, ttlMs: CLAIM_TTL_MS }))) return;
+  if ((await entry(env, releasedKey(parent)).get()) !== undefined) return;
   const record = await entry(env, nodeKey(parent)).get();
-  if (record === undefined) {
-    await entry(env, releasedKey(parent)).delete();
-    return;
-  }
-  try {
-    await env.API_JOBS.send(JSON.parse(record) as ApiJobMessage, { delaySeconds: 0 });
-  } catch (error) {
-    await entry(env, releasedKey(parent)).delete();
-    throw error;
-  }
+  if (record === undefined) return parentRecordMissing(job, parent);
+  const next = JSON.parse(record) as ApiJobMessage;
+  // Marked only after the send, so an invocation that ends here sends it again rather than never. A parent sent twice
+  // is delivered once: its in-flight claim and done marker see to that.
+  await env.API_JOBS.send(next, { delaySeconds: 0 });
+  await entry(env, releasedKey(parent)).put('1', { ttlMs: CLAIM_TTL_MS });
+  jobLine('log', 'flow.parent_released', next);
+}
+
+function parentRecordMissing(child: ApiJobMessage, parent: string): void {
+  console.warn({ event: 'flow.parent_record_missing', queue: child.queue, jobId: parent, childJobId: child.jobId });
 }
 
 /** Rejects when `work` has not settled within `ms`. A container stub has no abort signal, so the race is the bound. */
 function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
   let timer: ReturnType<typeof setTimeout> | undefined;
   const expired = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error('delivery timed out')), ms);
+    timer = setTimeout(() => reject(new Error(TIMED_OUT)), ms);
   });
   return Promise.race([work, expired]).finally(() => clearTimeout(timer));
 }
@@ -353,7 +392,14 @@ export class ProcessorFailed extends Error {
   }
 }
 
-export class TransportFailed extends Error {}
+export class TransportFailed extends Error {
+  constructor(
+    readonly reason: string,
+    readonly status?: number,
+  ) {
+    super(`delivery failed: ${reason}`);
+  }
+}
 
 function retryDelaySeconds(attempts: number): number {
   return Math.min(MAX_RETRY_DELAY_SECONDS, 30 * 2 ** Math.max(0, attempts - 1));
