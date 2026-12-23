@@ -12,10 +12,30 @@ export const CONTAINER_ANSWERS = [
   { status: 429, start: 'you are requesting too many containers per second' },
 ] as const;
 
-/** True when this answer is the library's and not apps/api's, whose errors are JSON problem documents. */
+/**
+ * True when the call was not taken or finished by apps/api: the answer is the library's, or the one Fastify gives while
+ * the old container closes. apps/api's own errors are JSON problem documents.
+ */
 export function isContainerAnswer(status: number, body: string): boolean {
+  if (status === 503 && isClosingAnswer(body)) return true;
   const text = body.toLowerCase();
   return CONTAINER_ANSWERS.some((answer) =>
     answer.status === status && (status === 429 ? text.includes(answer.start.toLowerCase()) && !text.startsWith('{') : text.startsWith(answer.start.toLowerCase())),
   );
+}
+
+/**
+ * Fastify's `return503OnClosing` (lib/route.js): a request that arrives while the server closes is turned away before
+ * any handler runs. A problem document has a `title` or a `type`, which this answer never has.
+ */
+function isClosingAnswer(body: string): boolean {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(body);
+  } catch {
+    return false;
+  }
+  if (typeof parsed !== 'object' || parsed === null || 'title' in parsed || 'type' in parsed) return false;
+  const { error, message, statusCode } = parsed as Record<string, unknown>;
+  return error === 'Service Unavailable' && message === 'Service Unavailable' && statusCode === 503;
 }
