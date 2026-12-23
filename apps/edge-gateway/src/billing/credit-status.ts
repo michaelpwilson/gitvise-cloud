@@ -9,7 +9,9 @@ import {
   type CiUsage,
   type UsageNotice,
 } from '@galelight/usage-credits';
-import { findTeam, hasTeam } from './credit-checkout';
+import { countMembers, findTeam, hasTeam } from './credit-checkout';
+import { CAP_REFUSED } from './cap-refusals';
+import { hasSecondSubscription } from './payment-exceptions';
 import { findOrganization } from './ledger';
 import { createUsageCreditsStore } from './usage-credits';
 
@@ -23,6 +25,10 @@ export interface TeamStatus {
   /** Stripe's subscription status, or `none` when the organization never had a Team. */
   readonly status: string;
   readonly seats: number;
+  /** People in the organization, the owner included. More of them than seats means no one new can be added. */
+  readonly members: number;
+  /** A second Team subscription was paid and has not ended: someone is paying twice. */
+  readonly secondSubscription: boolean;
   readonly seatPriceMicro: number;
   readonly currentPeriodEnd: number | null;
   readonly cancelAtPeriodEnd: boolean;
@@ -54,11 +60,13 @@ export function emptyCiUsage(now: number = Date.now()): CiUsage {
 }
 
 export async function teamStatus(db: D1Database, orgId: string, now: number): Promise<TeamStatus> {
-  const team = await findTeam(db, orgId);
+  const [team, people, extra] = await Promise.all([findTeam(db, orgId), countMembers(db, orgId), hasSecondSubscription(db, orgId)]);
+  const counted = { members: people, secondSubscription: extra };
   if (team === null) {
-    return { active: false, status: 'none', seats: 1, seatPriceMicro: TEAM_SEAT_MICRO_PER_MONTH, currentPeriodEnd: null, cancelAtPeriodEnd: false, graceEndsAt: null };
+    return { ...counted, active: false, status: 'none', seats: 1, seatPriceMicro: TEAM_SEAT_MICRO_PER_MONTH, currentPeriodEnd: null, cancelAtPeriodEnd: false, graceEndsAt: null };
   }
   return {
+    ...counted,
     active: hasTeam(team, now),
     status: team.status,
     seats: team.seats,
@@ -90,7 +98,7 @@ export async function usageCreditsStatus(db: D1Database, orgId: string, teamActi
   }
   // Writes a notice the first time it is due, and never again for the same cap and month, or the same deposit.
   await store.raiseNotices(wallet.id);
-  const [ci, notices] = [await store.ciUsage(wallet.id), await store.listNotices(wallet.id, 10)];
+  const [ci, notices] = [await store.ciUsage(wallet.id), (await store.listNotices(wallet.id, 50)).filter((notice) => (notice.kind as string) !== CAP_REFUSED).slice(0, 10)];
   return {
     name: USAGE_CREDITS_NAME,
     balanceMicro: wallet.balanceMicro,

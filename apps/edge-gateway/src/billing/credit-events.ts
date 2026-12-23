@@ -1,6 +1,7 @@
 import { MICRO_USD_PER_USD, type UsageCreditsStore } from '@galelight/usage-credits';
 import { RetryableWebhookError } from './errors';
 import { findTeam, firstItem, hasTeam } from './credit-checkout';
+import { recordSecondSubscription, secondSubscriptionEnded } from './payment-exceptions';
 import { integerField, stringField, type StripeEvent, type StripeObject } from './stripe';
 
 /**
@@ -262,7 +263,8 @@ function isSecondSubscription(team: { readonly stripe_subscription_id: string; r
 }
 
 /** Someone is paying twice. Nothing here cancels or refunds it: an operator does, in Stripe. Ids only. */
-function secondSubscription(event: StripeEvent, orgId: string, kept: string, extra: string): void {
+async function secondSubscription(deps: CreditEventDeps, event: StripeEvent, orgId: string, kept: string, extra: string, seats: number): Promise<void> {
+  await recordSecondSubscription(deps.db, { orgId, subscriptionId: extra, seats, now: deps.now });
   console.error(JSON.stringify({ event: 'usage_credits.second_team_subscription', stripeEvent: event.id, orgId, kept, extra }));
 }
 
@@ -277,7 +279,7 @@ async function onTeamCheckout(event: StripeEvent, deps: CreditEventDeps, metadat
   const paid = stringField(session, 'payment_status') !== 'unpaid';
   const existing = await findTeam(deps.db, orgId);
   if (existing !== null && isSecondSubscription(existing, subscriptionId)) {
-    if (paid) secondSubscription(event, orgId, existing.stripe_subscription_id, subscriptionId);
+    if (paid) await secondSubscription(deps, event, orgId, existing.stripe_subscription_id, subscriptionId, seats);
     return 'ignored';
   }
   await upsertTeam(deps, {
@@ -313,8 +315,13 @@ async function onSubscription(event: StripeEvent, deps: CreditEventDeps): Promis
   const existing = await findTeam(deps.db, orgId);
   // Another subscription's event must not rewrite the Team the organization has now.
   if (existing !== null && isSecondSubscription(existing, subscriptionId)) {
-    if (['active', 'trialing', 'past_due'].includes(stringField(subscription, 'status') ?? '') && event.type !== 'customer.subscription.deleted') {
-      secondSubscription(event, orgId, existing.stripe_subscription_id, subscriptionId);
+    const extraStatus = stringField(subscription, 'status') ?? '';
+    if (event.type === 'customer.subscription.deleted' || extraStatus === 'canceled') {
+      await secondSubscriptionEnded(deps.db, subscriptionId, deps.now);
+    } else if (['active', 'trialing', 'past_due'].includes(extraStatus)) {
+      const item = firstItem(subscription);
+      const quantity = item === undefined ? undefined : integerField(item, 'quantity');
+      await secondSubscription(deps, event, orgId, existing.stripe_subscription_id, subscriptionId, Math.max(1, quantity ?? 1));
     }
     return 'ignored';
   }

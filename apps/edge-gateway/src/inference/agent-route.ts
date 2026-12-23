@@ -10,6 +10,8 @@ import {
   type StoredAgentConfig,
 } from '@galelight/flow/agent-config';
 import { OWN_KEY_TOKEN_RATES } from '@galelight/usage-credits';
+import { findTeam, hasTeam } from '../billing/credit-checkout';
+import { createUsageCreditsStore } from '../billing/usage-credits';
 import type { InferencePrincipal, ModelAttempt, ModelRoute } from '../billing/metered-inference';
 import { providerStream } from './provider-inference';
 
@@ -19,6 +21,8 @@ export interface AgentRouterOptions {
   readonly secretsKey: string | undefined;
   readonly workersAi: (model: string, request: InferenceRequest) => ReadableStream<InferenceEvent>;
   readonly fetch: typeof fetch;
+  /** Whether Usage Credits are charged (`USAGE_CREDITS_ENFORCED`). */
+  readonly enforced: boolean;
 }
 
 /**
@@ -43,17 +47,8 @@ export function agentRouter(options: AgentRouterOptions) {
 
     const memberId = request.memberId;
     if (memberId === undefined || !isSquadMember(memberId)) return undefined;
-    const [org, row, keys] = await Promise.all([
-      // A shared organization nobody has paid a plan for is on Free, whatever its `plan` column says: apps/api applies
-      // the same rule (`neverPaidFor`).
-      db
-        .prepare(
-          `SELECT CASE WHEN is_personal = 0 AND coalesce(subscription_status, 'none') = 'none' THEN 'free' ELSE plan END AS plan,
-                  subscription_status AS status
-             FROM organizations WHERE id = ?1`,
-        )
-        .bind(principal.orgId)
-        .first<{ plan: string; status: string | null }>(),
+    const [plan, row, keys] = await Promise.all([
+      workspacePlan(db, principal.orgId, options.enforced),
       db
         .prepare(
           `SELECT enabled, model_id, fallback_model_id, temperature, max_tokens, debate_verbosity, tone_style, custom_instructions
@@ -70,7 +65,7 @@ export function agentRouter(options: AgentRouterOptions) {
     const config = materializeAgentConfig(
       memberId,
       row === null ? null : stored(row),
-      effectiveWorkspacePlan(org?.plan ?? 'free', org?.status ?? null),
+      plan,
       { providerKeys: [...sealed.keys()] },
     );
     if (!config.enabled) {
@@ -97,6 +92,12 @@ export function agentRouter(options: AgentRouterOptions) {
       };
     };
     const fallback = config.fallbackModelId;
+    // A saved model the account may not run is answered by a Free one. In a chat reply the person is told; a call that
+    // writes files or JSON is left as it is.
+    const saved = row === null ? undefined : row.model_id;
+    const swapped = saved !== undefined && saved !== config.modelId && providerKeyModel(saved) === undefined;
+    const answering = (model: string): ModelAttempt =>
+      swapped && request.spoken === true ? told(attempt(model), `(${short(saved)} needs Usage Credits or a paid plan, so ${short(model)} answered.)\n\n`) : attempt(model);
 
     return {
       request: {
@@ -106,9 +107,58 @@ export function agentRouter(options: AgentRouterOptions) {
         temperature: row === null ? (request.temperature ?? config.temperature) : config.temperature,
         maxOutputTokens: row === null ? (request.maxOutputTokens ?? config.maxTokens) : config.maxTokens,
       },
-      attempts: fallback === null || fallback === config.modelId ? [attempt(config.modelId)] : [attempt(config.modelId), attempt(fallback)],
+      attempts: fallback === null || fallback === config.modelId ? [answering(config.modelId)] : [answering(config.modelId), answering(fallback)],
     };
   };
+}
+
+/** A model id without its vendor path, as a person would read it. */
+function short(model: string): string {
+  return model.slice(model.lastIndexOf('/') + 1);
+}
+
+/** The same attempt, with the sentence ahead of the first words of the reply. Nothing is added to a failed one. */
+function told(attempt: ModelAttempt, notice: string): ModelAttempt {
+  return {
+    ...attempt,
+    stream: async (call) => {
+      let said = false;
+      return (await attempt.stream(call)).pipeThrough(
+        new TransformStream<InferenceEvent, InferenceEvent>({
+          transform(event, controller) {
+            if (!said && event.type === 'token') {
+              said = true;
+              controller.enqueue({ ...event, text: notice + event.text });
+              return;
+            }
+            controller.enqueue(event);
+          },
+        }),
+      );
+    },
+  };
+}
+
+/**
+ * The plan whose models the account gets; apps/api decides the same way. With credits enforced, an account that has
+ * made a paid deposit or has a Team pays for what it runs, so it gets every model, personal or shared. Otherwise a
+ * shared organization nobody has paid a plan for is on Free, whatever its `plan` column says.
+ */
+async function workspacePlan(db: D1Database, orgId: string, enforced: boolean): Promise<string> {
+  if (enforced) {
+    const [wallet, team] = await Promise.all([createUsageCreditsStore(db).findWallet('org', orgId), findTeam(db, orgId)]);
+    // Business is the plan with every model.
+    if (wallet?.hasPaidDeposit === true || hasTeam(team, Date.now())) return 'business';
+  }
+  const org = await db
+    .prepare(
+      `SELECT CASE WHEN is_personal = 0 AND coalesce(subscription_status, 'none') = 'none' THEN 'free' ELSE plan END AS plan,
+              subscription_status AS status
+         FROM organizations WHERE id = ?1`,
+    )
+    .bind(orgId)
+    .first<{ plan: string; status: string | null }>();
+  return effectiveWorkspacePlan(org?.plan ?? 'free', org?.status ?? null);
 }
 
 interface ConfigRow {

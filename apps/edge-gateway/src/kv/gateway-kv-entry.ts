@@ -39,6 +39,18 @@ export class GatewayKvEntry extends DurableObject<unknown> {
     return true;
   }
 
+  /**
+   * Replaces the value only while it is still `expected`, and removes the key when `value` is undefined. Returns false,
+   * changing nothing, when another caller got there first.
+   */
+  swap(expected: string, value: string | undefined, options: { readonly ttlMs?: number } = {}): boolean {
+    const now = Date.now();
+    if (this.live(now)?.value !== expected) return false;
+    if (value === undefined) this.ctx.storage.kv.delete(ENTRY);
+    else this.write({ value, ...(options.ttlMs === undefined ? {} : { expiresAt: now + options.ttlMs }) });
+    return true;
+  }
+
   /** Removes the key. Returns whether a live value was removed. */
   delete(): boolean {
     return this.remove(Date.now());

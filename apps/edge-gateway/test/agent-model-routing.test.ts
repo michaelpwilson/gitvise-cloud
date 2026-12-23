@@ -61,7 +61,7 @@ function answer(text: string): ReadableStream<InferenceEvent> {
   });
 }
 
-function harness(options: { fail?: string; reply?: () => Response; enforced?: boolean } = {}) {
+function harness(options: { fail?: string; reply?: () => Response; enforced?: boolean; charge?: boolean } = {}) {
   const workers: { model: string; request: InferenceRequest }[] = [];
   const outbound: { url: string; headers: Headers; body: string }[] = [];
   const recorded: string[] = [];
@@ -78,8 +78,9 @@ function harness(options: { fail?: string; reply?: () => Response; enforced?: bo
     externalFallbackConfigured: false,
     describeModel: () => 'tier-model',
     onSettled: (record) => void recorded.push(record.model),
-    credits: options.enforced === true ? new PromptCredits(createUsageCreditsStore(testEnv.D1)) : undefined,
+    credits: options.enforced === true && options.charge !== false ? new PromptCredits(createUsageCreditsStore(testEnv.D1)) : undefined,
     route: agentRouter({
+      enforced: options.enforced === true,
       db: testEnv.D1,
       secretsKey: SECRETS_KEY,
       workersAi: (model, request) => {
@@ -155,17 +156,61 @@ describe('the model and instructions saved for a teammate', () => {
     expect(workers[0]?.request.temperature).toBe(0.3);
   });
 
-  it('holds an organization nobody has paid a plan for to the Free models, whatever its plan column says', async () => {
-    const flagship = '@cf/nvidia/nemotron-3-120b-a12b';
-    const paid = await workspace();
-    const unpaid = await workspace();
-    await testEnv.D1.prepare("UPDATE organizations SET plan = 'enterprise', subscription_status = NULL WHERE id = ?1").bind(unpaid).run();
-    await saveAgent(paid, 'devon', flagship);
-    await saveAgent(unpaid, 'devon', flagship);
-    const { metered } = harness();
+  const FLAGSHIP = '@cf/nvidia/nemotron-3-120b-a12b';
 
-    expect(await text(await metered.open(call('devon'), { orgId: paid, userId: 'u' }))).toBe(flagship);
-    expect(await text(await metered.open(call('devon'), { orgId: unpaid, userId: 'u' }))).not.toBe(flagship);
+  /** A personal account, or a shared organization nobody has paid a plan for, with the flagship saved for Devon. */
+  async function account(kind: 'personal' | 'shared', paidWith?: 'deposit' | 'team'): Promise<string> {
+    const orgId = await workspace();
+    await testEnv.D1.prepare("UPDATE organizations SET plan = ?2, is_personal = ?3, max_members = ?4, subscription_status = 'none' WHERE id = ?1")
+      .bind(orgId, kind === 'personal' ? 'free' : 'business', kind === 'personal' ? 1 : 0, kind === 'personal' ? 1 : 10)
+      .run();
+    if (paidWith === 'deposit') {
+      const store = createUsageCreditsStore(testEnv.D1);
+      const wallet = await store.ensureWallet('org', orgId);
+      await store.creditDeposit({ walletId: wallet.id, userId: 'u', amountMicro: 5_000_000, idempotencyKey: `stripe:${uniqueId('pi')}` });
+    }
+    if (paidWith === 'team') {
+      await testEnv.D1.prepare(
+        `INSERT INTO team_subscriptions (org_id, stripe_subscription_id, status, seats, event_created, created_at, updated_at)
+         VALUES (?1, ?2, 'active', 2, 1, 1, 1)`,
+      )
+        .bind(orgId, uniqueId('sub'))
+        .run();
+    }
+    await saveAgent(orgId, 'devon', FLAGSHIP);
+    return orgId;
+  }
+
+  /** Which model answered, asked as a chat reply. The credits charge is left out: only the choice of model is tested. */
+  async function answered(orgId: string, enforced: boolean, spoken = false): Promise<{ said: string; model: string }> {
+    const { metered, workers } = harness({ enforced, charge: false });
+    const said = await text(await metered.open(call('devon', { spoken }), { orgId, userId: 'u' }));
+    return { said, model: workers[0]!.model };
+  }
+
+  it.each([
+    ['a personal account with a deposit', 'personal', 'deposit'],
+    ['a shared organization with a deposit', 'shared', 'deposit'],
+    ['a shared organization with a Team', 'shared', 'team'],
+  ] as const)('gives %s every model once credits are enforced', async (_, kind, paidWith) => {
+    expect((await answered(await account(kind, paidWith), true)).model).toBe(FLAGSHIP);
+  });
+
+  it.each(['personal', 'shared'] as const)('holds a %s account with neither to the Free models, and says so in chat', async (kind) => {
+    const orgId = await account(kind);
+    const chat = await answered(orgId, true, true);
+    expect(chat.model).not.toBe(FLAGSHIP);
+    expect(chat.said).toMatch(/^\(.*needs Usage Credits.*\)\n\n/);
+    // A call that writes files or JSON is not spoken, so nothing is added to it.
+    const written = await answered(orgId, true);
+    expect(written.said).toBe(written.model);
+  });
+
+  it('holds an organization nobody has paid a plan for to the Free models while credits are not enforced', async () => {
+    expect((await answered(await account('shared', 'deposit'), false)).model).not.toBe(FLAGSHIP);
+    const paid = await workspace();
+    await saveAgent(paid, 'devon', FLAGSHIP);
+    expect((await answered(paid, false)).model).toBe(FLAGSHIP);
   });
 
   it('leaves a call made for nobody on the tier’s model', async () => {

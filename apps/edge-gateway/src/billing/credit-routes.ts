@@ -2,6 +2,7 @@ import { GalelightError } from '@galelight/core';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
 import type { AppEnv } from '../app-env';
 import { readJson } from '../http';
+import { capRefusalsOf, refusedScope } from './cap-refusals';
 import { changeTeamSeats, startPortal, startTeamCheckout, startTopUp } from './credit-checkout';
 import { emptyCiUsage } from './credit-status';
 import { stripeAccess, type StripeAccess } from './stripe-access';
@@ -32,15 +33,22 @@ function accountFor(members: boolean): MiddlewareHandler<AppEnv> {
     const principal = c.get('principal');
     const asked = c.req.query('org') ?? principal.orgId;
     const other = asked !== principal.orgId;
+    // A key's stored role may be stale, so whatever it would change is decided by the membership too.
+    const writes = !['GET', 'HEAD'].includes(c.req.method);
     const row =
-      principal.via === 'session'
+      principal.via === 'session' || writes
         ? await c.env.D1.prepare('SELECT role FROM organization_members WHERE organization_id = ?1 AND user_id = ?2')
             .bind(asked, principal.userId)
             .first<{ role: string }>()
         : null;
     if (other && row === null) return c.json({ error: { code: 'NOT_FOUND', message: 'no such organization' } }, 404);
-    // An API key keeps the role it was made with, for the one organization it belongs to.
-    if (principal.via !== 'session') return next();
+    // An API key belongs to one organization. Reading, it keeps the role it was made with.
+    if (principal.via !== 'session') {
+      if (!writes) return next();
+      if (row === null) return c.json({ error: { code: 'FORBIDDEN', message: 'the person who made this key is no longer in the organization' } }, 403);
+      c.set('billingRole', row.role);
+      return next();
+    }
     // Someone with no membership of their session's organization keeps a member's reads and nothing more.
     const role = row?.role ?? 'member';
     if (other && !members && role !== 'owner' && role !== 'admin') {
@@ -155,7 +163,7 @@ function capIdOf(value: unknown, label: string): string | null {
 /**
  * The monthly spend limits in force, each with what has been spent and held against it this UTC month. An owner or
  * admin reads them all. A member reads the ones that can stop their own work: their own, the repositories' (one, with
- * `?repo=`), and the organization's once it has been reached. Never another person's.
+ * `?repo=`), and the organization's once it has been reached or has refused them. Never another person's.
  */
 creditRoutes.get('/caps', billingMember, async (c) => {
   const { orgId, userId } = c.get('principal');
@@ -163,12 +171,14 @@ creditRoutes.get('/caps', billingMember, async (c) => {
   const wallet = await store.findWallet('org', orgId);
   const all = wallet === undefined ? [] : await store.listCaps(wallet.id);
   const repo = c.req.query('repo');
+  const refused = wallet === undefined ? new Set<string>() : await capRefusalsOf(c.env.D1, wallet.id, userId);
   const caps = (await isBillingAdmin(c))
     ? all
     : all.filter((cap) => {
         if (cap.userId !== null) return cap.userId === userId;
         if (cap.repoId !== null) return repo === undefined || cap.repoId === repo;
-        return cap.spentMicro >= (cap.monthlyLimitMicro ?? 0);
+        const limit = cap.monthlyLimitMicro ?? 0;
+        return cap.spentMicro >= limit || refused.has(refusedScope(userId, limit));
       });
   return c.json({
     caps: caps.map((cap) => ({ userId: cap.userId, repoId: cap.repoId, monthlyLimitMicro: cap.monthlyLimitMicro, spentMicro: cap.spentMicro })),
