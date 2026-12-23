@@ -27,11 +27,13 @@ export async function checkDomainRecord(domain: string, token: string, fetchImpl
       signal: AbortSignal.timeout(DNS_TIMEOUT_MS),
     });
     if (!response.ok) return 'unknown';
-    const body = (await response.json()) as { Status?: unknown; Answer?: { type?: unknown; data?: unknown }[] };
+    const body = (await response.json()) as { Status?: unknown; TC?: unknown; Answer?: { type?: unknown; data?: unknown }[] };
     if (body.Status === NXDOMAIN) return 'missing';
     if (body.Status !== NOERROR) return 'unknown';
     const found = (body.Answer ?? []).some((answer) => answer.type === TXT && txtValue(answer.data) === value);
-    return found ? 'present' : 'missing';
+    if (found) return 'present';
+    // A truncated answer may have left the record out.
+    return body.TC === true ? 'unknown' : 'missing';
   } catch {
     // A timeout, a network failure or a body that is not the answer's shape says nothing about the record.
     return 'unknown';
@@ -74,11 +76,16 @@ export interface DomainClaim {
   readonly token: string;
 }
 
-/** Records that DNS no longer holds the claim's record. Matched on the token, so a claim made anew is left alone. */
-export function unprove(db: D1Database, claim: DomainClaim, now: number): D1PreparedStatement {
-  return db
-    .prepare('UPDATE sso_domains SET verified_at = NULL, checked_at = ?4 WHERE organization_id = ?1 AND domain = ?2 AND token = ?3')
-    .bind(claim.organization_id, claim.domain, claim.token, now);
+/**
+ * Records that DNS no longer holds the claim's record. Matched on the token, so a claim made anew is left alone. With
+ * `seen`, the `checked_at` read before DNS was asked, a claim proved or checked since then is left alone too.
+ */
+export function unprove(db: D1Database, claim: DomainClaim, now: number, seen?: number | null): D1PreparedStatement {
+  const update = 'UPDATE sso_domains SET verified_at = NULL, checked_at = ?4 WHERE organization_id = ?1 AND domain = ?2 AND token = ?3';
+  const values = [claim.organization_id, claim.domain, claim.token, now] as const;
+  return seen === undefined
+    ? db.prepare(update).bind(...values)
+    : db.prepare(`${update} AND (checked_at IS NULL OR checked_at <= ?5)`).bind(...values, seen);
 }
 
 /** True while the proof holds. Re-checks DNS when checked_at is older than 24 hours. */
@@ -93,7 +100,7 @@ export async function stillProved(db: D1Database, orgId: string, domain: string,
   if (claim === null) return false;
   if (claim.checked_at !== null && now - claim.checked_at <= RECHECK_AFTER_MS) return true;
   const state = await checkDomainRecord(claim.domain, claim.token, fetchImpl);
-  if (state === 'missing') await unprove(db, claim, now).run();
+  if (state === 'missing') await unprove(db, claim, now, claim.checked_at).run();
   if (state === 'present') {
     await db
       .prepare('UPDATE sso_domains SET checked_at = ?4 WHERE organization_id = ?1 AND domain = ?2 AND token = ?3')

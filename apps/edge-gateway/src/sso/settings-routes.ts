@@ -6,6 +6,7 @@ import { accountFor } from '../billing/credit-routes';
 import { findTeam, hasTeam } from '../billing/credit-checkout';
 import { base64url, randomBytes } from '../crypto';
 import { isUniqueViolation, readJson } from '../http';
+import { tooManyRequests } from '../rate-limit';
 import { publicAppUrl } from '../routes/signup';
 import { challengeRecord, checkDomainRecord, claimableDomain, unprove, type DomainClaim } from './domain-proof';
 
@@ -15,6 +16,10 @@ import { challengeRecord, checkDomainRecord, claimableDomain, unprove, type Doma
  * one, gets the answer an organization that does not exist gets.
  */
 export const ssoSettingsRoutes = new Hono<AppEnv>();
+
+/** Each claim can be verified, and each verification asks DNS up to twice. */
+const MAX_DOMAINS = 20;
+const VERIFIES_PER_MINUTE = 10;
 
 const member = accountFor(true, (c) => c.req.param('orgId') ?? '');
 
@@ -51,6 +56,10 @@ ssoSettingsRoutes.get('/orgs/:orgId', member, shared, async (c) => {
       .bind(orgId, userId)
       .first()) !== null;
   if (role !== 'owner') return c.json({ enabled: active && connection?.enabled === 1, linked });
+  // The provider posts codes to the callback, so it is never built from the origin a request happened to use.
+  if ((c.env.PUBLIC_APP_URL ?? '').trim() === '') {
+    return c.json({ error: { code: 'UNCONFIGURED', message: 'single sign-on is not configured on this server' } }, 503);
+  }
 
   const domains = await db
     .prepare('SELECT domain, token, verified_at FROM sso_domains WHERE organization_id = ?1 ORDER BY domain')
@@ -58,7 +67,7 @@ ssoSettingsRoutes.get('/orgs/:orgId', member, shared, async (c) => {
     .all<{ domain: string; token: string; verified_at: number | null }>();
   const removed = await db
     .prepare(
-      `SELECT u.id AS userId, u.username FROM sso_identities i JOIN users u ON u.id = i.user_id
+      `SELECT i.user_id AS userId, u.username FROM sso_identities i LEFT JOIN users u ON u.id = i.user_id
         WHERE i.organization_id = ?1 AND i.removed_at IS NOT NULL ORDER BY i.removed_at`,
     )
     .bind(orgId)
@@ -94,15 +103,20 @@ ssoSettingsRoutes.post('/orgs/:orgId/domains', member, shared, requireOwner, req
     throw new GalelightError('INVALID_REQUEST', 'domain must be one your organization owns, such as example.com: public mail domains cannot be claimed');
   }
   const added = await c.env.D1.prepare(
-    `INSERT INTO sso_domains (organization_id, domain, token, created_at) VALUES (?1, ?2, ?3, ?4)
+    `INSERT INTO sso_domains (organization_id, domain, token, created_at)
+     SELECT ?1, ?2, ?3, ?4
+      WHERE (SELECT count(*) FROM sso_domains WHERE organization_id = ?1) < ?5
+         OR EXISTS (SELECT 1 FROM sso_domains WHERE organization_id = ?1 AND domain = ?2)
        ON CONFLICT (organization_id, domain) DO NOTHING`,
   )
-    .bind(orgId, domain, base64url(randomBytes(32)), Date.now())
+    .bind(orgId, domain, base64url(randomBytes(32)), Date.now(), MAX_DOMAINS)
     .run();
   const row = await c.env.D1.prepare('SELECT token, verified_at FROM sso_domains WHERE organization_id = ?1 AND domain = ?2')
     .bind(orgId, domain)
     .first<{ token: string; verified_at: number | null }>();
-  if (row === null) throw new GalelightError('CONFLICT', 'the domain was removed while it was being added: try again');
+  if (row === null) {
+    throw new GalelightError('CONFLICT', `an organization can hold ${MAX_DOMAINS} domains: remove one before adding another`);
+  }
   return c.json(
     { domain, verified: row.verified_at !== null, record: challengeRecord(domain, row.token) },
     added.meta.changes > 0 ? 201 : 200,
@@ -115,6 +129,10 @@ ssoSettingsRoutes.post('/orgs/:orgId/domains', member, shared, requireOwner, req
  */
 ssoSettingsRoutes.post('/orgs/:orgId/domains/:domain/verify', member, shared, requireOwner, requireTeam, async (c) => {
   const { orgId } = c.get('principal');
+  const counter = c.env.KV_ENTRIES.getByName(`gateway:sso-verify:${orgId}`);
+  if ((await counter.increment(1, 60_000)) > VERIFIES_PER_MINUTE) {
+    return tooManyRequests(c, 'Too many domain checks. Wait a minute and try again.', await counter.remainingMs());
+  }
   const db = c.env.D1;
   const claim = await db
     .prepare('SELECT organization_id, domain, token FROM sso_domains WHERE organization_id = ?1 AND domain = ?2')

@@ -7,7 +7,8 @@ CREATE TABLE `sso_domains` (
 	`verified_at` integer,
 	`checked_at` integer,
 	`created_at` integer NOT NULL,
-	CONSTRAINT `sso_domains_organization_id_domain_pk` PRIMARY KEY(`organization_id`,`domain`)
+	CONSTRAINT `sso_domains_organization_id_domain_pk` PRIMARY KEY(`organization_id`,`domain`),
+	CONSTRAINT `sso_domains_domain_check` CHECK (`domain` = lower(`domain`))
 );
 --> statement-breakpoint
 CREATE UNIQUE INDEX `sso_domains_verified_uidx` ON `sso_domains` (`domain`) WHERE `verified_at` is not null;

@@ -349,4 +349,133 @@ describe('proving a domain', () => {
     expect(await testEnv.D1.prepare('SELECT session_id FROM sso_sessions WHERE session_id = ?1').bind(sessionId).first()).not.toBeNull();
     expect(await domainRow(orgId, domain)).toBeNull();
   });
+
+  it('proves a domain only for the organization that proved it', async () => {
+    const { domain } = await provedDomain();
+    const other = await sharedOrg({ team: true });
+    expect(await stillProved(testEnv.D1, other.orgId, domain, fetch, Date.now())).toBe(false);
+    // Their own record is published too: it is the claim that was never verified.
+    stubDns((await addDomain(other.orgId, other.owner, domain)).value);
+    expect(await stillProved(testEnv.D1, other.orgId, domain, fetch, Date.now())).toBe(false);
+  });
+
+  it('gives a domain to one of two organizations that verify at once', async () => {
+    const first = await sharedOrg({ team: true });
+    const second = await sharedOrg({ team: true });
+    const domain = freshDomain();
+    const values = [(await addDomain(first.orgId, first.owner, domain)).value, (await addDomain(second.orgId, second.owner, domain)).value];
+    // Both records are published, and DNS answers neither request until both have asked.
+    let asked = 0;
+    let release!: () => void;
+    const both = new Promise<void>((resolve) => (release = resolve));
+    vi.stubGlobal('fetch', (async () => {
+      if (++asked === 2) release();
+      await both;
+      return Response.json({ Status: 0, Answer: values.map((data) => ({ type: 16, data: `"${data}"` })) });
+    }) as typeof fetch);
+    const responses = await Promise.all([verify(first.orgId, first.owner, domain), verify(second.orgId, second.owner, domain)]);
+    expect(responses.map((response) => response.status).sort()).toEqual([200, 409]);
+    const rows = await testEnv.D1.prepare('SELECT count(*) AS n FROM sso_domains WHERE domain = ?1 AND verified_at IS NOT NULL')
+      .bind(domain)
+      .first<{ n: number }>();
+    expect(rows?.n).toBe(1);
+  });
+
+  it('deletes only the claim of the organization that asks', async () => {
+    const holder = await provedDomain();
+    const other = await sharedOrg({ team: true });
+    await addDomain(other.orgId, other.owner, holder.domain);
+    expect((await other.owner.del(`/api/sso/orgs/${other.orgId}/domains/${holder.domain}`)).status).toBe(204);
+    expect((await domainRow(holder.orgId, holder.domain))?.verified_at).toBeGreaterThan(0);
+  });
+
+  it('notes when an old proof was last seen', async () => {
+    const { orgId, domain, record } = await provedDomain();
+    const before = await domainRow(orgId, domain);
+    stubDns(record.value);
+    const later = Date.now() + 2 * DAY;
+    expect(await stillProved(testEnv.D1, orgId, domain, fetch, later)).toBe(true);
+    expect(await domainRow(orgId, domain)).toEqual({ ...before, checked_at: later });
+  });
+
+  it('holds at most 20 domains for an organization', async () => {
+    const { orgId, owner } = await sharedOrg({ team: true });
+    await testEnv.D1.batch(
+      Array.from({ length: 19 }, (_, i) =>
+        testEnv.D1.prepare("INSERT INTO sso_domains (organization_id, domain, token, created_at) VALUES (?1, ?2, 't', 1)").bind(orgId, `n${i}.com`),
+      ),
+    );
+    const last = freshDomain();
+    await addDomain(orgId, owner, last);
+    const over = await owner.post(`/api/sso/orgs/${orgId}/domains`, { domain: freshDomain() });
+    expect(over.status).toBe(409);
+    expect(await over.json()).toMatchObject({ error: { code: 'CONFLICT', message: expect.stringContaining('20') } });
+    expect((await owner.post(`/api/sso/orgs/${orgId}/domains`, { domain: last })).status).toBe(200);
+    const rows = await testEnv.D1.prepare('SELECT count(*) AS n FROM sso_domains WHERE organization_id = ?1').bind(orgId).first<{ n: number }>();
+    expect(rows?.n).toBe(20);
+  });
+
+  it('allows 10 verifications a minute for an organization', async () => {
+    const { orgId, owner } = await sharedOrg({ team: true });
+    const domain = freshDomain();
+    await addDomain(orgId, owner, domain);
+    const asked = stubDns({ status: 3 });
+    for (let i = 0; i < 10; i += 1) expect((await verify(orgId, owner, domain)).status).toBe(409);
+    const over = await verify(orgId, owner, domain);
+    expect(over.status).toBe(429);
+    expect(Number(over.headers.get('retry-after'))).toBeGreaterThan(0);
+    expect(asked).toHaveLength(10);
+    // Another organization has its own allowance.
+    const other = await sharedOrg({ team: true });
+    await addDomain(other.orgId, other.owner, domain);
+    expect((await verify(other.orgId, other.owner, domain)).status).toBe(409);
+  });
+
+  it('gives no callback without the web app origin', async () => {
+    const { orgId, owner } = await sharedOrg({ team: true });
+    for (const PUBLIC_APP_URL of ['', ' ', undefined]) {
+      const response = await app.request(`/api/sso/orgs/${orgId}`, { headers: { cookie: owner.cookie } }, httpEnv({ PUBLIC_APP_URL }));
+      expect(response.status).toBe(503);
+      expect(await response.json()).toMatchObject({ error: { code: 'UNCONFIGURED' } });
+    }
+  });
+
+  it('does not read a truncated answer as a missing record', async () => {
+    const reply = (body: unknown) => (async () => Response.json(body)) as unknown as typeof fetch;
+    expect(await checkDomainRecord('acme.com', 'tok', reply({ Status: 0, TC: true }))).toBe('unknown');
+    expect(await checkDomainRecord('acme.com', 'tok', reply({ Status: 0, TC: true, Answer: [{ type: 16, data: '"x"' }] }))).toBe('unknown');
+    const found = { type: 16, data: '"galelight-domain-verification=tok"' };
+    expect(await checkDomainRecord('acme.com', 'tok', reply({ Status: 0, TC: true, Answer: [found] }))).toBe('present');
+  });
+
+  it('does not undo a proof made while it was looking', async () => {
+    const { orgId, domain } = await provedDomain();
+    const later = Date.now() + 2 * DAY;
+    const newer = later + 1;
+    const dns = (async () => {
+      await testEnv.D1.prepare('UPDATE sso_domains SET verified_at = ?3, checked_at = ?3 WHERE organization_id = ?1 AND domain = ?2')
+        .bind(orgId, domain, newer)
+        .run();
+      return Response.json({ Status: 3 });
+    }) as typeof fetch;
+    await stillProved(testEnv.D1, orgId, domain, dns, later);
+    expect(await domainRow(orgId, domain)).toMatchObject({ verified_at: newer, checked_at: newer });
+  });
+
+  it('stores a domain only in lower case', async () => {
+    const { orgId } = await sharedOrg({ team: true });
+    const insert = testEnv.D1.prepare("INSERT INTO sso_domains (organization_id, domain, token, created_at) VALUES (?1, 'Acme.com', 't', 1)").bind(orgId);
+    await expect(insert.run()).rejects.toThrow(/CHECK constraint failed/);
+  });
+
+  it('lists a removed identity whose account is gone', async () => {
+    const { orgId, owner } = await sharedOrg({ team: true });
+    await testEnv.D1.prepare(
+      `INSERT INTO sso_identities (organization_id, issuer, subject, user_id, linked_by, removed_at, created_at)
+       VALUES (?1, 'https://idp.example.com', 's', 'usr-gone', 'jit', 2, 1)`,
+    )
+      .bind(orgId)
+      .run();
+    expect(await (await owner.get(`/api/sso/orgs/${orgId}`)).json()).toMatchObject({ removed: [{ userId: 'usr-gone', username: null }] });
+  });
 });
