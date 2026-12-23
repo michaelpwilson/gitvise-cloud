@@ -336,8 +336,8 @@ function githubContainerEnv(env: GatewayEnv): GitHubContainerEnv {
 
 /**
  * The Stripe settings apps/api needs to start a Pro trial Checkout session. apps/api reports billing as not
- * configured when these are absent, so unset or blank values are left out entirely. The trial's webhook
- * (intent=pro_trial) is handled by this gateway, so the trial completes end to end.
+ * configured when these are absent, so unset or blank values are left out entirely. apps/api starts no trial on the
+ * hosted service (the route answers 410): this gateway's webhook handles none.
  */
 function stripeContainerEnv(env: GatewayEnv): Pick<ApiContainerEnv, 'STRIPE_SECRET_KEY' | 'STRIPE_PRICE_PRO' | 'BILLING_RETURN_URL'> {
   const present = (value: string | undefined): string | undefined => (value === undefined || value.trim() === '' ? undefined : value.trim());

@@ -155,6 +155,19 @@ describe('the model and instructions saved for a teammate', () => {
     expect(workers[0]?.request.temperature).toBe(0.3);
   });
 
+  it('holds an organization nobody has paid a plan for to the Free models, whatever its plan column says', async () => {
+    const flagship = '@cf/nvidia/nemotron-3-120b-a12b';
+    const paid = await workspace();
+    const unpaid = await workspace();
+    await testEnv.D1.prepare("UPDATE organizations SET plan = 'enterprise', subscription_status = NULL WHERE id = ?1").bind(unpaid).run();
+    await saveAgent(paid, 'devon', flagship);
+    await saveAgent(unpaid, 'devon', flagship);
+    const { metered } = harness();
+
+    expect(await text(await metered.open(call('devon'), { orgId: paid, userId: 'u' }))).toBe(flagship);
+    expect(await text(await metered.open(call('devon'), { orgId: unpaid, userId: 'u' }))).not.toBe(flagship);
+  });
+
   it('leaves a call made for nobody on the tier’s model', async () => {
     const { metered, tierCalls } = harness();
     expect(await text(await metered.open(call(), { orgId: await workspace(), userId: 'u' }))).toBe('tier');
