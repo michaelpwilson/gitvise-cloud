@@ -8,14 +8,42 @@ import { stripeAccess, type StripeAccess } from './stripe-access';
 import { createUsageCreditsStore } from './usage-credits';
 
 /**
- * Buying Galelight Usage Credits and Team seats. Mounted under `/api/billing`, behind `requirePrincipal`: the
- * organization is always the caller's own, from their credential.
+ * Buying Galelight Usage Credits and Team seats. Mounted under `/api/billing`, behind `requirePrincipal`. The
+ * organization is the caller's own, from their credential, unless `?org=` names another the person runs (see
+ * `billingAccount`).
  *
  * Only an owner or an admin of the organization may buy, since it changes what the organization pays. Every route
  * fails closed with "billing is not configured" when the Stripe key is absent, and refuses a live key on a deployment
  * that has not said it takes real money.
  */
 export const creditRoutes = new Hono<AppEnv>();
+
+/**
+ * Which organization a billing request is about: the one of the caller's credential, or the one `?org=` names.
+ *
+ * The id from the browser is never trusted. For another organization, the signed-in person's role in it is read from
+ * the database. An owner or admin acts on it. A member is told to ask one. Anyone else, and an API key (it belongs to
+ * one organization), gets the answer an organization that does not exist gets. After this, `principal.orgId` is the
+ * organization the request is about.
+ */
+export const billingAccount: MiddlewareHandler<AppEnv> = async (c, next) => {
+  const principal = c.get('principal');
+  const asked = c.req.query('org');
+  if (asked === undefined || asked === principal.orgId) return next();
+  const row =
+    principal.via === 'session'
+      ? await c.env.D1.prepare('SELECT role FROM organization_members WHERE organization_id = ?1 AND user_id = ?2')
+          .bind(asked, principal.userId)
+          .first<{ role: string }>()
+      : null;
+  if (row === null) return c.json({ error: { code: 'NOT_FOUND', message: 'no such organization' } }, 404);
+  if (row.role !== 'owner' && row.role !== 'admin') {
+    return c.json({ error: { code: 'FORBIDDEN', message: 'ask an owner or admin of the organization' } }, 403);
+  }
+  c.set('principal', { ...principal, orgId: asked });
+  c.set('otherOrgBilling', true);
+  return next();
+};
 
 /**
  * Owners and admins. The gateway's session knows two roles, `owner` and `member`, so an admin is looked up on the
@@ -29,6 +57,8 @@ export const requireBillingAdmin: MiddlewareHandler<AppEnv> = async (c, next) =>
 };
 
 export async function isBillingAdmin(c: Context<AppEnv>): Promise<boolean> {
+  // `billingAccount` lets only an owner or admin of another organization through. The session's role is not theirs there.
+  if (c.get('otherOrgBilling') === true) return true;
   const principal = c.get('principal');
   if (principal.role === 'owner') return true;
   const row = await c.env.D1.prepare('SELECT role FROM users WHERE id = ?1 AND org_id = ?2')
@@ -46,7 +76,7 @@ function stripeOrRefusal(c: Context<AppEnv>): ReadyStripe | Response {
   return c.json({ error: { code: access.code, message: access.message } }, 503);
 }
 
-creditRoutes.post('/topup', requireBillingAdmin, async (c) => {
+creditRoutes.post('/topup', billingAccount, requireBillingAdmin, async (c) => {
   const { orgId, userId } = c.get('principal');
   const body = await readJson<{ amountUsd?: unknown }>(c.req.raw);
   const stripe = stripeOrRefusal(c);
@@ -59,11 +89,12 @@ creditRoutes.post('/topup', requireBillingAdmin, async (c) => {
     userId,
     amountUsd: body.amountUsd,
     now: Date.now(),
+    returnOrg: c.get('otherOrgBilling') === true ? orgId : undefined,
   });
   return c.json(started, 201);
 });
 
-creditRoutes.post('/team', requireBillingAdmin, async (c) => {
+creditRoutes.post('/team', billingAccount, requireBillingAdmin, async (c) => {
   const { orgId, userId } = c.get('principal');
   const body = await readJson<{ seats?: unknown }>(c.req.raw);
   const stripe = stripeOrRefusal(c);
@@ -75,11 +106,12 @@ creditRoutes.post('/team', requireBillingAdmin, async (c) => {
     userId,
     seats: body.seats,
     seatPriceId: c.env.STRIPE_PRICE_TEAM_SEAT,
+    returnOrg: c.get('otherOrgBilling') === true ? orgId : undefined,
   });
   return c.json(started, 201);
 });
 
-creditRoutes.post('/seats', requireBillingAdmin, async (c) => {
+creditRoutes.post('/seats', billingAccount, requireBillingAdmin, async (c) => {
   const { orgId } = c.get('principal');
   const body = await readJson<{ seats?: unknown }>(c.req.raw);
   const stripe = stripeOrRefusal(c);
@@ -87,11 +119,12 @@ creditRoutes.post('/seats', requireBillingAdmin, async (c) => {
   return c.json(await changeTeamSeats({ db: c.env.D1, stripe, orgId, seats: body.seats }));
 });
 
-creditRoutes.post('/portal', requireBillingAdmin, async (c) => {
+creditRoutes.post('/portal', billingAccount, requireBillingAdmin, async (c) => {
   const { orgId } = c.get('principal');
   const stripe = stripeOrRefusal(c);
   if (stripe instanceof Response) return stripe;
-  return c.json(await startPortal({ db: c.env.D1, stripe, orgId }), 201);
+  const returnOrg = c.get('otherOrgBilling') === true ? orgId : undefined;
+  return c.json(await startPortal({ db: c.env.D1, stripe, orgId, returnOrg }), 201);
 });
 
 /** A limit is whole micro-USD, from $0 to $1,000,000 a month. */
@@ -108,7 +141,7 @@ function capIdOf(value: unknown, label: string): string | null {
  * The monthly spend limits in force, each with what has been spent and held against it this UTC month. Any member
  * may read them: a member who is refused for a cap is told which one.
  */
-creditRoutes.get('/caps', async (c) => {
+creditRoutes.get('/caps', billingAccount, async (c) => {
   const { orgId } = c.get('principal');
   const store = createUsageCreditsStore(c.env.D1);
   const wallet = await store.findWallet('org', orgId);
@@ -122,7 +155,7 @@ creditRoutes.get('/caps', async (c) => {
  * Sets, changes or (with `monthlyLimitMicro: null`) removes a limit: for the whole organization when neither a
  * member nor a repository is named, or for a member, a repository, or a member in a repository.
  */
-creditRoutes.put('/caps', requireBillingAdmin, async (c) => {
+creditRoutes.put('/caps', billingAccount, requireBillingAdmin, async (c) => {
   const { orgId } = c.get('principal');
   const body = await readJson<{ userId?: unknown; repoId?: unknown; monthlyLimitMicro?: unknown }>(c.req.raw);
   const userId = capIdOf(body.userId, 'userId');
@@ -132,7 +165,12 @@ creditRoutes.put('/caps', requireBillingAdmin, async (c) => {
     throw new GalelightError('INVALID_REQUEST', 'monthlyLimitMicro must be whole micro-dollars from 0 to 1,000,000,000,000, or null to remove the limit');
   }
   if (userId !== null) {
-    const member = await c.env.D1.prepare('SELECT id FROM users WHERE id = ?1 AND org_id = ?2').bind(userId, orgId).first();
+    const member = await c.env.D1.prepare(
+      `SELECT id FROM users u WHERE u.id = ?1
+          AND (u.org_id = ?2 OR EXISTS (SELECT 1 FROM organization_members m WHERE m.organization_id = ?2 AND m.user_id = u.id))`,
+    )
+      .bind(userId, orgId)
+      .first();
     if (member === null) throw new GalelightError('INVALID_REQUEST', 'userId is not a member of this organization');
   }
   const store = createUsageCreditsStore(c.env.D1);
@@ -142,7 +180,7 @@ creditRoutes.put('/caps', requireBillingAdmin, async (c) => {
 });
 
 /** The ledger, newest first. A member sees their own rows; an owner or admin sees every row. */
-creditRoutes.get('/ledger', async (c) => {
+creditRoutes.get('/ledger', billingAccount, async (c) => {
   const { orgId, userId } = c.get('principal');
   const store = createUsageCreditsStore(c.env.D1);
   const wallet = await store.findWallet('org', orgId);
@@ -174,7 +212,7 @@ creditRoutes.get('/ledger', async (c) => {
 });
 
 /** This UTC month's charges by kind, repository and member, with CI time. A member sees only their own charges. */
-creditRoutes.get('/usage', async (c) => {
+creditRoutes.get('/usage', billingAccount, async (c) => {
   const { orgId, userId } = c.get('principal');
   const store = createUsageCreditsStore(c.env.D1);
   const wallet = await store.findWallet('org', orgId);

@@ -23,7 +23,7 @@ import { UsageCreditsRefusal } from '@galelight/usage-credits';
 import { markStripeEvent, hasSeenStripeEvent } from './billing/ledger';
 import { verifyStripeSignature, type StripeEvent } from './billing/stripe';
 import { applyUsageCreditsEvent, USAGE_CREDITS_STRIPE_EVENTS } from './billing/credit-events';
-import { creditRoutes } from './billing/credit-routes';
+import { billingAccount, creditRoutes } from './billing/credit-routes';
 import { retirePenceBalances } from './billing/pence-retirement';
 import { billingStatus } from './billing/credit-status';
 import { liveModeAllowed, stripeWebhookSecret, BILLING_NOT_CONFIGURED, LIVE_MODE_REFUSED } from './billing/stripe-access';
@@ -452,7 +452,7 @@ app.post('/api/webhooks/stripe', async (c) => {
   return c.json({ received: true, handled: true });
 });
 
-app.get('/api/billing/status', async (c) => {
+app.get('/api/billing/status', billingAccount, async (c) => {
   const { orgId } = c.get('principal');
   return c.json(await billingStatus(c.env.D1, orgId, usageCreditsEnforced(c.env), Date.now()));
 });

@@ -41,11 +41,13 @@ function sessionOf(object: StripeObject): CheckoutStarted {
   return { sessionId, url };
 }
 
-function returnUrls(stripe: ReadyStripe, outcome: string): Params {
+/** `returnOrg` is set when the payment is not for the payer's own organization, so they return to its billing page. */
+function returnUrls(stripe: ReadyStripe, outcome: string, returnOrg: string | undefined): Params {
   const base = stripe.returnUrl.replace(/\/+$/, '');
+  const org = returnOrg === undefined ? '' : `&org=${encodeURIComponent(returnOrg)}`;
   return [
-    ['success_url', `${base}/settings/billing?billing=${outcome}`],
-    ['cancel_url', `${base}/settings/billing?billing=cancelled`],
+    ['success_url', `${base}/settings/billing?billing=${outcome}${org}`],
+    ['cancel_url', `${base}/settings/billing?billing=cancelled${org}`],
   ];
 }
 
@@ -58,11 +60,13 @@ export interface TopUpInput {
   /** Whole dollars, as the caller sent it. Checked here: the server enforces the $5 minimum. */
   readonly amountUsd: unknown;
   readonly now: number;
+  readonly returnOrg?: string | undefined;
 }
 
 /**
  * Starts a top-up. The order row is the record the webhook checks the payment against: the wallet is the caller's
- * organization's, taken from their credential, never from the request body.
+ * organization's, taken from their credential, never from the request body. For another organization, `billingAccount`
+ * has checked in the database that they are its owner or admin.
  */
 export async function startTopUp(input: TopUpInput): Promise<CheckoutStarted & { readonly orderId: string; readonly amountMicro: number }> {
   let amountMicro: number;
@@ -84,7 +88,7 @@ export async function startTopUp(input: TopUpInput): Promise<CheckoutStarted & {
   const customer = await stripeCustomerOf(input.db, input.orgId);
   const params: Params = [
     ['mode', 'payment'],
-    ...returnUrls(input.stripe, 'topup'),
+    ...returnUrls(input.stripe, 'topup', input.returnOrg),
     ['client_reference_id', orderId],
     ['line_items[0][quantity]', '1'],
     ['line_items[0][price_data][currency]', 'usd'],
@@ -159,6 +163,7 @@ export interface TeamCheckoutInput {
   readonly seats: unknown;
   /** A Stripe price id for one seat a month. Empty sends the $15 price inline. */
   readonly seatPriceId?: string | undefined;
+  readonly returnOrg?: string | undefined;
 }
 
 /**
@@ -191,7 +196,7 @@ export async function startTeamCheckout(input: TeamCheckoutInput): Promise<Check
         ];
   const params: Params = [
     ['mode', 'subscription'],
-    ...returnUrls(input.stripe, 'team'),
+    ...returnUrls(input.stripe, 'team', input.returnOrg),
     ['client_reference_id', input.orgId],
     ['line_items[0][quantity]', String(seats)],
     ...price,
@@ -242,7 +247,12 @@ export async function changeTeamSeats(input: {
 }
 
 /** A link to Stripe's customer portal, where the payer updates a card, sees invoices or cancels the Team. */
-export async function startPortal(input: { readonly db: D1Database; readonly stripe: ReadyStripe; readonly orgId: string }): Promise<{ readonly url: string }> {
+export async function startPortal(input: {
+  readonly db: D1Database;
+  readonly stripe: ReadyStripe;
+  readonly orgId: string;
+  readonly returnOrg?: string | undefined;
+}): Promise<{ readonly url: string }> {
   const customer = await stripeCustomerOf(input.db, input.orgId);
   if (customer === null) throw new GalelightError('INVALID_STATE', 'this organization has not paid for anything yet');
   const session = await stripeRequest(
@@ -251,7 +261,10 @@ export async function startPortal(input: { readonly db: D1Database; readonly str
     '/billing_portal/sessions',
     [
       ['customer', customer],
-      ['return_url', `${input.stripe.returnUrl.replace(/\/+$/, '')}/settings/billing`],
+      [
+        'return_url',
+        `${input.stripe.returnUrl.replace(/\/+$/, '')}/settings/billing${input.returnOrg === undefined ? '' : `?org=${encodeURIComponent(input.returnOrg)}`}`,
+      ],
     ],
     input.stripe.fetchImpl,
   );
