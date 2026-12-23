@@ -33,6 +33,7 @@ RUN apt-get update \
 
 ENV NODE_ENV=production \
     PORT=8080 \
+    PIP_BREAK_SYSTEM_PACKAGES=1 \
     GITVISE_WORKSPACE=/workspace \
     GITVISE_REPO=/var/gitvise/repo.git \
     GITVISE_NATIVE_ENGINE=/opt/gitvise/native/git-engine.linux-x64-gnu.node

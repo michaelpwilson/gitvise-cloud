@@ -58,8 +58,11 @@ function isDeniedEnv(key) {
 }
 
 const BASE_ENV = Object.freeze({
-  PATH: '/usr/local/bin:/usr/bin:/bin',
+  // ~/.local/bin last: it is where `pip install` puts pytest or flask, and nothing there replaces a system program.
+  PATH: '/usr/local/bin:/usr/bin:/bin:/home/node/.local/bin',
   HOME: '/home/node',
+  // Debian's pip otherwise refuses every install. The container is thrown away after the command.
+  PIP_BREAK_SYSTEM_PACKAGES: '1',
   LANG: 'C.UTF-8',
   LC_ALL: 'C.UTF-8',
   GIT_TERMINAL_PROMPT: '0',
