@@ -432,6 +432,19 @@ describe('a dead-lettered api job', () => {
     log.mockRestore();
   });
 
+  // A route apps/api did not serve answered 404 for weeks, and the log said only that each job had given up.
+  it('says so when apps/api did not record it, with what it answered', async () => {
+    const { env } = fakeJobQueue();
+    stubContainer(() => new Response('not found', { status: 404 }));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const body = job();
+
+    await dead(env, message(body, 1));
+
+    expect(log).toHaveBeenCalledWith({ event: 'api_job.dead_letter_not_recorded', queue: 'autopilot', jobName: 'tick', jobId: body.jobId, status: 404 });
+    log.mockRestore();
+  });
+
   it('comes from the dead-letter queue of the job queue, in production and staging', () => {
     expect(isApiJobsDeadLetterQueue('gitvise-api-jobs-dlq')).toBe(true);
     expect(isApiJobsDeadLetterQueue('gitvise-api-jobs-staging-dlq')).toBe(true);

@@ -154,6 +154,9 @@ export async function deliverDeadApiJobs(batch: MessageBatch<ApiJobMessage>, env
         failedReason: 'Delivery retries exhausted',
       });
       await response.body?.cancel();
+      if (!response.ok) {
+        console.error({ event: 'api_job.dead_letter_not_recorded', queue: job.queue, jobName: job.jobName, jobId: job.jobId, status: response.status });
+      }
       // A refusal of the message itself would be refused again.
       if (response.ok || response.status === 400) message.ack();
       else message.retry({ delaySeconds: MAX_RETRY_DELAY_SECONDS });
