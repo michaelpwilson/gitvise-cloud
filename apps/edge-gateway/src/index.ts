@@ -30,6 +30,7 @@ export { PreviewContainer } from './previews/preview-container';
 export { GitViseCheckSandbox } from './checks/check-sandbox';
 export { UserNotificationDO } from './realtime/user-notification.do';
 export { ChatRoomDO } from './realtime/chat-room.do';
+export { CollabDocumentDO, GitViseTestSandbox } from './way-back';
 
 export default {
   fetch: app.fetch,
