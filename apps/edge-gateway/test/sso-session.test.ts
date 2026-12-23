@@ -164,12 +164,10 @@ describe('what a single sign-on session may not change', () => {
   });
 
   it.each([
-    '/api/v1/user/%74okens',
     '/api//v1/user/tokens',
     '/api/v1/user/tokens/',
     '/API/V1/user/tokens',
     '/api/v1/user/tokens;x',
-    '/%61pi/keys',
     '/api/v1/repositories/a%2Fb/access',
     '/api/v1/repositories/a;b/access',
   ])('refuses %s', async (path) => {
@@ -177,6 +175,15 @@ describe('what a single sign-on session may not change', () => {
     forwarded.length = 0;
     const response = await send(sso, 'POST', path);
     expect([response.status, await code(response)]).toEqual([403, 'SSO_SESSION']);
+    expect(forwarded).toEqual([]);
+  });
+
+  // Such a path is refused for everyone, before the session is looked at.
+  it.each(['/api/v1/user/%74okens', '/%61pi/keys', '/api/v1/repositories/r1/%76isibility/'])('refuses %s as it is encoded', async (path) => {
+    const { sso } = await world();
+    forwarded.length = 0;
+    const response = await send(sso, 'POST', path);
+    expect([response.status, await code(response)]).toEqual([400, 'BAD_PATH']);
     expect(forwarded).toEqual([]);
   });
 
@@ -513,7 +520,6 @@ describe('making a repository public', () => {
 
   it.each([
     ['PATCH', '/api/v1/repositories/r1/visibility', '{"visibility":"public"}'],
-    ['PATCH', '/api/v1/repositories/r1/%76isibility/', '{"visibility":"public"}'],
     ['PATCH', '/api/v1/repositories/r1', '{"isPrivate":false}'],
     ['PATCH', '/API/V1/repositories/r1;x', '{"name":"n","isPrivate":false}'],
     ['PATCH', '/api/v1/repositories/r1', '\uFEFF {"is\\u0050rivate":false}'],
