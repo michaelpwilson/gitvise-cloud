@@ -42,7 +42,8 @@ export const API_CONTAINER_HEALTH_METRICS_URL = 'http://127.0.0.1:9464/metrics';
 /** Where the object keeps whether the running container was started with Usage Credits enforced. */
 const STARTED_ENFORCED = 'usage-credits-enforced';
 /** How long a destroyed container is given to be gone, and how often it is asked. */
-const GONE_WITHIN_MS = 30_000;
+// Well inside the 30 seconds `blockConcurrencyWhile` allows, so this error is the one that is seen.
+const GONE_WITHIN_MS = 10_000;
 const GONE_POLL_MS = 100;
 
 export class GitViseApiContainer extends Container<GatewayEnv> {

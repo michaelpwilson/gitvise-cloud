@@ -1,7 +1,7 @@
 import { MICRO_USD_PER_USD, type UsageCreditsStore } from '@galelight/usage-credits';
 import { RetryableWebhookError } from './errors';
 import { findTeam, firstItem, hasTeam } from './credit-checkout';
-import { recordSecondSubscription, secondSubscriptionEnded } from './payment-exceptions';
+import { noteSubscriptionEnded, recordSecondSubscription, secondSubscriptionEnded, subscriptionHasEnded } from './payment-exceptions';
 import { integerField, stringField, type StripeEvent, type StripeObject } from './stripe';
 
 /**
@@ -275,6 +275,7 @@ async function onTeamCheckout(event: StripeEvent, deps: CreditEventDeps, metadat
   const subscriptionId = stringField(session, 'subscription');
   if (orgId === '' || subscriptionId === undefined || stringField(session, 'client_reference_id') !== orgId) return 'ignored';
   if (!(await organizationExists(deps.db, orgId))) return 'ignored';
+  if (await subscriptionHasEnded(deps.db, orgId, subscriptionId)) return 'ignored';
   const seats = /^\d{1,5}$/.test(metadata['seats'] ?? '') ? Math.max(1, Number(metadata['seats'])) : 1;
   const paid = stringField(session, 'payment_status') !== 'unpaid';
   const existing = await findTeam(deps.db, orgId);
@@ -312,13 +313,17 @@ async function onSubscription(event: StripeEvent, deps: CreditEventDeps): Promis
     orgId = linked.org_id;
   }
   if (!(await organizationExists(deps.db, orgId))) return 'ignored';
+  if (event.type === 'customer.subscription.deleted' || stringField(subscription, 'status') === 'canceled') {
+    await noteSubscriptionEnded(deps.db, { orgId, subscriptionId, now: deps.now });
+  } else if (await subscriptionHasEnded(deps.db, orgId, subscriptionId)) {
+    return 'ignored';
+  }
   const existing = await findTeam(deps.db, orgId);
   // Another subscription's event must not rewrite the Team the organization has now.
   if (existing !== null && isSecondSubscription(existing, subscriptionId)) {
     const extraStatus = stringField(subscription, 'status') ?? '';
-    if (event.type === 'customer.subscription.deleted' || extraStatus === 'canceled') {
-      await secondSubscriptionEnded(deps.db, subscriptionId, deps.now);
-    } else if (['active', 'trialing', 'past_due'].includes(extraStatus)) {
+    // An ended one is deleted or `canceled`, and its record was closed above.
+    if (event.type !== 'customer.subscription.deleted' && ['active', 'trialing', 'past_due'].includes(extraStatus)) {
       const item = firstItem(subscription);
       const quantity = item === undefined ? undefined : integerField(item, 'quantity');
       await secondSubscription(deps, event, orgId, existing.stripe_subscription_id, subscriptionId, Math.max(1, quantity ?? 1));
@@ -388,6 +393,8 @@ async function upsertTeam(deps: CreditEventDeps, team: TeamWrite): Promise<void>
     )
     .bind(team.orgId, team.customerId, team.subscriptionId, team.status, team.seats, team.currentPeriodEnd, team.cancelAtPeriodEnd ? 1 : 0, team.eventCreated, deps.now)
     .run();
+  // The one that is the Team is nobody's second subscription.
+  await secondSubscriptionEnded(deps.db, team.subscriptionId, deps.now);
   await syncTeamFlags(deps.db, team.orgId, deps.now);
 }
 

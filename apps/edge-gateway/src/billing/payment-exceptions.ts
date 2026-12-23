@@ -24,10 +24,43 @@ export async function secondSubscriptionEnded(db: D1Database, subscriptionId: st
   await db.prepare('UPDATE credit_orders SET credited_at = ?2 WHERE id = ?1 AND credited_at IS NULL').bind(`${ID_PREFIX}${subscriptionId}`, now).run();
 }
 
+/** Whether someone is being charged twice now: the extra one is still open beside a Team that is being billed. */
 export async function hasSecondSubscription(db: D1Database, orgId: string): Promise<boolean> {
   const row = await db
-    .prepare(`SELECT id FROM credit_orders WHERE org_id = ?1 AND status = 'mismatch' AND credited_at IS NULL AND id LIKE ?2 LIMIT 1`)
+    .prepare(
+      `SELECT o.id FROM credit_orders o JOIN team_subscriptions t ON t.org_id = o.org_id
+        WHERE o.org_id = ?1 AND o.status = 'mismatch' AND o.credited_at IS NULL AND o.id LIKE ?2
+          AND o.provider_session_id <> t.stripe_subscription_id
+          AND t.status NOT IN ('canceled', 'incomplete_expired', 'incomplete')
+        LIMIT 1`,
+    )
     .bind(orgId, `${ID_PREFIX}%`)
+    .first();
+  return row !== null;
+}
+
+/**
+ * Stripe never revives a subscription it has ended, but it may deliver an older event for one afterwards. The end is
+ * noted, so such an event neither reopens a record nor brings the Team back. It is kept with the balance's notices,
+ * under its own kind, which owners are not shown.
+ */
+export const SUBSCRIPTION_ENDED = 'subscription_ended';
+
+export async function noteSubscriptionEnded(db: D1Database, input: { orgId: string; subscriptionId: string; now: number }): Promise<void> {
+  await secondSubscriptionEnded(db, input.subscriptionId, input.now);
+  const wallet = await createUsageCreditsStore(db).ensureWallet('org', input.orgId);
+  await db
+    .prepare(`INSERT INTO usage_notices (wallet_id, kind, scope_key, period_key, created_at) VALUES (?1, ?2, ?3, '', ?4) ON CONFLICT DO NOTHING`)
+    .bind(wallet.id, SUBSCRIPTION_ENDED, input.subscriptionId, input.now)
+    .run();
+}
+
+export async function subscriptionHasEnded(db: D1Database, orgId: string, subscriptionId: string): Promise<boolean> {
+  const wallet = await createUsageCreditsStore(db).findWallet('org', orgId);
+  if (wallet === undefined) return false;
+  const row = await db
+    .prepare('SELECT 1 FROM usage_notices WHERE wallet_id = ?1 AND kind = ?2 AND scope_key = ?3')
+    .bind(wallet.id, SUBSCRIPTION_ENDED, subscriptionId)
     .first();
   return row !== null;
 }

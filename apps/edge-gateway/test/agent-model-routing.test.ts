@@ -61,7 +61,7 @@ function answer(text: string): ReadableStream<InferenceEvent> {
   });
 }
 
-function harness(options: { fail?: string; reply?: () => Response; enforced?: boolean; charge?: boolean } = {}) {
+function harness(options: { fail?: string; reply?: () => Response; enforced?: boolean; charge?: boolean; db?: D1Database } = {}) {
   const workers: { model: string; request: InferenceRequest }[] = [];
   const outbound: { url: string; headers: Headers; body: string }[] = [];
   const recorded: string[] = [];
@@ -81,7 +81,7 @@ function harness(options: { fail?: string; reply?: () => Response; enforced?: bo
     credits: options.enforced === true && options.charge !== false ? new PromptCredits(createUsageCreditsStore(testEnv.D1)) : undefined,
     route: agentRouter({
       enforced: options.enforced === true,
-      db: testEnv.D1,
+      db: options.db ?? testEnv.D1,
       secretsKey: SECRETS_KEY,
       workersAi: (model, request) => {
         workers.push({ model, request });
@@ -206,8 +206,56 @@ describe('the model and instructions saved for a teammate', () => {
     expect(written.said).toBe(written.model);
   });
 
+  it('says it once in a reply, not again on the rounds that follow a tool call', async () => {
+    const orgId = await account('shared');
+    const { metered } = harness({ enforced: true, charge: false });
+    const round = async (said: string) =>
+      text(
+        await metered.open(
+          {
+            ...call('devon', { spoken: true }),
+            messages: [
+              { role: 'user', content: 'go' },
+              { role: 'assistant', content: said },
+              { role: 'tool', content: 'done', toolCallId: 'call-1' },
+            ],
+          },
+          { orgId, userId: 'u' },
+        ),
+      );
+    expect(await round('(said already) Looking.')).not.toContain('needs Usage Credits');
+    // A first round that only called a tool said nothing, so the next one still says it.
+    expect(await round('')).toContain('needs Usage Credits or a Team');
+  });
+
+  it.each([
+    ['a model that is no longer offered', '@cf/retired/model', /is not a model Galelight offers/],
+    ['their own endpoint when none is set up', 'byok:provider', /Your own model endpoint is not set up/],
+  ])('says the true reason for %s', async (_, saved, sentence) => {
+    const orgId = await account('shared', 'deposit');
+    await saveAgent(orgId, 'kenji', 'byok:provider');
+    // The table's check allows only today's catalog, so a model retired after it was saved is put in as it is read.
+    const db = new Proxy(testEnv.D1, {
+      get(target, property) {
+        if (property === 'prepare') {
+          return (sql: string) => target.prepare(sql.replace(/\bmodel_id,/, `'${saved}' AS model_id,`));
+        }
+        const value = Reflect.get(target, property) as unknown;
+        return typeof value === 'function' ? (value as (...args: unknown[]) => unknown).bind(target) : value;
+      },
+    });
+    const { metered } = harness({ enforced: true, charge: false, db });
+    const said = await text(await metered.open(call('kenji', { spoken: true }), { orgId, userId: 'u' }));
+    expect(said).toMatch(sentence);
+    expect(said).not.toContain('Usage Credits');
+  });
+
   it('holds an organization nobody has paid a plan for to the Free models while credits are not enforced', async () => {
     expect((await answered(await account('shared', 'deposit'), false)).model).not.toBe(FLAGSHIP);
+    // Neither paying nor a plan unlocks it while credits are not charged, so neither is offered.
+    const { said } = await answered(await account('shared'), false, true);
+    expect(said).toMatch(/^\(.*is not available on this account yet.*\)\n\n/);
+    expect(said).not.toContain('Usage Credits');
     const paid = await workspace();
     await saveAgent(paid, 'devon', FLAGSHIP);
     expect((await answered(paid, false)).model).toBe(FLAGSHIP);

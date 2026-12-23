@@ -26,12 +26,13 @@ vi.mock('@cloudflare/containers', () => ({
   },
 }));
 
-function fakeContext(stored: Map<string, unknown>, running: boolean) {
+function fakeContext(stored: Map<string, unknown>, running: boolean, stops = true) {
   let blocked: Promise<unknown> = Promise.resolve();
   const container = {
     running,
     async destroy() {
       log.push('destroy');
+      if (!stops) return;
       // The process takes a moment to go after the call returns.
       setTimeout(() => {
         log.push('gone');
@@ -76,6 +77,21 @@ describe('the API container when enforcement changes', () => {
   it('counts a container it has no record of as different', async () => {
     await ask(await containerWith(new Map(), undefined));
     expect(log).toEqual(['destroy', 'gone', 'started a container']);
+  });
+
+  it('gives up on a container that will not stop well inside the 30 seconds an object may stay blocked', async () => {
+    const { GitViseApiContainer } = await import('../src/api-container');
+    vi.useFakeTimers();
+    try {
+      const container = new GitViseApiContainer(fakeContext(new Map(), true, false) as never, { USAGE_CREDITS_ENFORCED: 'true' } as GatewayEnv);
+      let failure = '';
+      void ask(container).catch((error: Error) => (failure = error.message));
+      await vi.advanceTimersByTimeAsync(15_000);
+      expect(failure).toContain('did not stop');
+      expect(log).toEqual(['destroy']);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it('keeps the running one while the flag is what it started with', async () => {

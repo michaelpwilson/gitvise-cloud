@@ -15,6 +15,9 @@ import { createUsageCreditsStore } from '../billing/usage-credits';
 import type { InferencePrincipal, ModelAttempt, ModelRoute } from '../billing/metered-inference';
 import { providerStream } from './provider-inference';
 
+/** The catalog's placeholder for the workspace's own endpoint. */
+const OWN_ENDPOINT_MODEL = 'byok:provider';
+
 export interface AgentRouterOptions {
   readonly db: D1Database;
   /** `SECRETS_ENCRYPTION_KEY`: the key apps/api seals saved provider keys under. */
@@ -92,12 +95,17 @@ export function agentRouter(options: AgentRouterOptions) {
       };
     };
     const fallback = config.fallbackModelId;
-    // A saved model the account may not run is answered by a Free one. In a chat reply the person is told; a call that
-    // writes files or JSON is left as it is.
+    // A saved model that cannot be run is answered by another. A chat reply says so once; a call that writes files or
+    // JSON is left as it is.
     const saved = row === null ? undefined : row.model_id;
     const swapped = saved !== undefined && saved !== config.modelId && providerKeyModel(saved) === undefined;
-    const answering = (model: string): ModelAttempt =>
-      swapped && request.spoken === true ? told(attempt(model), `(${short(saved)} needs Usage Credits or a paid plan, so ${short(model)} answered.)\n\n`) : attempt(model);
+    let why: ((model: string) => string) | undefined;
+    if (swapped && request.spoken === true && !saidAlready(request.messages)) {
+      // What the account with everything would run: a saved model not even that runs is not offered at all.
+      const anyPlan = materializeAgentConfig(memberId, stored(row!), 'business', { providerKeys: [...sealed.keys()], byokConfigured: true });
+      why = (model) => `(${swapReason(saved, anyPlan.modelId === saved, options.enforced)}, so ${short(model)} answered.)\n\n`;
+    }
+    const answering = (model: string): ModelAttempt => (why === undefined ? attempt(model) : told(attempt(model), why(model)));
 
     return {
       request: {
@@ -115,6 +123,18 @@ export function agentRouter(options: AgentRouterOptions) {
 /** A model id without its vendor path, as a person would read it. */
 function short(model: string): string {
   return model.slice(model.lastIndexOf('/') + 1);
+}
+
+function swapReason(saved: string, offered: boolean, enforced: boolean): string {
+  if (!offered) return `${short(saved)} is not a model Galelight offers`;
+  if (saved === OWN_ENDPOINT_MODEL) return 'Your own model endpoint is not set up';
+  return enforced ? `${short(saved)} needs Usage Credits or a Team` : `${short(saved)} is not available on this account yet`;
+}
+
+/** Whether an earlier round of this reply has already said something, and so carried the sentence. */
+function saidAlready(messages: readonly InferenceMessage[]): boolean {
+  const asked = messages.map((message) => message.role).lastIndexOf('user');
+  return messages.slice(asked + 1).some((message) => message.role === 'assistant' && message.content.trim() !== '');
 }
 
 /** The same attempt, with the sentence ahead of the first words of the reply. Nothing is added to a failed one. */

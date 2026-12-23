@@ -11,7 +11,7 @@ import {
 } from '@galelight/usage-credits';
 import { countMembers, findTeam, hasTeam } from './credit-checkout';
 import { CAP_REFUSED } from './cap-refusals';
-import { hasSecondSubscription } from './payment-exceptions';
+import { hasSecondSubscription, SUBSCRIPTION_ENDED } from './payment-exceptions';
 import { findOrganization } from './ledger';
 import { createUsageCreditsStore } from './usage-credits';
 
@@ -98,7 +98,7 @@ export async function usageCreditsStatus(db: D1Database, orgId: string, teamActi
   }
   // Writes a notice the first time it is due, and never again for the same cap and month, or the same deposit.
   await store.raiseNotices(wallet.id);
-  const [ci, notices] = [await store.ciUsage(wallet.id), (await store.listNotices(wallet.id, 50)).filter((notice) => (notice.kind as string) !== CAP_REFUSED).slice(0, 10)];
+  const [ci, notices] = [await store.ciUsage(wallet.id), (await store.listNotices(wallet.id, 50)).filter((notice) => ![CAP_REFUSED, SUBSCRIPTION_ENDED].includes(notice.kind as string)).slice(0, 10)];
   return {
     name: USAGE_CREDITS_NAME,
     balanceMicro: wallet.balanceMicro,

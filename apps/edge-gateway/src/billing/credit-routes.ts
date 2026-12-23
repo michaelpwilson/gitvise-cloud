@@ -41,8 +41,9 @@ function accountFor(members: boolean): MiddlewareHandler<AppEnv> {
             .bind(asked, principal.userId)
             .first<{ role: string }>()
         : null;
-    if (other && row === null) return c.json({ error: { code: 'NOT_FOUND', message: 'no such organization' } }, 404);
-    // An API key belongs to one organization. Reading, it keeps the role it was made with.
+    // An API key belongs to one organization, so it never acts on another, whatever its maker may do there.
+    if (other && (principal.via !== 'session' || row === null)) return c.json({ error: { code: 'NOT_FOUND', message: 'no such organization' } }, 404);
+    // Reading, a key keeps the role it was made with.
     if (principal.via !== 'session') {
       if (!writes) return next();
       if (row === null) return c.json({ error: { code: 'FORBIDDEN', message: 'the person who made this key is no longer in the organization' } }, 403);

@@ -24,7 +24,10 @@ export class NotingCapRefusals extends UsageCreditsStore {
       return await super.reserveBalanceHold(input);
     } catch (error) {
       if (error instanceof UsageCreditsRefusal && error.code === 'SPEND_CAP_REACHED' && input.userId !== null && 'limitMicro' in error.details) {
-        await this.note(input.walletId, refusedScope(input.userId, error.details.limitMicro));
+        // Only the reading of the cap depends on the note: the refusal is answered whether or not it is written.
+        await this.note(input.walletId, refusedScope(input.userId, error.details.limitMicro)).catch((failure: unknown) => {
+          console.error(JSON.stringify({ event: 'usage_credits.cap_refusal_not_noted', walletId: input.walletId, error: String(failure) }));
+        });
       }
       throw error;
     }
