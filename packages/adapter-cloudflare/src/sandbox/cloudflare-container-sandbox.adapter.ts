@@ -13,11 +13,12 @@ import {
 import type { GitViseSandbox, StoredLease } from './sandbox-container';
 import { errorMessage, invalid, upstreamError } from '../shared/errors';
 import { isGitCommitHex } from '../shared/bytes';
+import { installArgv, offlineArgv, probeArgv, stagedManager, type StagedManager } from './install-argv';
 
 /** Environment keys a caller may never set. Mirrors the core denylist as a backstop. */
 const DENIED_ENV_KEYS: ReadonlySet<string> = new Set([
-  'LD_PRELOAD',
-  'LD_LIBRARY_PATH',
+  // With every `LD_*` name (see `assertEnv`): what the dynamic loader acts on before a program's first line.
+  'GLIBC_TUNABLES',
   'DYLD_INSERT_LIBRARIES',
   'DYLD_LIBRARY_PATH',
   'NODE_OPTIONS',
@@ -47,6 +48,62 @@ export interface SandboxArchiveRef {
 
 /** A run's request without its archive. The archive is passed separately, as a reference. */
 export type StagedExecRequest = Omit<SandboxExecRequest, 'archive'>;
+
+/**
+ * Packages to install before the command: from these URLs and nowhere else, after which the network is closed for good.
+ * The gateway checks every field before it gets here (`installOf` in the gateway's sandbox/registry-egress.ts).
+ */
+export interface SandboxInstall {
+  /** argv that downloads and lays out the packages with scripts off. */
+  readonly command: readonly string[];
+  /** argv that runs the packages' install scripts, after the network is closed. */
+  readonly rebuild?: readonly string[];
+  /** The only URLs that may be fetched while `command` runs. */
+  readonly urls: readonly string[];
+  /** Only `https://files.pythonhosted.org/packages/` is accepted. */
+  readonly prefixes: readonly string[];
+  /** For `command` and `rebuild` together. */
+  readonly timeoutMs: number;
+}
+
+/** Why the command did not run: the packages did not arrive, the network was not proven closed, or a script failed. */
+export type SandboxInstallFailure = 'download' | 'not_closed' | 'script';
+
+/**
+ * A run's result. With `installFailure`, the command did not run and the output is that of the step that failed.
+ * `installed` is set on a run that asked for an install and ran its command after it: without it, the caller cannot
+ * tell this answer from that of a gateway that dropped `install`.
+ */
+export type StagedExecResult = SandboxExecResult & {
+  readonly installFailure?: SandboxInstallFailure;
+  readonly installed?: true;
+};
+
+const PROBE_TIMEOUT_MS = 15_000;
+/**
+ * What an install's lease has on top of the install and the step, for starting the container, hydrating the commit and
+ * the probe. The step is still limited to its own `timeoutMs`, and starts with all of it.
+ */
+const SETUP_ALLOWANCE_MS = 180_000;
+
+/** `pip install --user` puts a package's programs here, which the agent's PATH does not have. */
+const PIP_PATH = '/home/node/.local/bin:/usr/local/bin:/usr/bin:/bin';
+
+/**
+ * What a manager's step and install scripts need in their environment. pnpm otherwise tries to download the version a
+ * project's `packageManager` names, with the network closed. yarn 1 otherwise refuses `yarn test` for `engines` the
+ * install ignored. A request's own value wins.
+ */
+const MANAGER_ENV: Readonly<Record<StagedManager, Readonly<Record<string, string>>>> = {
+  pnpm: { npm_config_manage_package_manager_versions: 'false' },
+  yarn: { YARN_IGNORE_ENGINES: 'true' },
+  pip: { PATH: PIP_PATH },
+};
+
+function envFor(request: StagedExecRequest, install: SandboxInstall | undefined): Readonly<Record<string, string>> {
+  const manager = install === undefined ? undefined : stagedManager(install.command);
+  return manager === undefined ? request.env : { ...MANAGER_ENV[manager], ...request.env };
+}
 
 /** Resolves a commit to the packfile holding its tree. Implemented by the gateway over D1. */
 export interface CommitSnapshotLocator {
@@ -108,7 +165,11 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
    * One command in a fresh sandbox against a commit. With `archive`, the stored archive is unpacked into the workspace
    * after the commit is hydrated and before the command starts. A missing or mismatched archive fails the run.
    */
-  async runStaged(request: StagedExecRequest, archive: SandboxArchiveRef | undefined): Promise<SandboxExecResult> {
+  async runStaged(
+    request: StagedExecRequest,
+    archive: SandboxArchiveRef | undefined,
+    install?: SandboxInstall,
+  ): Promise<StagedExecResult> {
     this.assertSpec(request.sandbox.image, request.sandbox.vcpus, request.sandbox.memoryMiB);
     this.assertArgv(request.command);
     this.assertEnv(request.env);
@@ -118,13 +179,14 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
         vcpus: request.sandbox.vcpus,
         memoryMiB: request.sandbox.memoryMiB,
         network: 'none',
-        timeoutMs: request.timeoutMs,
-        env: request.env,
+        timeoutMs: request.timeoutMs + (install === undefined ? 0 : install.timeoutMs + SETUP_ALLOWANCE_MS),
+        env: envFor(request, install),
         source: { repoId: request.repoId, commitHash: request.commitHash },
       },
       archive,
     );
     try {
+      if (install !== undefined) return await runAfterInstall(lease, install, request);
       return await lease.execute(request.command, request.timeoutMs, undefined, undefined);
     } finally {
       await lease.release();
@@ -153,17 +215,23 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
     const stub = this.stubFor(leaseId);
     const expiresAtMs = Date.now() + request.timeoutMs;
 
-    const configured = await stub.fetch('https://sandbox.internal/lease', {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        env: request.env ?? {},
-        expiresAtMs,
-        ...(source === undefined ? {} : { source }),
-      } satisfies Partial<StoredLease>),
-    });
-    if (!configured.ok) {
-      throw upstreamError(`sandbox ${leaseId} failed to start (${configured.status})`, new Error(await configured.text()));
+    try {
+      const configured = await stub.fetch('https://sandbox.internal/lease', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          env: request.env ?? {},
+          expiresAtMs,
+          ...(source === undefined ? {} : { source }),
+        } satisfies Partial<StoredLease>),
+      });
+      if (!configured.ok) {
+        throw upstreamError(`sandbox ${leaseId} failed to start (${configured.status})`, new Error(await configured.text()));
+      }
+    } catch (error) {
+      // The lease may be stored and the container half started. Nothing else would end it before it expires.
+      await new ContainerLease(this, leaseId, stub, source).release();
+      throw error;
     }
 
     const lease = new ContainerLease(this, leaseId, stub, source, archive);
@@ -263,7 +331,7 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
 
   private assertEnv(env: Readonly<Record<string, string>>): void {
     for (const key of Object.keys(env)) {
-      if (DENIED_ENV_KEYS.has(key)) throw invalid(`env.${key} cannot be set in a sandbox`);
+      if (key.startsWith('LD_') || DENIED_ENV_KEYS.has(key)) throw invalid(`env.${key} cannot be set in a sandbox`);
     }
   }
 }
@@ -299,6 +367,43 @@ class ContainerLease implements ContainerSandboxLease {
       () => undefined,
     );
     return this.releasing;
+  }
+
+  /**
+   * Runs argv in the workspace as it stands. A container that lost its disk is an error here, never restored: a
+   * restored workspace would have no packages, and the run would report the command's failure as its own.
+   */
+  executeOnce(argv: readonly string[], timeoutMs: number, options: { bare?: boolean } = {}): Promise<SandboxExecResult> {
+    return this.runOnce(argv, timeoutMs, AbortSignal.timeout(timeoutMs + 5_000), undefined, { restore: false, ...options });
+  }
+
+  /** Lets the container fetch what `install` lists. */
+  async openEgress(install: SandboxInstall): Promise<boolean> {
+    const response = await this.stub.fetch('https://sandbox.internal/egress', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ urls: install.urls, prefixes: install.prefixes }),
+    });
+    return response.ok;
+  }
+
+  /**
+   * Denies every request from here on. `probe` is the URL the probe will ask for. Answers with the nonce it must
+   * carry, or nothing if the close failed.
+   */
+  async closeEgress(probe: string): Promise<string | undefined> {
+    const response = await this.stub.fetch('https://sandbox.internal/egress', {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ probe }),
+    });
+    return response.ok ? ((await response.json()) as { nonce?: string }).nonce : undefined;
+  }
+
+  /** Whether the deny handler, outside the container, was reached by a request carrying this close's nonce. */
+  async egressProven(): Promise<boolean> {
+    const response = await this.stub.fetch('https://sandbox.internal/egress', { method: 'GET' });
+    return response.ok && ((await response.json()) as { proven?: unknown }).proven === true;
   }
 
   async exportPack(commitHash: string, maxBytes: number): Promise<Uint8Array> {
@@ -346,13 +451,14 @@ class ContainerLease implements ContainerSandboxLease {
     timeoutMs: number,
     signal: AbortSignal,
     stdin: string | undefined,
+    { restore = true, bare = false }: { restore?: boolean; bare?: boolean } = {},
   ): Promise<SandboxExecResult> {
     const started = Date.now();
     try {
       // Wake-up path. If the container slept, its disk was wiped and the DO answers 409 `not-hydrated`.
       // Re-hydrate from R2 with the lease's own source, then run the same argv again.
-      let response = await this.post(argv, timeoutMs, signal, stdin);
-      if (response.status === 409 && (await isNotHydrated(response))) {
+      let response = await this.post(argv, timeoutMs, signal, stdin, bare);
+      if (restore && response.status === 409 && (await isNotHydrated(response))) {
         if (this.source === undefined) {
           throw new GalelightError('INVALID_STATE', 'sandbox lost its workspace and has no source to restore');
         }
@@ -380,7 +486,13 @@ class ContainerLease implements ContainerSandboxLease {
     }
   }
 
-  private post(argv: readonly string[], timeoutMs: number, signal: AbortSignal, stdin: string | undefined): Promise<Response> {
+  private post(
+    argv: readonly string[],
+    timeoutMs: number,
+    signal: AbortSignal,
+    stdin: string | undefined,
+    bare = false,
+  ): Promise<Response> {
     return this.stub.fetch('https://sandbox.internal/exec', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -388,10 +500,74 @@ class ContainerLease implements ContainerSandboxLease {
         argv,
         timeoutMs: Math.max(MIN_TIMEOUT_MS, Math.min(timeoutMs, MAX_TIMEOUT_MS)),
         ...(stdin === undefined ? {} : { stdin }),
+        ...(bare ? { bare } : {}),
       }),
       signal,
     });
   }
+}
+
+/**
+ * The order is the guarantee. The list is opened, `command` downloads with scripts off in a fixed environment, the
+ * network is closed and a probe from this container reaches the deny handler, and only then do install scripts and the
+ * command run. Anything short of that ends the run without the command.
+ *
+ * Code that ran during the download shares a user with the probe and the agent, and could fake what they report. It
+ * cannot fake the deny handler's own record, which is kept outside the container and is written only if the request
+ * reaches that handler with a nonce made after the close.
+ */
+async function runAfterInstall(
+  lease: ContainerLease,
+  install: SandboxInstall,
+  request: StagedExecRequest,
+): Promise<StagedExecResult> {
+  if (!(await lease.openEgress(install))) return notRun('download', 'the registries could not be opened');
+
+  const startedAtMs = Date.now();
+  // Nothing that runs before the close gets the lease's environment: not even `/usr/bin/env`, ahead of its `-i`.
+  const download = await lease.executeOnce(installArgv(install.command), install.timeoutMs, { bare: true });
+  const tookMs = Date.now() - startedAtMs;
+  if (download.exitCode !== 0 || download.timedOut) return failed('download', download);
+
+  const listed = install.urls[0] ?? '';
+  const nonce = await lease.closeEgress(listed);
+  if (nonce === undefined) return notRun('not_closed', 'the network could not be closed');
+  const probe = await lease.executeOnce(probeArgv(listed, nonce), PROBE_TIMEOUT_MS, { bare: true });
+  if (probe.exitCode !== 0 || probe.timedOut || !(await lease.egressProven())) {
+    return failed('not_closed', { ...probe, stderr: probe.stderr || 'the network was not proven closed' });
+  }
+
+  // For npm, the scripts it did not run. For the others, the whole offline install, scripts included.
+  const manager = stagedManager(install.command);
+  const after = manager === undefined ? install.rebuild : offlineArgv(manager);
+  if (after !== undefined) {
+    const leftMs = install.timeoutMs - tookMs;
+    if (leftMs < MIN_TIMEOUT_MS) {
+      const why = manager === undefined ? 'no install time was left for the install scripts' : 'no time was left to install what was downloaded';
+      return { ...notRun('script', why), exitCode: EXIT_TIMED_OUT, timedOut: true };
+    }
+    const scripts = await lease.executeOnce(after, leftMs);
+    if (scripts.exitCode !== 0 || scripts.timedOut) {
+      // A full disk is nothing of the project's failing. A manager's offline install says so by its status;
+      // `npm rebuild` only in what it prints.
+      const full = manager === undefined ? DISK_FULL.test(`${scripts.stdout}\n${scripts.stderr}`) : scripts.exitCode === EXIT_DISK_FULL;
+      return full ? failed('download', { ...scripts, exitCode: EXIT_DISK_FULL }) : failed('script', scripts);
+    }
+  }
+  return { ...(await lease.executeOnce(request.command, request.timeoutMs)), installed: true };
+}
+
+/** `container/install.mjs`'s status for a disk that filled during the offline install. */
+const EXIT_DISK_FULL = 75;
+const DISK_FULL = /ENOSPC|No space left on device/;
+
+/** The failing step's result. A command that timed out with exit 0 still reads as a failure. */
+function failed(installFailure: SandboxInstallFailure, result: SandboxExecResult): StagedExecResult {
+  return { ...result, exitCode: result.exitCode === 0 ? 1 : result.exitCode, installFailure };
+}
+
+function notRun(installFailure: SandboxInstallFailure, why: string): StagedExecResult {
+  return { exitCode: 1, stdout: '', stderr: why, timedOut: false, durationMs: 0, installFailure };
 }
 
 /** Reads a response body into memory, refusing anything over `maxBytes` before it is fully buffered. */

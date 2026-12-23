@@ -7,8 +7,24 @@ export {
   type ContainerSandboxOptions,
   type LeaseDescriptor,
   type SandboxArchiveRef,
+  type SandboxInstall,
+  type SandboxInstallFailure,
   type StagedExecRequest,
+  type StagedExecResult,
 } from './sandbox/cloudflare-container-sandbox.adapter';
+export {
+  DOWNLOAD_COMMANDS,
+  EGRESS_CA_FILE,
+  EGRESS_CLOSED_HEADER,
+  INSTALL_ENV,
+  MAX_INSTALL_ARGS,
+  PROBE_HEADER,
+  installArgv,
+  offlineArgv,
+  probeArgv,
+  stagedManager,
+  type StagedManager,
+} from './sandbox/install-argv';
 export { CloudflareWorkflowQueueAdapter, workflowInstanceId, type SwarmQueueBindings } from './swarm/cloudflare-workflow-queue.adapter';
 export { CloudflareDurableRealtimeAdapter } from './realtime/cloudflare-durable-realtime.adapter';
 export { CloudflareVectorizeAdapter } from './memory/cloudflare-vectorize.adapter';

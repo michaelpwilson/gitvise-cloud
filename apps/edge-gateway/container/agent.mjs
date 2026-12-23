@@ -38,13 +38,17 @@ const TIMEOUT_MIN_MS = 1_000;
 const TIMEOUT_MAX_MS = 600_000;
 const COMMIT_PATTERN = /^(?:[0-9a-f]{40}|[0-9a-f]{64})$/;
 const ENV_KEY_PATTERN = /^[A-Z_][A-Z0-9_]{0,63}$/;
-const DENIED_ENV = new Set([
-  'LD_PRELOAD',
-  'LD_LIBRARY_PATH',
-  'DYLD_INSERT_LIBRARIES',
-  'DYLD_LIBRARY_PATH',
-  'NODE_OPTIONS',
-]);
+const DENIED_ENV = new Set(['GLIBC_TUNABLES', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'NODE_OPTIONS']);
+/** The lower-case names accepted, which node-gyp and pnpm read in no other spelling (the test sandbox sets them). */
+const LOWER_CASE_ENV = new Set(['npm_config_nodedir', 'npm_config_manage_package_manager_versions']);
+
+/**
+ * The dynamic loader acts on `LD_*` (`LD_AUDIT` loads a library into any program, `env -i` included) and on
+ * `GLIBC_TUNABLES`. It reads these exact spellings only.
+ */
+function isDeniedEnv(key) {
+  return key.startsWith('LD_') || DENIED_ENV.has(key);
+}
 
 const BASE_ENV = Object.freeze({
   PATH: '/usr/local/bin:/usr/bin:/bin',
@@ -295,8 +299,8 @@ function validateEnv(env) {
   const entries = Object.entries(env);
   if (entries.length > MAX_ENV_ENTRIES) return `env must have at most ${MAX_ENV_ENTRIES} entries`;
   for (const [key, value] of entries) {
-    if (!ENV_KEY_PATTERN.test(key)) return `env.${key} is not a valid variable name`;
-    if (DENIED_ENV.has(key)) return `env.${key} cannot be set in a sandbox`;
+    if (isDeniedEnv(key)) return `env.${key} cannot be set in a sandbox`;
+    if (!LOWER_CASE_ENV.has(key) && !ENV_KEY_PATTERN.test(key)) return `env.${key} is not a valid variable name`;
     if (typeof value !== 'string' || value.length > MAX_ENV_VALUE_LENGTH || value.includes('\0')) {
       return `env.${key} must be a string without NUL, up to 4096 characters`;
     }
@@ -308,7 +312,7 @@ function validateEnv(env) {
 function childEnv(leaseEnv) {
   const merged = { ...BASE_ENV };
   for (const [key, value] of Object.entries(leaseEnv)) {
-    if (!DENIED_ENV.has(key)) merged[key] = value;
+    if (!isDeniedEnv(key)) merged[key] = value;
   }
   return merged;
 }

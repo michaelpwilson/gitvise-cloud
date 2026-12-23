@@ -1,9 +1,11 @@
 import { sandboxForImage } from '../checks/check-image';
+import { installOf } from '../sandbox/registry-egress';
 import { ciBillingOf, meterCiRun } from '../billing/ci-metering';
 import { Hono, type Context } from 'hono';
 import {
   BLOB_ENCODINGS,
   BLOB_KINDS,
+  GalelightError,
   SWARM_STEP_STATUSES,
   type BlobEncoding,
   type BlobInfo,
@@ -26,7 +28,7 @@ import {
   type StagedExecRequest,
 } from '@galelight/adapter-cloudflare';
 import type { AppEnv } from '../app-env';
-import { createEdgeServices } from '../composition';
+import { SANDBOX_IMAGE, createEdgeServices } from '../composition';
 import { usageCreditsEnforced } from '../billing/usage-credits';
 import { readJson } from '../http';
 import { ndjsonResponse } from './ndjson';
@@ -157,14 +159,25 @@ portRoutes.post('/ports/sandbox/exec', async (c) => {
   const body = objectBody(await readJson<unknown>(c.req.raw));
   const { request, archive } = sandboxExecOf(body);
   const ci = ciBillingOf(body['ci']);
-  const { sandbox, checks } = createEdgeServices(c.env);
+  const install = installOf(body['install']);
+  if (install !== undefined && archive !== undefined) throw invalid('a run takes an archive or an install, not both');
+  const { sandbox, checks, tests } = createEdgeServices(c.env);
+  // A run with an install goes to the test sandbox, the only one with a way out. It is refused here, before any charge.
+  if (install !== undefined && (tests === undefined || request.sandbox.image !== SANDBOX_IMAGE)) {
+    throw new GalelightError('INVALID_STATE', 'no sandbox that can install packages is deployed for this image');
+  }
   // A check run goes to the check container, which has the repository's dependencies installed, or is refused.
-  const run = () => sandboxForImage(request.sandbox.image, sandbox, checks).runStaged(request, archive);
+  const run = () =>
+    install === undefined || tests === undefined
+      ? sandboxForImage(request.sandbox.image, sandbox, checks).runStaged(request, archive)
+      : tests.runStaged(request, undefined, install);
   if (ci === undefined) return c.json(await run());
   // A CI step: its container time counts against the organization's free minutes, then its Usage Credits.
   const orgId = snapshotIdOf(body['orgId'], 'orgId');
   const repoId = snapshotIdOf(body['repoId'], 'repoId');
-  return c.json(await meterCiRun(c.env, { ...ci, orgId, repoId, timeoutMs: request.timeoutMs }, run));
+  // The install and its scripts are container time too, so the hold covers them.
+  const timeoutMs = request.timeoutMs + (install?.timeoutMs ?? 0);
+  return c.json(await meterCiRun(c.env, { ...ci, orgId, repoId, timeoutMs }, run));
 });
 
 portRoutes.post('/ports/sandbox/leases', async (c) => {

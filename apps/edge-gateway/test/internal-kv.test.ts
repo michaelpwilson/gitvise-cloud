@@ -63,6 +63,39 @@ describe('/internal/kv', () => {
     });
   });
 
+  it('swaps a value only while it is still the expected one, and removes it when no value is given', async () => {
+    const key = uniqueId('kv-swap');
+    const swap = async (payload: Record<string, unknown>) =>
+      await (await callInternalWith('POST', kvPath(key, '/swap'), { payload })).json();
+    expect(await swap({ expected: 'one', value: 'two' })).toEqual({ swapped: false });
+    await callInternalWith('PUT', kvPath(key), { payload: { value: 'one' } });
+
+    expect(await swap({ expected: 'other', value: 'two' })).toEqual({ swapped: false });
+    expect(await (await callInternalWith('GET', kvPath(key))).json()).toEqual({ value: 'one' });
+    expect(await swap({ expected: 'one', value: 'two' })).toEqual({ swapped: true });
+    expect(await (await callInternalWith('GET', kvPath(key))).json()).toEqual({ value: 'two' });
+    expect(await swap({ expected: 'two' })).toEqual({ swapped: true });
+    expect((await callInternalWith('GET', kvPath(key))).status).toBe(404);
+  });
+
+  it('lets exactly one of many concurrent swaps of one value win', async () => {
+    const key = uniqueId('kv-swap-race');
+    await callInternalWith('PUT', kvPath(key), { payload: { value: 'start' } });
+    const answers = await Promise.all(
+      Array.from({ length: 20 }, async (_, index) =>
+        (await callInternalWith('POST', kvPath(key, '/swap'), { payload: { expected: 'start', value: `w${index}` } })).json(),
+      ),
+    );
+    expect(answers.filter((answer) => (answer as { swapped: boolean }).swapped)).toHaveLength(1);
+  });
+
+  it('refuses a swap without an expected value, and an unsigned one', async () => {
+    const key = uniqueId('kv-swap-bad');
+    expect((await callInternalWith('POST', kvPath(key, '/swap'), { payload: { value: 'x' } })).status).toBe(400);
+    const unsigned = await app.request(kvPath(key, '/swap'), { method: 'POST', body: '{"expected":"a"}' }, httpEnv());
+    expect(unsigned.status).toBe(401);
+  });
+
   it('expires a key after its ttlSeconds', async () => {
     const key = uniqueId('kv-ttl');
     await callInternalWith('PUT', kvPath(key), { payload: { value: 'short', ttlSeconds: 1 } });

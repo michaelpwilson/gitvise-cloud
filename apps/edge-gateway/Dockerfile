@@ -26,6 +26,7 @@ RUN apt-get update \
       tini \
       build-essential \
       python3 \
+      python3-pip \
       pkg-config \
  && rm -rf /var/lib/apt/lists/*
 
@@ -37,6 +38,8 @@ ENV NODE_ENV=production \
 
 COPY --from=native-build /out/git-engine.linux-x64-gnu.node /opt/gitvise/native/
 COPY container/agent.mjs /opt/gitvise/agent.mjs
+# The test sandbox's installs for pnpm, yarn (1.22, from the base image) and pip.
+COPY container/install.mjs /opt/gitvise/install.mjs
 
 RUN mkdir -p /workspace /var/gitvise \
  && chown -R node:node /workspace /var/gitvise
@@ -53,4 +56,5 @@ EXPOSE 8080
 
 # tini reaps the zombie processes that sandboxed commands leave behind.
 ENTRYPOINT ["/usr/bin/tini", "--"]
-CMD ["node", "/opt/gitvise/agent.mjs"]
+# A command run in the sandbox shares this process's user. SIGUSR1 would open an inspector it could drive.
+CMD ["node", "--disable-sigusr1", "/opt/gitvise/agent.mjs"]

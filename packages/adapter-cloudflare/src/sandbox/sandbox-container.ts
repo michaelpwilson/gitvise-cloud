@@ -175,7 +175,7 @@ export class GitViseSandbox extends Container {
     }
     await this.ensureRunning();
 
-    const body = (await request.json()) as { argv?: unknown; timeoutMs?: unknown; stdin?: unknown };
+    const body = (await request.json()) as { argv?: unknown; timeoutMs?: unknown; stdin?: unknown; bare?: unknown };
     const timeoutMs = Math.min(
       typeof body.timeoutMs === 'number' ? body.timeoutMs : remainingMs,
       remainingMs,
@@ -186,7 +186,8 @@ export class GitViseSandbox extends Container {
       headers: { 'content-type': 'application/json' },
       body: JSON.stringify({
         argv: body.argv,
-        env: lease.env,
+        // A bare command runs without the lease's environment (what runs before a test sandbox's network closes).
+        env: body.bare === true ? {} : lease.env,
         timeoutMs: Math.floor(timeoutMs),
         ...(typeof body.stdin === 'string' ? { stdin: body.stdin } : {}),
       }),

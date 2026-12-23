@@ -34,6 +34,8 @@ export interface EdgeServices {
   readonly sandbox: CloudflareContainerSandboxAdapter;
   /** The check container's adapter. Undefined on a deployment that has no check container bound. */
   readonly checks: CloudflareContainerSandboxAdapter | undefined;
+  /** The test sandbox's adapter, for runs that install packages. Undefined where none is bound. */
+  readonly tests: CloudflareContainerSandboxAdapter | undefined;
   readonly swarmQueue: CloudflareWorkflowQueueAdapter;
   readonly snapshots: D1CommitSnapshots;
   readonly blobs: CloudflareR2BlobStorageAdapter;
@@ -66,6 +68,16 @@ export function createEdgeServices(env: GatewayEnv): EdgeServices {
       : new CloudflareContainerSandboxAdapter({
           containers: env.CHECK_CONTAINERS,
           image: CHECK_IMAGE,
+          capacity: SANDBOX_CAPACITY,
+          snapshots,
+          blobs,
+        });
+  const tests =
+    env.TEST_SANDBOXES === undefined
+      ? undefined
+      : new CloudflareContainerSandboxAdapter({
+          containers: env.TEST_SANDBOXES,
+          image: SANDBOX_IMAGE,
           capacity: SANDBOX_CAPACITY,
           snapshots,
           blobs,
@@ -116,7 +128,7 @@ export function createEdgeServices(env: GatewayEnv): EdgeServices {
     inference: new DirectInferenceDisabled(rawInference),
   });
 
-  return { engine, sandbox, checks, swarmQueue, snapshots, blobs, metered, realtime };
+  return { engine, sandbox, checks, tests, swarmQueue, snapshots, blobs, metered, realtime };
 }
 
 function externalFallback(env: GatewayEnv): ExternalFallback | undefined {

@@ -39,6 +39,8 @@ export interface GatewayEnv extends GitViseBindings {
   readonly PREVIEW_CONTAINER: DurableObjectNamespace<PreviewContainer>;
   /** The check container: the sandbox with the gitvise repository's dependencies installed. Optional, so a deployment without it still starts. */
   readonly CHECK_CONTAINERS?: DurableObjectNamespace<GitViseSandbox>;
+  /** The test sandbox: the sandbox that can install a lockfile's packages (src/sandbox). Optional, so a deployment without it still starts. */
+  readonly TEST_SANDBOXES?: DurableObjectNamespace<GitViseSandbox>;
   /** One Durable Object per user, holding that user's open notification sockets. See ./realtime. */
   readonly USER_NOTIFICATIONS: DurableObjectNamespace<UserNotificationDO>;
   /** One Durable Object per chat, holding that chat's open sockets. See ./realtime. */
