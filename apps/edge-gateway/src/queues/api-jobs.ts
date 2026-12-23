@@ -2,6 +2,7 @@ import type { GatewayEnv } from '../env';
 import { apiContainer } from '../api-container';
 import { invalid, objectBody, stringField } from '../internal/validate';
 import { signedInternalHeaders } from '../internal/outbound';
+import { isContainerAnswer } from '../swarm/container-answers';
 import { API_JOBS_QUEUE, type ApiJobMessage, type DeliveryStatus } from './api-job-message';
 import {
   PREVIEW_JOB_NAME,
@@ -49,6 +50,7 @@ const MAX_RETRY_DELAY_SECONDS = 15 * 60;
 const MAX_FLOW_NODES = 500;
 const MAX_FLOW_DEPTH = 32;
 const TIMED_OUT = 'delivery timed out';
+const ANSWER_START_BYTES = 512;
 
 export interface EnqueueJobInput {
   readonly queue: string;
@@ -287,7 +289,9 @@ async function deliver(env: GatewayEnv, job: ApiJobMessage, attemptsMade: number
     maxAttempts: job.maxAttempts,
   });
   if (response.status >= 500) {
-    await response.body?.cancel();
+    // The containers library answers in the container's place when it cut the call, and apps/api may still finish
+    // the job. That is no attempt of the job: settled as failed here, its flow parent would never run.
+    if (isContainerAnswer(response.status, await startOfBody(response))) throw new TransportFailed('container-gone', response.status);
     throw new ProcessorFailed(response.status);
   }
   if (!response.ok) {
@@ -299,6 +303,27 @@ async function deliver(env: GatewayEnv, job: ApiJobMessage, attemptsMade: number
     return reply.status;
   }
   throw new TransportFailed('unknown-reply');
+}
+
+/** The first part of an answer, enough to know whose it is. The rest is not read, and none of it is logged. */
+async function startOfBody(response: Response): Promise<string> {
+  const reader = response.body?.getReader();
+  if (reader === undefined) return '';
+  const decoder = new TextDecoder();
+  let text = '';
+  try {
+    for (let read = 0; read < ANSWER_START_BYTES; ) {
+      const part = await reader.read();
+      if (part.done) break;
+      read += part.value.byteLength;
+      text += decoder.decode(part.value.subarray(0, ANSWER_START_BYTES), { stream: true });
+    }
+  } catch {
+    // A body that breaks off is judged on what arrived.
+  } finally {
+    await reader.cancel().catch(() => undefined);
+  }
+  return text.slice(0, ANSWER_START_BYTES);
 }
 
 /**

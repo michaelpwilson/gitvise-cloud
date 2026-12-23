@@ -40,8 +40,13 @@ export {
 
 // Queue consumer for swarm step messages.
 export {
+  createSwarmDeadLetterConsumer,
   createSwarmTaskConsumer,
+  ExecutorUnavailableError,
   NonRetryableTaskError,
+  UNAVAILABLE_RETRY_DELAYS_SECONDS,
+  type FailedAttempt,
+  type SwarmDeadLetterOptions,
   type SwarmTaskConsumerOptions,
   type SwarmTaskHandler,
 } from './swarm/swarm-task-consumer';
