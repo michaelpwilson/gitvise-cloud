@@ -351,6 +351,19 @@ describe('the handlers that let an install out', () => {
 
 /** The Durable Object over a stand-in for its container. */
 describe('the test sandbox container', () => {
+  it('opens to a list of 10,000 URLs', async () => {
+    await inSandbox(async ({ call, intercepts }) => {
+      const urls = Array.from({ length: 10_000 }, (_, i) => `https://registry.npmjs.org/some-package-${i}/-/some-package-${i}-1.0.0.tgz`);
+      await call('/lease', 'PUT', lease());
+      const response = await call('/egress', 'PUT', { urls, prefixes: [] });
+
+      expect(response.status).toBe(200);
+      const params = intercepts.at(-1)?.props.outboundHandlerOverride?.params as { urls: string[] };
+      expect(params.urls).toHaveLength(10_000);
+      expect(allowed(new Request(urls[9_999] as string), { urls: params.urls, prefixes: [] })).toBe(true);
+    });
+  });
+
   it('has no internet, intercepts TLS, and denies by default', async () => {
     await inSandbox(async ({ sandbox }) => {
       expect(sandbox.enableInternet).toBe(false);
@@ -659,7 +672,15 @@ describe('POST /internal/ports/sandbox/exec with an install', () => {
     ['a fragment', { urls: [`${URL_}#sha1`] }],
     ['a URL that normalises into another', { urls: ['https://registry.npmjs.org/a/../b.tgz'] }],
     ['no URL at all', { urls: [] }],
-    ['more than 2,500 URLs', { urls: Array.from({ length: 2_501 }, (_, i) => `https://registry.npmjs.org/a${i}.tgz`) }],
+    ['more than 10,000 URLs', { urls: Array.from({ length: 10_001 }, (_, i) => `https://registry.npmjs.org/a${i}.tgz`) }],
+    ['URLs of more than 1 MiB together', { urls: Array.from({ length: 600 }, (_, i) => `https://registry.npmjs.org/${'a'.repeat(1_800)}${i}.tgz`) }],
+    ['npm run, which runs project code with the network open', { command: ['npm', 'run', 'probe'] }],
+    ['npm install', { command: ['npm', 'install'] }],
+    ['npm alone', { command: ['npm'] }],
+    ['a word after ci that is no flag', { command: ['npm', 'ci', 'left-pad'] }],
+    ['an end of options, after which npm ignores the settings', { command: ['npm', 'ci', '--'] }],
+    ['a flag that takes the next one as its value, and turns scripts back on', { command: ['npm', 'ci', '--registry'] }],
+    ['a setting of its own', { command: ['npm', 'ci', '--script-shell=./evil.sh'] }],
     ['a very long URL', { urls: [`https://registry.npmjs.org/${'a'.repeat(2_048)}`] }],
     ['another prefix', { prefixes: ['https://registry.npmjs.org/'] }],
     ['no prefixes field', { prefixes: undefined }],
@@ -670,7 +691,7 @@ describe('POST /internal/ports/sandbox/exec with an install', () => {
     ['a program given by path', { command: ['/workspace/npm', 'ci'] }],
     ['another rebuild program', { rebuild: ['node', 'x.js'] }],
     ['an empty command', { command: [] }],
-    ['a command too long to wrap', { command: ['npm', ...Array.from({ length: 40 }, () => '-x')] }],
+    ['a command too long to wrap', { command: ['npm', 'ci', ...Array.from({ length: 39 }, () => '--no-fund')] }],
     ['a time over 300,000', { timeoutMs: 300_001 }],
     ['no time', { timeoutMs: 0 }],
   ])('is a 400 for %s, before any container starts', async (_case, change) => {
@@ -679,6 +700,16 @@ describe('POST /internal/ports/sandbox/exec with an install', () => {
     expect(response.status).toBe(400);
     expect(bound.tests.instances()).toHaveLength(0);
     expect(bound.sandboxes.instances()).toHaveLength(0);
+  });
+
+  it('takes 10,000 URLs, and the command the API sends', async () => {
+    const bound = await env();
+    const urls = Array.from({ length: 10_000 }, (_, i) => `https://registry.npmjs.org/some-package-${i}/-/some-package-${i}-1.0.0.tgz`);
+    const command = ['npm', 'ci', '--ignore-scripts', '--no-audit', '--no-fund', '--legacy-peer-deps', '--omit=optional'];
+    const response = await post({ ...REQUEST, install: { ...INSTALL, command, urls } }, bound.env);
+
+    expect(response.status).toBe(200);
+    expect((bound.tests.instances()[0]?.rules as { urls: string[] }).urls).toHaveLength(10_000);
   });
 
   it('refuses an install together with an archive', async () => {

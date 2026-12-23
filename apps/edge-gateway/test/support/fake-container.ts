@@ -148,6 +148,12 @@ export class FakeContainerInstance {
         this.log.push('exec:409');
         return json({ error: 'not-hydrated' }, 409);
       }
+      // The object hands the agent the lease env, or none for a bare command, and the agent refuses what it refuses.
+      const refusal = agentRefusal(body.argv, body.bare === true ? {} : this.lease.env, body.timeoutMs);
+      if (refusal !== undefined) {
+        this.log.push('exec:400');
+        return json({ error: refusal }, 400);
+      }
       this.running = true;
       this.log.push(`exec:${body.argv.join(' ')}`);
       this.execs.push({ argv: body.argv, timeoutMs: body.timeoutMs, leaseLeftMs: this.lease.expiresAtMs - Date.now(), bare: body.bare === true });
@@ -171,6 +177,23 @@ export class FakeContainerInstance {
 
     return json({ error: `unhandled ${method} ${url.pathname}` }, 500);
   }
+}
+
+/** `container/agent.mjs`'s checks of an `/exec` body. `scripts/install-argv.test.mjs` drives the real one. */
+export function agentRefusal(argv: readonly string[], env: Record<string, string>, timeoutMs: number | undefined): string | undefined {
+  if (argv.length < 1 || argv.length > 64) return 'argv must have 1-64 entries';
+  if (argv.some((arg) => typeof arg !== 'string' || arg.length > 4_096 || arg.includes('\0'))) return 'argv entry refused';
+  if (timeoutMs === undefined || !Number.isSafeInteger(timeoutMs) || timeoutMs < 1_000 || timeoutMs > 600_000) return 'timeoutMs is out of range';
+  const entries = Object.entries(env);
+  if (entries.length > 64) return 'env must have at most 64 entries';
+  for (const [key, value] of entries) {
+    if (key.startsWith('LD_') || ['GLIBC_TUNABLES', 'DYLD_INSERT_LIBRARIES', 'DYLD_LIBRARY_PATH', 'NODE_OPTIONS'].includes(key)) {
+      return `env.${key} cannot be set in a sandbox`;
+    }
+    if (key !== 'npm_config_nodedir' && !/^[A-Z_][A-Z0-9_]{0,63}$/.test(key)) return `env.${key} is not a valid variable name`;
+    if (typeof value !== 'string' || value.length > 4_096 || value.includes('\0')) return `env.${key} is not a valid value`;
+  }
+  return undefined;
 }
 
 /** Namespace double. Each name maps to its own instance, like `getByName`. */

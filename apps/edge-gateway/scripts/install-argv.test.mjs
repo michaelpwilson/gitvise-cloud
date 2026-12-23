@@ -9,15 +9,15 @@ import http from 'node:http';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { test } from 'node:test';
-import {
-  CLOSED_PROBE,
-  EGRESS_CLOSED_HEADER,
-  INSTALL_ENV,
-  MAX_INSTALL_ARGS,
-  PROBE_HEADER,
-  installArgv,
-  probeArgv,
-} from '../../../packages/adapter-cloudflare/src/sandbox/install-argv.ts';
+import ts from 'typescript';
+
+// Transpiled here: Node loads a `.ts` file itself only from 23.6, and the repository supports 22.12. It imports nothing,
+// so it loads from a `data:` URL.
+const source = readFileSync(new URL('../../../packages/adapter-cloudflare/src/sandbox/install-argv.ts', import.meta.url), 'utf8');
+const { outputText } = ts.transpileModule(source, { compilerOptions: { module: ts.ModuleKind.ESNext, target: ts.ScriptTarget.ES2022 } });
+const { CLOSED_PROBE, EGRESS_CLOSED_HEADER, INSTALL_ENV, MAX_INSTALL_ARGS, PROBE_HEADER, installArgv, probeArgv } = await import(
+  `data:text/javascript,${encodeURIComponent(outputText)}`
+);
 
 /** This machine's node and npm, where the image has them under /usr/local/bin. */
 const HOST_PATH = `${path.dirname(process.execPath)}:/usr/bin:/bin`;
@@ -177,7 +177,9 @@ test('the probe passes only on a 403 that carries the deny handler’s mark, and
 });
 
 for (const dockerfile of ['Dockerfile', 'check/Dockerfile']) {
-  test(`SIGUSR1 opens no inspector in the agent of ${dockerfile}`, async () => {
+  // The flag is for the image's Node. An older Node here (before 22.14) does not know it and cannot show anything.
+  const skip = process.allowedNodeEnvironmentFlags.has('--disable-sigusr1') ? false : 'this Node has no --disable-sigusr1';
+  test(`SIGUSR1 opens no inspector in the agent of ${dockerfile}`, { skip }, async () => {
     const text = readFileSync(new URL(`../${dockerfile}`, import.meta.url), 'utf8');
     const cmd = JSON.parse(text.match(/^CMD (\[.*\])$/m)?.[1] ?? readFileSync(new URL('../Dockerfile', import.meta.url), 'utf8').match(/^CMD (\[.*\])$/m)[1]);
     assert.equal(cmd[0], 'node');

@@ -30,7 +30,16 @@ const DOWNLOAD_PROGRAMS: ReadonlySet<string> = new Set(['npm']);
 /** The programs that may run install scripts, after the close. */
 const REBUILD_PROGRAMS: ReadonlySet<string> = new Set(['npm', 'pnpm', 'yarn', 'python3']);
 
-const MAX_URLS = 2_500;
+/**
+ * `npm ci` and nothing else: `npm run` and `npm install` run or choose code from the project. After it, only these
+ * flags. `installArgv` adds its settings after them, and an argument can undo that: after `--` npm reads them as words,
+ * and a flag that takes a value (`--registry`) takes the next one, which would turn install scripts back on.
+ */
+const DOWNLOAD_FLAG =
+  /^--(ignore-scripts|no-audit|no-fund|no-update-notifier|no-optional|legacy-peer-deps|strict-peer-deps|omit=(dev|optional|peer)|include=(dev|optional|peer|prod))$/;
+
+/** Large projects list a few thousand packages. The total length below is what bounds the memory and the storage. */
+const MAX_URLS = 10_000;
 const MAX_URL_CHARS = 2_048;
 /** All the URLs together. They are kept in the Durable Object, whose values stop at 2 MB. */
 const MAX_URLS_CHARS = 1_048_576;
@@ -178,7 +187,7 @@ export function installOf(value: unknown): SandboxInstall | undefined {
   if (value === undefined) return undefined;
   const body = objectBody(value, 'install');
   return {
-    command: programOf(body['command'], 'install.command', MAX_INSTALL_ARGS, DOWNLOAD_PROGRAMS),
+    command: downloadOf(body['command']),
     ...(body['rebuild'] === undefined ? {} : { rebuild: programOf(body['rebuild'], 'install.rebuild', MAX_ARGV, REBUILD_PROGRAMS) }),
     urls: urlsOf(body['urls']),
     prefixes: prefixesOf(body['prefixes']),
@@ -192,6 +201,14 @@ function programOf(value: unknown, label: string, most: number, programs: Readon
   }
   const argv = value.map((arg: unknown) => stringField(arg, `${label} entry`, MAX_ARG_CHARS, 0));
   if (!programs.has(argv[0] ?? '')) throw invalid(`${label} must run ${[...programs].join(', ')}`);
+  return argv;
+}
+
+function downloadOf(value: unknown): string[] {
+  const argv = programOf(value, 'install.command', MAX_INSTALL_ARGS, DOWNLOAD_PROGRAMS);
+  if (argv[1] !== 'ci' || !argv.slice(2).every((flag) => DOWNLOAD_FLAG.test(flag))) {
+    throw invalid('install.command must be npm ci, followed by no flags but the ones that choose what is downloaded');
+  }
   return argv;
 }
 
