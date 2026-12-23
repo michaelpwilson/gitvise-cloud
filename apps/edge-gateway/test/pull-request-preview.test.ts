@@ -24,6 +24,7 @@ import { httpEnv, TEST_SECRETS, testEnv, uniqueId } from './support/bindings';
 
 // A burst of pushes is debounced in production. Tests build at once.
 previewTiming.debounceMs = 0;
+previewTiming.reportRetryMs = 0;
 
 const HEAD = 'a'.repeat(40);
 const ORIGIN = 'https://previews.gitvise.test';
@@ -166,7 +167,7 @@ class FakePreviewContainer {
 
 function world(options: {
   begin?: Begin | (() => Response);
-  state?: (report: Record<string, unknown>) => Record<string, unknown>;
+  state?: (report: Record<string, unknown>) => Record<string, unknown> | Response;
   /** The three settings that turn pull request previews on. Left out, all three are set. */
   settings?: PreviewSettings;
   /** Whether the repository is private. Left out, it is public. */
@@ -200,7 +201,10 @@ function world(options: {
         api.push({ method: request.method, path: `${url.pathname}${url.search}`, headers: request.headers, body, json });
         if (url.pathname === START) return typeof begin === 'function' ? begin() : Response.json(begin);
         if (url.pathname === ARCHIVE) return new Response('tar-bytes', { headers: { 'content-type': 'application/x-tar' } });
-        if (url.pathname === STATE) return Response.json(options.state?.(json ?? {}) ?? { stored: true });
+        if (url.pathname === STATE) {
+          const answer = options.state?.(json ?? {}) ?? { stored: true };
+          return answer instanceof Response ? answer : Response.json(answer);
+        }
         if (url.pathname === REPO_STATE) {
           return Response.json(json?.['phase'] === 'starting' ? (options.repoStarting ?? { stored: false, private: options.private === true, payer }) : { stored: true });
         }
@@ -277,12 +281,186 @@ describe('runPullRequestPreview', () => {
     }
   });
 
-  it('reports failed for the commit it built, and throws, when the app exits', async () => {
+  it('reports failed as final for the commit it built, and does not ask for a retry, when the app exits', async () => {
     const w = world();
     const pullRequestId = crypto.randomUUID();
     w.container(pullRequestId).ready = () => Response.json({ ready: false, exitCode: 1, logs: 'npm ERR! missing script: start' }, { status: 500 });
-    await expect(runPullRequestPreview(w.env, { pullRequestId })).rejects.toThrow(/exited/);
-    expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed' }]);
+    await expect(runPullRequestPreview(w.env, { pullRequestId })).resolves.toBeUndefined();
+    expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true }]);
+  });
+
+  it('reports a fault of the preview system as refused, not as a failed app, and still asks for a retry', async () => {
+    const broken: ((container: ReturnType<World['container']>) => void)[] = [
+      // No container could be had.
+      (container) => {
+        container.startAndWaitForPorts = async () => Promise.reject(new Error('there is no container instance available'));
+      },
+      // The supervisor would not take the workspace.
+      (container) => {
+        const original = container.containerFetch.bind(container);
+        container.containerFetch = async (request, port) =>
+          new URL(request.url).pathname === '/workspace' ? Response.json({ error: 'tar exited 2' }, { status: 500 }) : original(request, port);
+      },
+    ];
+    for (const breakIt of broken) {
+      const w = world();
+      const pullRequestId = crypto.randomUUID();
+      breakIt(w.container(pullRequestId));
+      await expect(runPullRequestPreview(w.env, { pullRequestId })).rejects.toThrow();
+      expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'refused', reason: 'unavailable' }]);
+      expect(w.container(pullRequestId).ended).toEqual(['failed']);
+    }
+  });
+
+  it('settles the job of an app that fails on its first attempt, so a broken app is charged once', async () => {
+    const w = world();
+    const pullRequestId = crypto.randomUUID();
+    w.container(pullRequestId).ready = () => Response.json({ ready: false, exitCode: 1 }, { status: 500 });
+    const start = message({ queue: 'ci-jobs', jobName: 'pull-request-preview-start', jobId: uniqueId('pr-app'), data: { pullRequestId }, maxAttempts: 5 }, 1);
+    await deliverApiJobs({ messages: [start] } as unknown as MessageBatch<ApiJobMessage>, w.env);
+    expect(start.ack).toHaveBeenCalled();
+    expect(start.retry).not.toHaveBeenCalled();
+    expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true }]);
+  });
+
+  const exit = (logs: string) => () => Response.json({ ready: false, exitCode: 1, logs }, { status: 500 });
+
+  it('does not blame the app for a registry or network error during its install, a full disk, or a container that went away', async () => {
+    const faults: (() => Response)[] = [
+      exit('npm error code ECONNRESET\nnpm error network aborted'),
+      exit('npm ERR! code E503\nnpm ERR! 503 Service Unavailable - GET https://registry.npmjs.org/vite'),
+      exit('npm error code EAI_AGAIN'),
+      exit('error An unexpected error occurred: "https://registry.yarnpkg.com/vite: ESOCKETTIMEDOUT".'),
+      exit(' ERR_PNPM_META_FETCH_FAIL  GET https://registry.npmjs.org/vite failed'),
+      exit('npm warn tar TAR_ENTRY_ERROR ENOSPC: no space left on device, write'),
+      exit('npm error code SELF_SIGNED_CERT_IN_CHAIN'),
+      exit('npm error code UNABLE_TO_GET_ISSUER_CERT_LOCALLY'),
+      exit('npm error code ECONNABORTED'),
+      exit('npm ERR! code EPIPE'),
+      // Not the supervisor's answer: the container library's, for a container that is gone.
+      () => new Response('Failed to start container: the container exited', { status: 500 }),
+    ];
+    for (const ready of faults) {
+      const w = world();
+      const pullRequestId = crypto.randomUUID();
+      w.container(pullRequestId).ready = ready;
+      await expect(runPullRequestPreview(w.env, { pullRequestId })).rejects.toThrow();
+      expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'refused', reason: 'unavailable' }]);
+    }
+  });
+
+  it('counts an app that exits over its own missing package or a refused call to itself', async () => {
+    for (const logs of ['npm error code E404\nnpm error 404 Not Found - GET https://registry.npmjs.org/nope', 'Error: connect ECONNREFUSED 127.0.0.1:5432']) {
+      const w = world();
+      const pullRequestId = crypto.randomUUID();
+      w.container(pullRequestId).ready = exit(logs);
+      await runPullRequestPreview(w.env, { pullRequestId });
+      expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true }]);
+    }
+  });
+
+  it('blames the app for no answer in time only when the supervisor still runs it and its install met no fault', async () => {
+    const real = Date.now.bind(Date);
+    let skipped = 0;
+    const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + skipped);
+    const appFailed = { phase: 'failed', final: true };
+    const ours = { phase: 'refused', reason: 'unavailable' };
+    for (const [reason, logs, said] of [
+      ['no answer yet', 'ready in 300 ms on port 4000', appFailed],
+      ['no answer yet', 'npm error code ETIMEDOUT\nnpm error network', ours],
+      // The container restarted, and its new supervisor was never told to start anything.
+      ['not started', '', ours],
+    ] as const) {
+      const w = world();
+      const pullRequestId = crypto.randomUUID();
+      const container = w.container(pullRequestId);
+      const original = container.containerFetch.bind(container);
+      container.containerFetch = async (request, port) =>
+        new URL(request.url).pathname === '/logs' ? new Response(logs) : original(request, port);
+      container.ready = () => {
+        skipped += 9 * 60 * 1000;
+        return Response.json({ ready: false, reason }, { status: 503 });
+      };
+      await runPullRequestPreview(w.env, { pullRequestId }).catch(() => undefined);
+      expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, ...said }]);
+    }
+    clock.mockRestore();
+  });
+
+  it('reads output written to make its fault patterns slow in no time at all', async () => {
+    const hostile = [
+      'registry.npmjs.org'.repeat(12_000),
+      // One repeated character each, for what starts the other patterns.
+      ...['n', ' ', 'E', 'r', '.', ':', '5'].map((character) => character.repeat(200_000)),
+    ];
+    for (const logs of hostile) {
+      const real = Date.now.bind(Date);
+      let skipped = 0;
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => real() + skipped);
+      const w = world();
+      const pullRequestId = crypto.randomUUID();
+      const container = w.container(pullRequestId);
+      const original = container.containerFetch.bind(container);
+      container.containerFetch = async (request, port) =>
+        new URL(request.url).pathname === '/logs' ? new Response(logs) : original(request, port);
+      container.ready = () => {
+        skipped += 9 * 60 * 1000;
+        return Response.json({ ready: false, reason: 'no answer yet' }, { status: 503 });
+      };
+      const began = performance.now();
+      await runPullRequestPreview(w.env, { pullRequestId });
+      const took = performance.now() - began;
+      clock.mockRestore();
+      expect(took, `${logs.slice(0, 20)} took ${took} ms`).toBeLessThan(500);
+      expect(reports(w)).toEqual([{ pullRequestId, commitSha: HEAD, phase: 'failed', final: true }]);
+    }
+  }, 120_000);
+
+  it('writes a final report again, without building again, when apps/api could not take it', async () => {
+    for (const [failures, sent] of [[2, 3], [9, 3]] as const) {
+      let left = failures;
+      const w = world({ state: () => (left-- > 0 ? new Response(null, { status: 503 }) : { stored: true }) });
+      const pullRequestId = crypto.randomUUID();
+      w.container(pullRequestId).ready = () => Response.json({ ready: false, exitCode: 1 }, { status: 500 });
+      await expect(runPullRequestPreview(w.env, { pullRequestId })).resolves.toBeUndefined();
+      expect(reports(w)).toEqual(Array(sent).fill({ pullRequestId, commitSha: HEAD, phase: 'failed', final: true }));
+      expect(w.container(pullRequestId).control().filter((call) => call === 'POST /start')).toHaveLength(1);
+      expect(w.container(pullRequestId).ended).toEqual(['failed']);
+    }
+  });
+
+  it('sends a report again in the old form to an apps/api that does not know the new fields or reasons', async () => {
+    // What the release before this one accepts: `failed` with no more than the commit.
+    const older = (report: Record<string, unknown>) =>
+      report['final'] !== undefined || report['reason'] === 'unavailable' ? Response.json({ title: 'A preview state needs a phase' }, { status: 400 }) : { stored: true };
+    const exited = (container: ReturnType<World['container']>) => {
+      container.ready = () => Response.json({ ready: false, exitCode: 1 }, { status: 500 });
+    };
+    const noContainer = (container: ReturnType<World['container']>) => {
+      container.startAndWaitForPorts = async () => Promise.reject(new Error('there is no container instance available'));
+    };
+    for (const [breakIt, first, retried] of [
+      [exited, { phase: 'failed', final: true }, false],
+      [noContainer, { phase: 'refused', reason: 'unavailable' }, true],
+    ] as const) {
+      const w = world({ state: older });
+      const pullRequestId = crypto.randomUUID();
+      breakIt(w.container(pullRequestId));
+      const run = runPullRequestPreview(w.env, { pullRequestId });
+      await (retried ? expect(run).rejects.toThrow() : expect(run).resolves.toBeUndefined());
+      expect(reports(w)).toEqual([
+        { pullRequestId, commitSha: HEAD, ...first },
+        { pullRequestId, commitSha: HEAD, phase: 'failed' },
+      ]);
+    }
+  });
+
+  it('does not send a report again when apps/api refuses it for another reason', async () => {
+    const w = world({ state: () => new Response(null, { status: 401 }) });
+    const pullRequestId = crypto.randomUUID();
+    w.container(pullRequestId).ready = () => Response.json({ ready: false, exitCode: 1 }, { status: 500 });
+    await expect(runPullRequestPreview(w.env, { pullRequestId })).resolves.toBeUndefined();
+    expect(reports(w)).toHaveLength(1);
   });
 
   it('reports failed once, and does not ask for a retry, when the commit has nothing the supervisor can start', async () => {
@@ -403,10 +581,10 @@ describe('pull request preview jobs on the apps/api queue', () => {
     expect(w.api).toEqual([]);
   });
 
-  it('retries a start job whose build failed', async () => {
+  it('retries a start job whose build the preview system failed', async () => {
     const w = world();
     const pullRequestId = crypto.randomUUID();
-    w.container(pullRequestId).ready = () => Response.json({ ready: false, exitCode: 1 }, { status: 500 });
+    w.container(pullRequestId).startAndWaitForPorts = async () => Promise.reject(new Error('there is no container instance available'));
     const failing = message({ queue: 'ci-jobs', jobName: 'pull-request-preview-start', jobId: uniqueId('pr-fail'), data: { pullRequestId }, maxAttempts: 5 });
     await deliverApiJobs({ messages: [failing] } as unknown as MessageBatch<ApiJobMessage>, w.env);
     expect(failing.retry).toHaveBeenCalledTimes(1);
@@ -713,7 +891,7 @@ describe('metering and lifetime (item 1)', () => {
     const w = world();
     const pullRequestId = crypto.randomUUID();
     w.container(pullRequestId).ready = () => Response.json({ ready: false, exitCode: 1 }, { status: 500 });
-    await expect(runPullRequestPreview(w.env, { pullRequestId })).rejects.toThrow(/exited/);
+    await runPullRequestPreview(w.env, { pullRequestId });
     expect(w.container(pullRequestId).ended).toEqual(['failed']);
   });
 
