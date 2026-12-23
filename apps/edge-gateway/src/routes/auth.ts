@@ -102,7 +102,14 @@ authRoutes.get('/me', requirePrincipal, async (c) => {
   if (row === null) return c.json({ error: { code: 'UNAUTHORIZED', message: 'sign in or present a valid API key' } }, 401);
 
   c.header('cache-control', 'no-store');
-  return c.json({ userId: principal.userId, orgId: principal.orgId, email: row.email, role: principal.role });
+  return c.json({
+    userId: principal.userId,
+    orgId: principal.orgId,
+    email: row.email,
+    role: principal.role,
+    // The web starts a single sign-on session in the organization that signed it in.
+    ...(principal.sso === undefined ? {} : { sso: { organizationId: principal.sso.orgId } }),
+  });
 });
 
 /**

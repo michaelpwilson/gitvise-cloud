@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import { apiContainerEnv, auditSigningConfigured } from '../src/api-container';
 import type { GatewayEnv } from '../src/env';
 
@@ -145,5 +145,22 @@ describe('apiContainerEnv and the platform workspace', () => {
 
   it.each([undefined, '', '  '])('leaves it out when it is %j, so nobody is a platform admin', (value) => {
     expect('FEEDBACK_PLATFORM_WORKSPACE_ID' in workspace(value)).toBe(false);
+  });
+});
+
+describe('a platform workspace that is no organization id', () => {
+  const workspace = (value: string) => apiContainerEnv({ ...base, FEEDBACK_PLATFORM_WORKSPACE_ID: value } as GatewayEnv);
+
+  it('accepts the id of a hosted organization', () => {
+    expect(workspace('org-0123456789abcdef').FEEDBACK_PLATFORM_WORKSPACE_ID).toBe('org-0123456789abcdef');
+  });
+
+  it('is left out, and said once without the value', () => {
+    const warn = vi.spyOn(console, 'warn').mockImplementation(() => {});
+    for (const value of ['gitvise', 'org-', 'org-xyz', '33333333', 'gitvise']) {
+      expect('FEEDBACK_PLATFORM_WORKSPACE_ID' in workspace(value)).toBe(false);
+    }
+    expect(warn.mock.calls).toEqual([[{ event: 'platform_workspace.invalid' }]]);
+    warn.mockRestore();
   });
 });

@@ -45,6 +45,9 @@ const ORGANIZATION_OF = { chat: ['chat_sessions', 'workspace_id'], repository: [
  * For each of these people whose single sign-on session with the chat's or repository's organization has ended: the
  * moment before which a socket of theirs may have been opened by it. Such a socket is closed, and one they are still
  * entitled to opens again on a new ticket.
+ *
+ * Only an ended (revoked) session counts. A lapsed Team, or a person who now holds something of their own, refuses the
+ * session's next request and so any new ticket, but a chat or editor socket already open stays until it closes.
  */
 export async function ssoEndedBefore(
   db: D1Database,

@@ -278,13 +278,22 @@ function secretsContainerEnv(env: GatewayEnv): Pick<ApiContainerEnv, 'SECRETS_EN
   return key === undefined || key === '' ? {} : { SECRETS_ENCRYPTION_KEY: key };
 }
 
+/** A hosted organization's `org-<hex>`, or a UUID. */
+const ORGANIZATION_ID = /^(org-[0-9a-f]+|[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/i;
+let saidInvalidWorkspace = false;
+
 /**
  * The workspace whose owners and admins are apps/api's platform admins (the feedback board, and repair of transferred
- * repositories). Left out when unset or blank, so nobody is. apps/api refuses to start on a value that is not a UUID.
+ * repositories). Left out when unset, blank or not an organization id, so nobody is: apps/api refuses to start on a
+ * value it does not accept.
  */
 function platformContainerEnv(env: GatewayEnv): Pick<ApiContainerEnv, 'FEEDBACK_PLATFORM_WORKSPACE_ID'> {
   const workspaceId = env.FEEDBACK_PLATFORM_WORKSPACE_ID?.trim();
-  return workspaceId === undefined || workspaceId === '' ? {} : { FEEDBACK_PLATFORM_WORKSPACE_ID: workspaceId };
+  if (workspaceId === undefined || workspaceId === '') return {};
+  if (ORGANIZATION_ID.test(workspaceId)) return { FEEDBACK_PLATFORM_WORKSPACE_ID: workspaceId };
+  if (!saidInvalidWorkspace) console.warn({ event: 'platform_workspace.invalid' });
+  saidInvalidWorkspace = true;
+  return {};
 }
 
 export interface PullRequestPreviewSettings {

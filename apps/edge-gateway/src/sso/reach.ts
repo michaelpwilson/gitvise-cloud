@@ -4,12 +4,16 @@ const PERSONAL = `SELECT m.organization_id FROM organization_members m JOIN orga
 
 /**
  * What a person (`?1`) holds outside an organization (`?2`) that its identity provider was never trusted with:
- * repositories of their own, chats in their personal workspace, and credit. Credit is all bought: the free allowances
+ * repositories of their own, and chats, credit and AI provider keys in their personal workspace. Credit is all bought: the free allowances
  * (CI minutes, storage) are never a balance. The standing channels everybody is given count only once the person has
  * written or put a file in one.
  */
 const HELD = {
-  repositories: `EXISTS(SELECT 1 FROM repositories r WHERE r.owner_id = ?1 AND (r.organization_id IS NULL OR r.organization_id <> ?2))`,
+  // One made in an organization they have since left is no longer theirs to remove or move.
+  repositories: `EXISTS(SELECT 1 FROM repositories r WHERE r.owner_id = ?1
+            AND (r.organization_id IS NULL OR (r.organization_id <> ?2
+              AND EXISTS(SELECT 1 FROM organization_members m WHERE m.organization_id = r.organization_id AND m.user_id = ?1))))`,
+  keys: `EXISTS(SELECT 1 FROM organization_provider_keys k WHERE k.organization_id IN (${PERSONAL}))`,
   chats: `EXISTS(SELECT 1 FROM chat_sessions c WHERE c.workspace_id IN (${PERSONAL})
             AND (c.channel_kind IS NULL OR c.channel_kind = 'custom_channel'
               OR EXISTS(SELECT 1 FROM chat_messages g WHERE g.chat_id = c.id AND g.sender_type = 'user')
@@ -20,12 +24,14 @@ const HELD = {
 } as const;
 
 /** One row, one column for each kind of thing held. */
-export const HELD_SQL = `SELECT ${HELD.repositories} AS repositories, ${HELD.chats} AS chats, ${HELD.credit} AS credit`;
+export const HELD_SQL = `SELECT ${HELD.repositories} AS repositories, ${HELD.chats} AS chats, ${HELD.credit} AS credit,
+  ${HELD.keys} AS keys`;
 
 const NAMES = {
   repositories: 'repositories outside this organization',
   chats: 'chats in your personal workspace',
   credit: 'credit in your personal workspace',
+  keys: 'your own AI provider keys in your personal workspace',
 } as const;
 
 /**
@@ -46,11 +52,20 @@ export async function inOtherSharedOrg(db: D1Database, userId: string, orgId: st
                       JOIN repositories r ON r.id = rt.repository_id
                       WHERE t.user_id = ?1 AND r.owner_id <> ?1 AND (r.organization_id IS NULL OR r.organization_id <> ?2))
            OR (EXISTS(SELECT 1 FROM sso_identities i WHERE i.organization_id = ?2 AND i.user_id = ?1 AND i.linked_by = 'self')
-               AND (${HELD.repositories} OR ${HELD.chats} OR ${HELD.credit})) AS reaches`,
+               AND (${HELD.repositories} OR ${HELD.chats} OR ${HELD.credit} OR ${HELD.keys})) AS reaches`,
     )
     .bind(userId, orgId)
     .first<{ reaches: number }>();
   return row?.reaches !== 0;
+}
+
+/** Whether the person connected this organization's single sign-on to an account they already had. */
+export async function linkedByPerson(db: D1Database, userId: string, orgId: string): Promise<boolean> {
+  const row = await db
+    .prepare("SELECT 1 FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2 AND linked_by = 'self'")
+    .bind(orgId, userId)
+    .first();
+  return row !== null;
 }
 
 /**

@@ -34,6 +34,7 @@ import { CLIENT_ADDRESS_HEADER, FORWARDED_CLIENT_ADDRESS_HEADER, forwardedClient
 import { GATEWAY_IDENTITY_HEADERS, setGatewayIdentity } from './auth/gateway-identity';
 import { authRoutes } from './routes/auth';
 import { keyRoutes } from './routes/keys';
+import { linkedByPerson } from './sso/reach';
 import { chatWorkspaces, publishingCheck, refusedInSsoSession } from './sso/restricted-routes';
 import { ssoSettingsRoutes } from './sso/settings-routes';
 import { internalRoutes } from './internal/routes';
@@ -154,9 +155,12 @@ app.use('*', async (c, next) => {
   const publishes = refused ? undefined : publishingCheck(c.req.method, pathname);
   const chats = refused ? [] : chatWorkspaces(c.req.method, pathname);
   if (!refused && publishes === undefined && chats.length === 0) return next();
-  const sso = (await resolvePrincipal(c))?.sso;
-  if (sso === undefined) return next();
-  const elsewhere = chats.some((workspace) => workspace !== sso.orgId.toLowerCase());
+  const principal = await resolvePrincipal(c);
+  if (principal?.sso === undefined) return next();
+  const { sso, userId } = principal;
+  // An account single sign-on made has no other way to sign in, and nothing the provider was not trusted with.
+  const elsewhere =
+    chats.some((workspace) => workspace !== sso.orgId.toLowerCase()) && (await linkedByPerson(c.env.D1, userId, sso.orgId));
   if (!refused && !elsewhere && (publishes === undefined || !(await publishes(c.req.raw)))) return next();
   return c.json({ error: { code: 'SSO_SESSION', message: 'Sign in with your password or passkey to change this.' } }, 403);
 });

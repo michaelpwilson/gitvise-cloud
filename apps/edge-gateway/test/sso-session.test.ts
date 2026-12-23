@@ -668,6 +668,11 @@ const HOLDINGS: ReadonlyArray<readonly [string, string, Holding]> = [
   ['credit in the workspace', 'credit', (p) => wallet('org', p.orgId, 1)],
   ['credit of their own', 'credit', (p) => wallet('user', p.userId, 1)],
   ['bought credit not yet carried over', 'credit', (p) => run('UPDATE organizations SET topup_credits_remaining_pence = 5 WHERE id = ?1', p.orgId)],
+  [
+    'a provider key of their own',
+    'keys',
+    (p) => run("INSERT INTO organization_provider_keys (organization_id, provider, key_sealed) VALUES (?1, 'anthropic', 'sealed')", p.orgId),
+  ],
   ['a build chat', 'chats', (p) => chat(p.orgId, p.userId, null)],
   ['a channel they made', 'chats', (p) => chat(p.orgId, p.userId, 'custom_channel')],
   ['a line they wrote in a standing channel', 'chats', async (p) => said(p.orgId, await chat(p.orgId, p.userId, 'system_channel'), 'user')],
@@ -726,6 +731,18 @@ describe('what a person has of their own, and the company provider', () => {
     expect(await me(made.sso)).toBe(200);
   });
 
+  it('does not count a repository left behind in an organization the person is no longer in', async () => {
+    const made = await world();
+    await identity(made.orgId, made.account.userId, 'self');
+    const left = await organization();
+    await addTo(left, made.account.userId);
+    await repository(made.account.userId, left);
+    expect((await refusal(made)).message).toContain('repositories');
+    await run('DELETE FROM organization_members WHERE organization_id = ?1 AND user_id = ?2', left, made.account.userId);
+    expect((await refusal(made)).message).not.toContain('repositories');
+    expect(await me(made.sso)).toBe(200);
+  });
+
   it('leaves an account single sign-on made as it is', async () => {
     const made = await world();
     await identity(made.orgId, made.account.userId, 'jit');
@@ -741,8 +758,15 @@ describe('what a person has of their own, and the company provider', () => {
 });
 
 describe('a chat begun from a single sign-on session', () => {
+  it.each(['chats', 'chats/channels'])('can be anywhere for an account single sign-on made: %s', async (path) => {
+    const { orgId, account, sso } = await world();
+    await identity(orgId, account.userId, 'jit');
+    expect((await send(sso, 'POST', `/api/workspaces/${account.orgId}/${path}`)).status).toBe(201);
+  });
+
   it.each(['chats', 'chats/channels'])('cannot be in another workspace: %s', async (path) => {
     const { orgId, account, sso } = await world();
+    await identity(orgId, account.userId, 'self');
     forwarded.length = 0;
     for (const spelling of [`/api/workspaces/${account.orgId}/${path}`, `/API/workspaces/${account.orgId.toUpperCase()}/${path}/`]) {
       const response = await send(sso, 'POST', spelling);
@@ -825,5 +849,14 @@ describe('the open sockets of single sign-on sessions that are ended', () => {
     expect(await ssoEndedBefore(DB, 'repository', repoId, [account.userId])).toEqual(new Map([[account.userId, 101_000]]));
     expect((await ssoEndedBefore(DB, 'chat', elsewhere, [account.userId])).size).toBe(0);
     expect((await removedFromChat(DB, chatId, [account.userId])).size).toBe(0);
+  });
+});
+
+describe('who is signed in', () => {
+  it('names the organization of a single sign-on session, and of no other', async () => {
+    const { orgId, account, sso } = await world();
+    const answer = async (of: { cookie: string }) => (await (await send(of, 'GET', '/api/auth/me')).json()) as { sso?: unknown };
+    expect((await answer(sso)).sso).toEqual({ organizationId: orgId });
+    expect('sso' in (await answer(account))).toBe(false);
   });
 });
