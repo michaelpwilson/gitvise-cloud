@@ -8,6 +8,7 @@ import {
   type CreditsSqlTransport,
   type TokenRates,
 } from '@galelight/usage-credits';
+import { NotingCapRefusals } from './cap-refusals';
 import { runBatch, runQuery, type D1WireStatement } from '../internal/d1';
 
 /**
@@ -45,7 +46,7 @@ function bindable(value: unknown): string | number | null {
 }
 
 export function createUsageCreditsStore(db: D1Database): UsageCreditsStore {
-  return new UsageCreditsStore(d1CreditsTransport(db), { now: () => Date.now() }, () => crypto.randomUUID());
+  return new NotingCapRefusals(db, d1CreditsTransport(db), { now: () => Date.now() }, () => crypto.randomUUID());
 }
 
 /** The two ledger types a model call can post. */

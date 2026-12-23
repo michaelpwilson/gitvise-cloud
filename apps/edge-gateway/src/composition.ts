@@ -105,6 +105,7 @@ export function createEdgeServices(env: GatewayEnv): EdgeServices {
     describeModel: (tier, external) => (external ? `external:${fallback?.model ?? ''}` : (models[tier] ?? tier)),
     // A teammate's saved model, run on Workers AI or on the workspace's own provider key.
     route: agentRouter({
+      enforced: usageCreditsEnforced(env),
       db: env.D1,
       secretsKey: env.SECRETS_ENCRYPTION_KEY,
       workersAi: (model, request) =>
