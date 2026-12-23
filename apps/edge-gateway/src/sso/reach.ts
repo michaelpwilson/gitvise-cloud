@@ -24,3 +24,12 @@ export async function inOtherSharedOrg(db: D1Database, userId: string, orgId: st
     .first<{ reaches: number }>();
   return row?.reaches !== 0;
 }
+
+/** Whether a person owns a repository that is not this organization's: asked before they may connect its provider. */
+export async function ownsOutside(db: D1Database, userId: string, orgId: string): Promise<boolean> {
+  const row = await db
+    .prepare('SELECT 1 FROM repositories WHERE owner_id = ?1 AND (organization_id IS NULL OR organization_id <> ?2) LIMIT 1')
+    .bind(userId, orgId)
+    .first();
+  return row !== null;
+}

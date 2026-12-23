@@ -10,6 +10,7 @@ import {
   SESSION_COOKIE_ATTRIBUTES,
   sessionIdFromCookie,
 } from '../auth/principal';
+import { ssoSignInRoutes } from './sso-sign-in';
 import { homeOrg } from '../auth/current-org';
 import { sessionSecret, startSession, unconfigured } from '../auth/session-issue';
 import { beginPasswordAttempt } from '../auth/password-attempts';
@@ -25,6 +26,7 @@ import { hostedSignInRoutes } from './hosted-sign-in';
  * See ./signup.ts. It is the only way a password account is made.
  */
 export const authRoutes = new Hono<AppEnv>();
+authRoutes.route('/sso', ssoSignInRoutes);
 
 authRoutes.route('/signup', signupRoutes);
 authRoutes.route('/onboarding', onboardingRoutes);
@@ -93,8 +95,8 @@ authRoutes.post('/login', async (c) => {
  */
 authRoutes.get('/me', requirePrincipal, async (c) => {
   const principal = c.get('principal');
-  const row = await c.env.D1.prepare('SELECT email FROM users WHERE id = ?1 AND org_id = ?2')
-    .bind(principal.userId, principal.orgId)
+  const row = await c.env.D1.prepare('SELECT email FROM users WHERE id = ?1')
+    .bind(principal.userId)
     .first<{ email: string }>();
   // A valid session for a user who no longer exists is not a signed-in user.
   if (row === null) return c.json({ error: { code: 'UNAUTHORIZED', message: 'sign in or present a valid API key' } }, 401);

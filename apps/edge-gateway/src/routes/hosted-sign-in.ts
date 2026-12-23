@@ -189,7 +189,7 @@ async function signInAccount(c: Context<AppEnv>, userId: unknown): Promise<SignI
  * A return path on this site, or `/`. apps/api stored it at the start of the sign-in and the web app checks it once
  * more before it redirects. This keeps the gateway from ever handing on an address on another site.
  */
-function sameSitePath(value: unknown): string {
+export function sameSitePath(value: unknown): string {
   if (typeof value !== 'string' || value.length > 2048) return '/';
   if (!value.startsWith('/') || value.startsWith('//') || /[\\\u0000-\u001f]/.test(value)) return '/';
   return value;

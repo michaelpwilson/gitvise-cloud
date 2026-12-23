@@ -33,7 +33,7 @@ export const SIGN_IN_ATTEMPTS_PER_MINUTE = 10;
 const SIGN_IN_WINDOW_MS = 60_000;
 
 /** The sign-in routes that are counted. Each has its own counter, so one GitHub sign-in (a start and an exchange) costs one of each. */
-export type SignInRoute = 'password' | 'passkey-verify' | 'github-start' | 'github-exchange';
+export type SignInRoute = 'password' | 'passkey-verify' | 'github-start' | 'github-exchange' | 'sso-start' | 'sso-callback';
 
 /**
  * The tighter limit on sign-in attempts: ten a minute for each client address on each sign-in route. It is counted

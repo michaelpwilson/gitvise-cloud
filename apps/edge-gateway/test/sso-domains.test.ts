@@ -253,6 +253,13 @@ describe('proving a domain', () => {
     expect((await verify(other.orgId, other.owner, holder.domain)).status).toBe(200);
     expect((await domainRow(holder.orgId, holder.domain))?.verified_at).toBeNull();
     expect((await domainRow(other.orgId, holder.domain))?.verified_at).toBeGreaterThan(0);
+    // The organization that lost it has that on its own log, without the name of the one that took it.
+    const lost = await testEnv.D1.prepare(
+      "SELECT organization_id, data FROM audit_pending_records WHERE kind = 'sso.domain_lost' AND organization_id IN (?1, ?2)",
+    )
+      .bind(holder.orgId, other.orgId)
+      .all<{ organization_id: string; data: string }>();
+    expect(lost.results.map((row) => [row.organization_id, JSON.parse(row.data)])).toEqual([[holder.orgId, { domain: holder.domain }]]);
   });
 
   it('unverifies its own proof when asked to verify and the record is gone', async () => {

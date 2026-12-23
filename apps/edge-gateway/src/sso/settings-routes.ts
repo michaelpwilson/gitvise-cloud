@@ -1,17 +1,20 @@
 import { GalelightError } from '@galelight/core';
 import { Hono, type Context, type MiddlewareHandler } from 'hono';
+import { getCookie } from 'hono/cookie';
 import type { AppEnv } from '../app-env';
-import { requireOwner } from '../auth/principal';
+import { requireOwner, SESSION_COOKIE, sessionIdFromCookie } from '../auth/principal';
 import { accountFor } from '../billing/credit-routes';
 import { findTeam, hasTeam } from '../billing/credit-checkout';
 import { base64url, randomBytes } from '../crypto';
 import { isUniqueViolation, readJson } from '../http';
-import { tooManyRequests } from '../rate-limit';
+import { limitSignIn, tooManyRequests } from '../rate-limit';
+import { beginSsoSignIn } from '../routes/sso-sign-in';
 import { publicAppUrl } from '../routes/signup';
 import { owedAudit } from './audit';
 import { challengeRecord, checkDomainRecord, claimableDomain, unprove, type DomainClaim } from './domain-proof';
 import { discover, issuerAllowed, microsoftSignIn, refused, SsoRefused } from './oidc';
 import { ownHosts, publicFetch, publicHttpsUrl } from './public-fetch';
+import { inOtherSharedOrg, ownsOutside } from './reach';
 import { openSecret, sealSecret, usableSecretsKey } from './secret';
 
 /**
@@ -201,8 +204,26 @@ ssoSettingsRoutes.post('/orgs/:orgId/domains/:domain/verify', member, shared, re
       claim.domain,
       now,
     );
-    const moved = holder === null ? [] : [unprove(db, holder, now)];
-    proved = (await db.batch([...moved, prove, recorded]))[moved.length];
+    // The organization that loses the domain has it on its own log. Who took it is not named there.
+    const moved =
+      holder === null
+        ? []
+        : [
+            unprove(db, holder, now),
+            prove,
+            recorded,
+            owedAudit(
+              db,
+              holder.organization_id,
+              'sso.domain_lost',
+              `SELECT json_object('domain', ?6) AS data FROM sso_domains
+                WHERE organization_id = ?7 AND domain = ?6 AND verified_at = ?8`,
+              claim.domain,
+              orgId,
+              now,
+            ),
+          ];
+    proved = (await db.batch(holder === null ? [prove, recorded] : moved))[holder === null ? 0 : 1];
   } catch (error) {
     if (isUniqueViolation(error)) throw new GalelightError('CONFLICT', taken);
     throw error;
@@ -349,7 +370,20 @@ ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, r
       : endSessions(db, orgId, 'EXISTS (SELECT 1 FROM sso_connections WHERE organization_id = ?1 AND client_secret_sealed = ?2)', sealed)),
   ]);
   if (written?.meta.changes !== 1) throw new GalelightError('CONFLICT', 'the connection changed while it was being saved: try again');
-  return c.json({ issuer: found, clientId, hasSecret: true, enabled });
+  // A new provider names people differently, so a removal is then known only by the person's account and address.
+  const stale = await db
+    .prepare('SELECT 1 FROM sso_identities WHERE organization_id = ?1 AND removed_at IS NOT NULL AND issuer <> ?2 LIMIT 1')
+    .bind(orgId, found)
+    .first();
+  return c.json({
+    issuer: found,
+    clientId,
+    hasSecret: true,
+    enabled,
+    ...(stale === null
+      ? {}
+      : { warning: 'People removed earlier stay out while this provider gives the same email address for them.' }),
+  });
 });
 
 /** Removes the provider, with or without a Team. People an owner removed stay removed. */
@@ -369,6 +403,35 @@ ssoSettingsRoutes.delete('/orgs/:orgId/connection', member, shared, requireOwner
     db.prepare('DELETE FROM sso_identities WHERE organization_id = ?1 AND removed_at IS NULL').bind(orgId),
   ]);
   return c.body(null, 204);
+});
+
+/**
+ * Starts connecting the caller's own account to the provider. Refused here, with the reason, for a person single sign-on
+ * would never let in: whoever runs the provider must not reach what is theirs or another organization's.
+ */
+ssoSettingsRoutes.post('/orgs/:orgId/link', member, shared, requireTeam, async (c) => {
+  const { orgId, userId } = c.get('principal');
+  const limited = await limitSignIn(c, 'sso-start');
+  if (limited !== undefined) return limited;
+  const db = c.env.D1;
+  const body = await readJson<{ callbackUrl?: unknown } | null>(c.req.raw);
+  if (await ownsOutside(db, userId, orgId)) {
+    throw new GalelightError(
+      'CONFLICT',
+      'You own repositories outside this organization, and your company\u2019s identity provider must not reach them, so keep signing in with your password or passkey.',
+    );
+  }
+  if (await inOtherSharedOrg(db, userId, orgId)) {
+    throw new GalelightError('CONFLICT', 'You also have access outside this organization, so keep signing in with your password or passkey.');
+  }
+  const sessionId = await sessionIdFromCookie(c.env, getCookie(c, SESSION_COOKIE));
+  if (sessionId === undefined) throw new GalelightError('CONFLICT', 'sign in again, then connect single sign-on');
+  try {
+    return await beginSsoSignIn(c, orgId, body?.callbackUrl, { userId, sessionId });
+  } catch (error) {
+    if (!(error instanceof SsoRefused)) refused('failed');
+    throw new GalelightError('CONFLICT', 'single sign-on could not be started: ask an owner to check the settings');
+  }
 });
 
 /**
@@ -411,7 +474,8 @@ ssoSettingsRoutes.delete('/orgs/:orgId/removed/:userId', member, shared, require
   const { orgId, userId } = c.get('principal');
   const db = c.env.D1;
   const person = c.req.param('userId');
-  const [, removed] = await db.batch([
+  const saved = '(SELECT issuer FROM sso_connections WHERE organization_id = ?1)';
+  const [, forgotten, restored] = await db.batch([
     owedAudit(
       db,
       orgId,
@@ -421,8 +485,15 @@ ssoSettingsRoutes.delete('/orgs/:orgId/removed/:userId', member, shared, require
       userId,
       person,
     ),
-    db.prepare('DELETE FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NOT NULL').bind(orgId, person),
+    // An identity from a provider that is no longer saved says nothing now, and goes. The saved provider's one is the
+    // person's again, so they can be let back in.
+    db
+      .prepare(`DELETE FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NOT NULL AND issuer IS NOT ${saved}`)
+      .bind(orgId, person),
+    db
+      .prepare('UPDATE sso_identities SET removed_at = NULL WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NOT NULL')
+      .bind(orgId, person),
   ]);
-  if (removed?.meta.changes === 0) return c.json({ error: { code: 'NOT_FOUND', message: 'no such removed person' } }, 404);
+  if (forgotten?.meta.changes === 0 && restored?.meta.changes === 0) return c.json({ error: { code: 'NOT_FOUND', message: 'no such removed person' } }, 404);
   return c.body(null, 204);
 });

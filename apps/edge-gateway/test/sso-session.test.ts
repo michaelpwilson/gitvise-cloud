@@ -338,29 +338,34 @@ const identities = (orgId: string, userId: string) =>
   count('SELECT COUNT(*) AS n FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2', orgId, userId);
 
 describe('a single sign-on session made with startSession', () => {
-  it('writes the session and what goes with it in one batch', async () => {
+  it('writes the session with its mark, and nothing once the connection is off', async () => {
     const account = await registerAccount(env);
+    const orgId = await organization();
+    const connectionId = crypto.randomUUID();
+    await DB.prepare(
+      `INSERT INTO sso_connections (organization_id, id, issuer, client_id, client_secret_sealed, enabled, updated_by, updated_at)
+       VALUES (?1, ?2, 'https://idp.test', 'c', 'x', 1, ?3, 1)`,
+    )
+      .bind(orgId, connectionId, account.userId)
+      .run();
     const before = await count('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?1', account.userId);
-    const start = (statement: (sessionId: string) => D1PreparedStatement) => {
+    const start = () => {
       const probe = new Hono<AppEnv>().get('/', async (c) => {
-        await startSession(c, TEST_SECRETS.SESSION_SECRET, { userId: account.userId, orgId: account.orgId, role: 'owner' }, (sessionId) => [
-          statement(sessionId),
-        ]);
-        return c.body(null, 204);
+        const claims = { userId: account.userId, orgId, role: 'owner' as const };
+        return c.json(await startSession(c, TEST_SECRETS.SESSION_SECRET, claims, { connectionId }));
       });
       return Promise.resolve(probe.request('/', {}, env));
     };
 
-    const failed = await start(() => DB.prepare('INSERT INTO sso_sessions (session_id) VALUES (NULL)'));
-    expect(failed.status).toBe(500);
-    expect(failed.headers.get('set-cookie')).toBeNull();
-    expect(await count('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?1', account.userId)).toBe(before);
-
-    const made = await start((sessionId) =>
-      DB.prepare("INSERT INTO sso_sessions (session_id, organization_id, connection_id) VALUES (?1, 'o', 'c')").bind(sessionId),
-    );
+    const made = await start();
     const sessionId = (await sessionIdFromCookie(env, sessionCookie(made).slice('gv_session='.length)))!;
     expect(await marked(sessionId)).toBe(1);
+
+    await DB.prepare('UPDATE sso_connections SET enabled = 0 WHERE organization_id = ?1').bind(orgId).run();
+    const refused = await start();
+    expect(await refused.json()).toBe(false);
+    expect(refused.headers.get('set-cookie')).toBeNull();
+    expect(await count('SELECT COUNT(*) AS n FROM sessions WHERE user_id = ?1', account.userId)).toBe(before + 1);
   });
 });
 

@@ -23,8 +23,9 @@ interface StatusRow {
 }
 
 onboardingRoutes.get('/', requirePrincipal, async (c) => {
-  const { orgId, userId } = c.get('principal');
-  const row = await loadStatus(c.env.D1, userId, orgId);
+  const { orgId, userId, sso } = c.get('principal');
+  // Single sign-on signs a person into the team, and onboarding is about their account.
+  const row = await loadStatus(c.env.D1, userId, sso === undefined ? orgId : null);
   if (row === null) throw new GalelightError('NOT_FOUND', 'no account for this session');
   c.header('cache-control', 'no-store');
   return c.json(toResponse(row));
@@ -53,14 +54,14 @@ onboardingRoutes.post('/plan', requireSession, requireOwner, async (c) => {
   return c.json(toResponse(next));
 });
 
-async function loadStatus(db: D1Database, userId: string, orgId: string): Promise<StatusRow | null> {
+async function loadStatus(db: D1Database, userId: string, orgId: string | null): Promise<StatusRow | null> {
   return db
     .prepare(
       `SELECT u.email, o.tier, u.plan_choice, u.seat_choice, u.checkout_started_at, u.passkey_required,
               json_array_length(u.webauthn_credentials) AS passkeys
          FROM users u
          JOIN organizations o ON o.id = u.org_id
-        WHERE u.id = ?1 AND u.org_id = ?2`,
+        WHERE u.id = ?1 AND (?2 IS NULL OR u.org_id = ?2)`,
     )
     .bind(userId, orgId)
     .first<StatusRow>();

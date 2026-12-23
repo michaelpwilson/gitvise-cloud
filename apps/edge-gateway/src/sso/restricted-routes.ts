@@ -219,6 +219,8 @@ export const SSO_ALLOWED: readonly SsoRoute[] = [
     'POST /api/auth/login',
     'POST /api/auth/passkey/verify',
     'POST /api/auth/github/exchange',
+    'POST /api/auth/sso/start',
+    'POST /api/auth/sso/callback/{}',
     'POST /api/v1/auth/assertion/options',
     'POST /api/v1/auth/github/start',
   ),
@@ -344,6 +346,7 @@ export const SSO_REFUSED: readonly SsoRoute[] = [
     'PUT /api/sso/orgs/{}/connection',
     'DELETE /api/sso/orgs/{}/connection',
     'DELETE /api/sso/orgs/{}/removed/{}',
+    'POST /api/sso/orgs/{}/link',
   ),
   ...because(
     'a way to sign in that the web app does not use on the hosted product',

@@ -16,27 +16,38 @@ export function unconfigured(c: Context<AppEnv>): Response {
 }
 
 /**
- * Records a session row, then sets a cookie that points at it. The row is what makes the session valid. What `also`
- * returns is written in the same batch, so a session never exists without what says what kind it is.
+ * Records a session row, then sets a cookie that points at it. The row is what makes the session valid.
+ *
+ * With `sso`, the session is one single sign-on made: its mark is written in the same batch, so it never exists without
+ * what says what kind it is, and only while that connection is still the organization's and on. Answers false, with
+ * nothing written and no cookie, when it is not.
  */
 export async function startSession(
   c: Context<AppEnv>,
   secret: string,
   claims: { readonly userId: string; readonly orgId: string; readonly role: Role },
-  also?: (sessionId: string) => D1PreparedStatement[],
-): Promise<void> {
+  sso?: { readonly connectionId: string },
+): Promise<boolean> {
   const sid = `ses-${randomHex(16)}`;
   const exp = Math.floor(Date.now() / 1000) + SESSION_TTL_SECONDS;
-  await c.env.D1.batch([
-    c.env.D1.prepare('INSERT INTO sessions (id, user_id, org_id, role, expires_at) VALUES (?1, ?2, ?3, ?4, ?5)').bind(
-      sid,
-      claims.userId,
-      claims.orgId,
-      claims.role,
-      exp,
-    ),
-    ...(also?.(sid) ?? []),
-  ]);
+  const db = c.env.D1;
+  const columns = 'INSERT INTO sessions (id, user_id, org_id, role, expires_at)';
+  const values = [sid, claims.userId, claims.orgId, claims.role, exp] as const;
+  if (sso === undefined) {
+    await db.prepare(`${columns} VALUES (?1, ?2, ?3, ?4, ?5)`).bind(...values).run();
+  } else {
+    const [, made] = await db.batch([
+      db
+        .prepare(
+          `INSERT INTO sso_sessions (session_id, organization_id, connection_id)
+           SELECT ?1, organization_id, id FROM sso_connections WHERE organization_id = ?2 AND id = ?3 AND enabled = 1`,
+        )
+        .bind(sid, claims.orgId, sso.connectionId),
+      db.prepare(`${columns} SELECT ?1, ?2, ?3, ?4, ?5 WHERE EXISTS(SELECT 1 FROM sso_sessions WHERE session_id = ?1)`).bind(...values),
+    ]);
+    if (made?.meta.changes !== 1) return false;
+  }
   const token = await signToken({ sid, sub: claims.userId, org: claims.orgId, role: claims.role, exp }, secret);
   setCookie(c, SESSION_COOKIE, token, { ...SESSION_COOKIE_ATTRIBUTES, maxAge: SESSION_TTL_SECONDS });
+  return true;
 }
