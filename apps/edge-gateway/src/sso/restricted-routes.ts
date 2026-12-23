@@ -369,6 +369,7 @@ export const SSO_REFUSED: readonly SsoRoute[] = [
     'POST /api/webhooks/stripe',
     'POST /api/admin/reconcile',
   ),
+  ...because('a repair of repositories across the whole platform', 'POST /api/v1/platform/transferred-repositories/{}/repair'),
 ];
 
 const READS = new Set(['GET', 'HEAD', 'OPTIONS']);
