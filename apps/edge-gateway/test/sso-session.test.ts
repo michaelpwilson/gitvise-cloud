@@ -6,7 +6,7 @@ import { sessionIdFromCookie } from '../src/auth/principal';
 import { startSession } from '../src/auth/session-issue';
 import type { GatewayEnv } from '../src/env';
 import { hashRecoveryToken } from '../src/routes/recovery';
-import { SSO_PERMITTED, SSO_RESTRICTED } from '../src/sso/restricted-routes';
+import { SSO_ALLOWED, SSO_REFUSED, type SsoRoute } from '../src/sso/restricted-routes';
 import { httpEnv, TEST_SECRETS, testEnv } from './support/bindings';
 import { registerAccount, sessionCookie, TEST_PASSWORD, type Account } from './support/auth';
 
@@ -16,12 +16,16 @@ const WEB = 'https://web.example.test';
 
 /** Stands in for the apps/api container and records what reached it. */
 const forwarded: string[] = [];
+const bodies: string[] = [];
+const headersSeen: Headers[] = [];
 const env: GatewayEnv = httpEnv({
   PUBLIC_APP_URL: WEB,
   GitViseApiContainer: {
     getByName: () => ({
       fetch: async (request: Request) => {
         forwarded.push(`${request.method} ${new URL(request.url).pathname}`);
+        headersSeen.push(request.headers);
+        bodies.push(await request.text());
         return new Response('{}', { status: 201 });
       },
     }),
@@ -113,20 +117,50 @@ async function world(role = 'member'): Promise<World> {
 }
 
 /** A path as listed, made concrete. */
-const concrete = (path: string) => path.replace('/**', '').replaceAll('{}', 'x');
+const concrete = (path: string) => path.replace('/**', '/x').replaceAll('{}', 'x');
+/** Task 5 adds removing a member to apps/api. It is decided here before it exists. */
+const COMING = ['DELETE /api/v1/organizations/{}/members/{}'];
+const named = (route: { method: string; path: string }) => `${route.method} ${route.path}`;
+/** A repository write that carries a setting is judged by its body too. */
+const bodyFor = (path: string) => (path.endsWith('/visibility') ? { visibility: 'private' } : {});
 const code = async (response: Response) => ((await response.json().catch(() => ({}))) as { error?: { code?: string } }).error?.code;
 
 describe('what a single sign-on session may not change', () => {
-  it.each(SSO_RESTRICTED)('refuses a write to $path in an SSO session, and allows it in a password session', async ({ path }) => {
-    const { account, sso } = await world();
-    const paths = path.endsWith('/**') ? [concrete(path), `${concrete(path)}/more`] : [concrete(path)];
-    for (const target of paths) {
-      for (const method of ['POST', 'PUT', 'PATCH', 'DELETE']) {
-        const refused = await send(sso, method, target);
-        expect([method, target, refused.status, await code(refused)]).toEqual([method, target, 403, 'SSO_SESSION']);
-        expect(await code(await send(account, method, target))).not.toBe('SSO_SESSION');
-      }
+  it.each(SSO_REFUSED.filter((route) => route.method !== '*'))(
+    'refuses $method $path in an SSO session, and not in a password session',
+    async ({ method, path }) => {
+      const { account, sso } = await world();
+      const refused = await send(sso, method, concrete(path));
+      expect([refused.status, await code(refused)]).toEqual([403, 'SSO_SESSION']);
+      expect(await code(await send(account, method, concrete(path)))).not.toBe('SSO_SESSION');
+    },
+  );
+
+  it('lets an SSO session through to every route that is allowed', async () => {
+    const { sso } = await world();
+    const stopped: string[] = [];
+    for (const route of SSO_ALLOWED) {
+      // These sign out or unlink, which would end the session before the next route is tried.
+      if (route.path.endsWith('/logout') || route.path.endsWith('/session') || route.path.endsWith('/link')) continue;
+      const response = await send(sso, route.method, concrete(route.path), bodyFor(route.path));
+      if ((await code(response)) === 'SSO_SESSION') stopped.push(named(route));
     }
+    expect(stopped).toEqual([]);
+  });
+
+  it.each([
+    ['POST', '/api/v1/something-nobody-decided'],
+    ['DELETE', '/api/v1/repositories/r1/branches'],
+    ['PUT', '/api/v1/repositories/r1/issues'],
+    ['POST', '/o/r.git/git-receive-pack'],
+    ['PATCH', '/v1/realtime/rooms/a/b'],
+    ['POST', '/api/v1/repositories/r1%2Faccess/issues'],
+  ])('refuses %s %s, which is on neither list or not as written', async (method, path) => {
+    const { sso } = await world();
+    forwarded.length = 0;
+    const response = await send(sso, method, path);
+    expect([response.status, await code(response)]).toEqual([403, 'SSO_SESSION']);
+    expect(forwarded).toEqual([]);
   });
 
   it.each([
@@ -165,36 +199,43 @@ describe('what a single sign-on session may not change', () => {
     expect(await me(sso)).toBe(401);
   });
 
-  it('lists every route that could make something lasting', () => {
-    const GROUPS = /^\/api\/(v1\/)?(auth|user|push|keys|sso)(\/|$)|token|key|credential|passkey|password|secret|hook|access|transfer|members|bots|mcp-servers|oauth|grant|mfa|two-factor|organizations$/;
-    const writes = [...apiWrites(testEnv.TEST_OPENAPI), ...gatewayWrites()].filter((path) => GROUPS.test(path));
-    const listed = [...SSO_RESTRICTED, ...SSO_PERMITTED].map((entry) => entry.path);
-    expect(writes.filter((path) => !listed.some((entry) => covers(entry, path)))).toEqual([]);
-    // Removing a member is added to apps/api beside this list, and is restricted before it exists.
-    const coming = ['/api/v1/organizations/{}/members/{}'];
-    expect(listed.filter((entry) => !coming.includes(entry) && !writes.some((path) => covers(entry, path)))).toEqual([]);
-    expect(SSO_PERMITTED.filter((entry) => entry.reason.length < 10)).toEqual([]);
+  it('has decided every write route of apps/api and of this Worker', () => {
+    const writes = [...apiWrites(testEnv.TEST_OPENAPI), ...gatewayWrites()];
+    const listed = [...SSO_ALLOWED, ...SSO_REFUSED];
+    const decisions = (write: Write) => listed.filter((entry) => covers(entry, write)).length;
+    expect(writes.filter((write) => decisions(write) !== 1).map(named)).toEqual([]);
+    expect(listed.filter((entry) => !COMING.includes(named(entry)) && !writes.some((write) => covers(entry, write))).map(named)).toEqual([]);
+    expect(listed.filter((entry) => entry.reason.length < 7)).toEqual([]);
   });
 });
 
 const WRITES = ['post', 'put', 'patch', 'delete'];
 
-function apiWrites(spec: { paths: Record<string, Record<string, unknown>> }): string[] {
-  return Object.entries(spec.paths)
-    .filter(([, operations]) => Object.keys(operations).some((method) => WRITES.includes(method)))
-    .map(([path]) => path.replace(/\{[^}]*\}/g, '{}'));
+interface Write {
+  readonly method: string;
+  readonly path: string;
+}
+
+function apiWrites(spec: { paths: Record<string, Record<string, unknown>> }): Write[] {
+  return Object.entries(spec.paths).flatMap(([path, operations]) =>
+    Object.keys(operations)
+      .filter((method) => WRITES.includes(method))
+      .map((method) => ({ method: method.toUpperCase(), path: path.replace(/\{[^}]*\}/g, '{}') })),
+  );
 }
 
 /** The gateway's own writes. An `ALL` route ending in `*` is a middleware or a catch-all, not a route of its own. */
-function gatewayWrites(): string[] {
-  return app.routes
+function gatewayWrites(): Write[] {
+  const all = app.routes
     .filter(({ method, path }) => WRITES.includes(method.toLowerCase()) || (method === 'ALL' && !path.endsWith('*')))
-    .map(({ path }) => path.replace(/:[^/]+/g, '{}'));
+    .map(({ method, path }) => `${method} ${path.replace(/:[^/]+/g, '{}')}`);
+  return [...new Set(all)].map((route) => ({ method: route.split(' ')[0]!, path: route.split(' ')[1]! }));
 }
 
-function covers(entry: string, path: string): boolean {
-  const wanted = entry.split('/');
-  const found = path.split('/');
+function covers(entry: SsoRoute, write: Write): boolean {
+  if (entry.method !== '*' && entry.method !== write.method) return false;
+  const wanted = entry.path.split('/');
+  const found = write.path.split('/');
   if (wanted.at(-1) === '**') {
     wanted.pop();
     found.length = Math.min(found.length, wanted.length);
@@ -212,6 +253,10 @@ const grant = (userId: string, repoId: string) =>
   run("INSERT INTO repository_access (user_id, repo_id, role) VALUES (?1, ?2, 'write')", userId, repoId);
 
 const ENDS: Record<string, (w: World) => Promise<unknown>> = {
+  'a repository of their own, having connected the sign-in themselves': async ({ orgId, account }) => {
+    await identity(orgId, account.userId, 'self');
+    await repository(account.userId, null);
+  },
   'membership removed': ({ orgId, account }) =>
     run('DELETE FROM organization_members WHERE organization_id = ?1 AND user_id = ?2', orgId, account.userId),
   'connection deleted': ({ orgId }) => run('DELETE FROM sso_connections WHERE organization_id = ?1', orgId),
@@ -415,5 +460,119 @@ describe('a connection that is turned off, removed or moved', () => {
     await run('DELETE FROM sessions WHERE id = ?1', gone.sessionId);
     await signIn(account.email);
     expect([await logins(orgId), await marked(gone.sessionId), await marked(sso.sessionId)]).toEqual([1, 0, 1]);
+  });
+});
+
+describe('making a repository public', () => {
+  const write = (cookie: string, method: string, path: string, body: BodyInit, headers: Record<string, string> = {}) =>
+    Promise.resolve(app.request(path, { method, headers: { 'content-type': 'application/json', cookie, ...headers }, body }, env));
+
+  it.each([
+    ['PATCH', '/api/v1/repositories/r1/visibility', '{"visibility":"public"}'],
+    ['PATCH', '/api/v1/repositories/r1/%76isibility/', '{"visibility":"public"}'],
+    ['PATCH', '/api/v1/repositories/r1', '{"isPrivate":false}'],
+    ['PATCH', '/API/V1/repositories/r1;x', '{"name":"n","isPrivate":false}'],
+    ['PATCH', '/api/v1/repositories/r1', '\uFEFF {"is\\u0050rivate":false}'],
+    ['POST', '/api/v1/repositories', '{"name":"n","isPrivate":false}'],
+    ['PATCH', '/api/v1/repositories/r1', 'not json'],
+    ['PATCH', '/api/v1/repositories/r1/visibility', ''],
+    ['POST', '/api/v1/repositories', '{"name":"n","isPrivate":"false"}'],
+  ])('is refused to an SSO session: %s %s %s', async (method, path, body) => {
+    const { account, sso } = await world();
+    forwarded.length = 0;
+    const refused = await write(sso.cookie, method, path, body);
+    expect([refused.status, await code(refused)]).toEqual([403, 'SSO_SESSION']);
+    expect(forwarded).toEqual([]);
+    expect((await write(account.cookie, method, path, body)).status).toBe(201);
+  });
+
+  it.each([
+    ['PATCH', '/api/v1/repositories/r1/visibility', '{"visibility":"private"}'],
+    ['PATCH', '/api/v1/repositories/r1', '{"isPrivate":true}'],
+    ['PATCH', '/api/v1/repositories/r1', '{"description":"isPrivate: false"}'],
+    ['POST', '/api/v1/repositories', '{"name":"n"}'],
+  ])('leaves %s %s %s to the API, byte for byte', async (method, path, body) => {
+    const { sso } = await world();
+    bodies.length = 0;
+    expect((await write(sso.cookie, method, path, body)).status).toBe(201);
+    expect(bodies).toEqual([body]);
+  });
+
+  it.each([
+    ['another character set', '{"isPrivate":false}', { 'content-type': 'application/json; charset=utf-16le' }],
+    ['a compressed body', '{"isPrivate":false}', { 'content-encoding': 'gzip' }],
+    ['a body too long to read', `{"isPrivate":false${' '.repeat(70_000)}}`, {}],
+  ])('refuses %s, which the API might read and this check cannot', async (_name, body, headers) => {
+    const { sso } = await world();
+    forwarded.length = 0;
+    const refused = await write(sso.cookie, 'PATCH', '/api/v1/repositories/r1', body, headers as Record<string, string>);
+    expect([refused.status, await code(refused)]).toEqual([403, 'SSO_SESSION']);
+    expect(forwarded).toEqual([]);
+  });
+});
+
+describe('the person who connected single sign-on to their own account', () => {
+  it('keeps an SSO session while every repository they own is the organization\'s', async () => {
+    const made = await world();
+    await identity(made.orgId, made.account.userId, 'self');
+    await repository(made.account.userId, made.orgId);
+    expect(await me(made.sso)).toBe(200);
+  });
+
+  it('leaves the account a provider made with its own repositories', async () => {
+    const made = await world();
+    await identity(made.orgId, made.account.userId, 'jit');
+    await repository(made.account.userId, null);
+    expect(await me(made.sso)).toBe(200);
+  });
+});
+
+async function hmacSha256Hex(secret: string, message: string): Promise<string> {
+  const key = await crypto.subtle.importKey('raw', new TextEncoder().encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const mac = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(message));
+  return Array.from(new Uint8Array(mac), (byte) => byte.toString(16).padStart(2, '0')).join('');
+}
+
+describe('what apps/api is told about the session', () => {
+  it('names the organization of an SSO session, signed with the identity, and nothing a caller sends', async () => {
+    const { orgId, account, sso } = await world();
+    const sent = { 'x-gitvise-sso-org': 'org-forged0000', 'x-gitvise-sso-signature': 'f'.repeat(64) };
+    for (const [cookie, expected] of [[sso.cookie, orgId], [account.cookie, null]] as const) {
+      headersSeen.length = 0;
+      await app.request('/api/v1/repositories/r1', { headers: { cookie, ...sent } }, env);
+      const seen = headersSeen[0]!;
+      expect(seen.get('x-gitvise-sso-org')).toBe(expected);
+      const signature = seen.get('x-gitvise-sso-signature');
+      expect(signature).toBe(
+        expected === null
+          ? null
+          : await hmacSha256Hex(
+              TEST_SECRETS.INTERNAL_GATEWAY_SECRET,
+              ['gitvise-gateway-sso-v1', seen.get('x-gitvise-signature'), expected].join('\n'),
+            ),
+      );
+    }
+  });
+});
+
+describe('what an owner and a person do to links, on the signed log', () => {
+  const said = async (orgId: string) =>
+    (await DB.prepare('SELECT kind, data FROM audit_pending_records WHERE organization_id = ?1 ORDER BY rowid').bind(orgId).all<{ kind: string; data: string }>())
+      .results.map((row) => [row.kind, JSON.parse(row.data) as unknown]);
+
+  it('records a cleared removal and a disconnected account, and nothing when neither happened', async () => {
+    const { orgId, account: owner } = await world('owner');
+    const gone = await registerAccount(env);
+    await send(owner, 'DELETE', `/api/sso/orgs/${orgId}/removed/${gone.userId}`);
+    await send(owner, 'DELETE', `/api/sso/orgs/${orgId}/link`);
+    expect(await said(orgId)).toEqual([]);
+    await identity(orgId, gone.userId, 'jit', Date.now());
+    await identity(orgId, owner.userId, 'self');
+    expect((await send(owner, 'DELETE', `/api/sso/orgs/${orgId}/removed/${gone.userId}`)).status).toBe(204);
+    expect((await send(owner, 'DELETE', `/api/sso/orgs/${orgId}/link`)).status).toBe(204);
+    expect(await said(orgId)).toEqual([
+      ['sso.removal_cleared', { actorId: owner.userId, userId: gone.userId }],
+      ['sso.account_unlinked', { actorId: owner.userId }],
+    ]);
   });
 });

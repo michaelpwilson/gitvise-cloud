@@ -8,6 +8,13 @@ export const GATEWAY_ORG_ID_HEADER = 'x-gitvise-org-id';
 export const GATEWAY_USER_EMAIL_HEADER = 'x-gitvise-user-email';
 export const GATEWAY_TIMESTAMP_HEADER = 'x-gitvise-timestamp';
 export const GATEWAY_SIGNATURE_HEADER = 'x-gitvise-signature';
+/**
+ * Set for a session made by single sign-on, naming the organization whose provider made it, so apps/api can refuse what
+ * a path does not show, such as a chat tool. It has its own signature over the identity's, so it cannot be moved to
+ * another request. An apps/api that does not know the two headers ignores them.
+ */
+export const GATEWAY_SSO_ORG_HEADER = 'x-gitvise-sso-org';
+export const GATEWAY_SSO_SIGNATURE_HEADER = 'x-gitvise-sso-signature';
 
 /** Every identity header. Callers may send these, so the gateway removes them before it forwards anything. */
 export const GATEWAY_IDENTITY_HEADERS: readonly string[] = [
@@ -16,6 +23,8 @@ export const GATEWAY_IDENTITY_HEADERS: readonly string[] = [
   GATEWAY_USER_EMAIL_HEADER,
   GATEWAY_TIMESTAMP_HEADER,
   GATEWAY_SIGNATURE_HEADER,
+  GATEWAY_SSO_ORG_HEADER,
+  GATEWAY_SSO_SIGNATURE_HEADER,
 ];
 
 const CANONICAL_VERSION = 'gitvise-gateway-v2';
@@ -48,11 +57,15 @@ export function canonicalGatewayClaims(claims: GatewayIdentityClaims): string {
 
 /** Hex HMAC-SHA256 of the canonical claims, the same value the container computes. */
 export async function signGatewayClaims(secret: string, claims: GatewayIdentityClaims): Promise<string> {
+  return hmacHex(secret, canonicalGatewayClaims(claims));
+}
+
+async function hmacHex(secret: string, message: string): Promise<string> {
   const encoder = new TextEncoder();
   const key = await crypto.subtle.importKey('raw', encoder.encode(secret), { name: 'HMAC', hash: 'SHA-256' }, false, [
     'sign',
   ]);
-  const mac = await crypto.subtle.sign('HMAC', key, encoder.encode(canonicalGatewayClaims(claims)));
+  const mac = await crypto.subtle.sign('HMAC', key, encoder.encode(message));
   return Array.from(new Uint8Array(mac), (byte) => byte.toString(16).padStart(2, '0')).join('');
 }
 
@@ -60,11 +73,20 @@ export async function signGatewayClaims(secret: string, claims: GatewayIdentityC
  * Replaces the identity headers on an outgoing request with signed values for `claims`. Any identity header the
  * caller sent is removed first, so a forged header can never reach the container.
  */
-export async function setGatewayIdentity(headers: Headers, secret: string, claims: GatewayIdentityClaims): Promise<void> {
+export async function setGatewayIdentity(
+  headers: Headers,
+  secret: string,
+  claims: GatewayIdentityClaims,
+  ssoOrgId?: string,
+): Promise<void> {
   for (const name of GATEWAY_IDENTITY_HEADERS) headers.delete(name);
   headers.set(GATEWAY_USER_ID_HEADER, claims.userId);
   headers.set(GATEWAY_ORG_ID_HEADER, claims.orgId);
   if (claims.email !== undefined) headers.set(GATEWAY_USER_EMAIL_HEADER, claims.email);
   headers.set(GATEWAY_TIMESTAMP_HEADER, String(claims.timestamp));
-  headers.set(GATEWAY_SIGNATURE_HEADER, await signGatewayClaims(secret, claims));
+  const signature = await signGatewayClaims(secret, claims);
+  headers.set(GATEWAY_SIGNATURE_HEADER, signature);
+  if (ssoOrgId === undefined) return;
+  headers.set(GATEWAY_SSO_ORG_HEADER, ssoOrgId);
+  headers.set(GATEWAY_SSO_SIGNATURE_HEADER, await hmacHex(secret, ['gitvise-gateway-sso-v1', signature, ssoOrgId].join('\n')));
 }

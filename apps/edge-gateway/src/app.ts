@@ -34,7 +34,7 @@ import { CLIENT_ADDRESS_HEADER, FORWARDED_CLIENT_ADDRESS_HEADER, forwardedClient
 import { GATEWAY_IDENTITY_HEADERS, setGatewayIdentity } from './auth/gateway-identity';
 import { authRoutes } from './routes/auth';
 import { keyRoutes } from './routes/keys';
-import { refusedInSsoSession } from './sso/restricted-routes';
+import { publishingCheck, refusedInSsoSession } from './sso/restricted-routes';
 import { ssoSettingsRoutes } from './sso/settings-routes';
 import { internalRoutes } from './internal/routes';
 import { chatSocket, notificationSocket } from './realtime/routes';
@@ -133,11 +133,16 @@ app.onError((error, c) => {
 
 app.notFound((c) => c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404));
 
-// A session made by single sign-on can sign in and work, and cannot make anything that outlives it. Held here, before
-// every route, so what this Worker answers and what it forwards to apps/api are held alike: ./sso/restricted-routes.ts.
+// A session made by single sign-on can sign in and do the organization's work, and cannot make anything that outlives
+// it: a write goes through only when it is on the allowed list. Held here, before every route, so what this Worker
+// answers and what it forwards to apps/api are held alike: ./sso/restricted-routes.ts.
 app.use('*', async (c, next) => {
-  if (!refusedInSsoSession(c.req.method, new URL(c.req.url).pathname)) return next();
+  const { pathname } = new URL(c.req.url);
+  const refused = refusedInSsoSession(c.req.method, pathname);
+  const publishes = refused ? undefined : publishingCheck(c.req.method, pathname);
+  if (!refused && publishes === undefined) return next();
   if ((await resolvePrincipal(c))?.sso === undefined) return next();
+  if (publishes !== undefined && !(await publishes(c.req.raw))) return next();
   return c.json({ error: { code: 'SSO_SESSION', message: 'Sign in with your password or passkey to change this.' } }, 403);
 });
 
@@ -579,7 +584,7 @@ app.all('*', async (c) => {
       userId: principal.userId,
       orgId: principal.orgId,
       timestamp: Date.now(),
-    });
+    }, principal.sso?.orgId);
   } else {
     for (const name of GATEWAY_IDENTITY_HEADERS) headers.delete(name);
   }

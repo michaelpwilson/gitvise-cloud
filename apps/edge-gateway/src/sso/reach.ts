@@ -1,7 +1,9 @@
 /**
  * Whether a person reaches anything outside one organization and their own account: another shared organization's
  * membership, or a grant, direct or through a team, on a repository they do not own that is not this organization's.
- * One organization's identity provider must never be a way to any of those. Asked on every request of a single sign-on
+ * One organization's identity provider must never be a way to any of those. For a person who connected the sign-in to
+ * an account they already had, their own repositories outside the organization count too: the provider was never
+ * trusted with those. Asked on every request of a single sign-on
  * session, so access gained after sign-in ends the session at its next use.
  */
 export async function inOtherSharedOrg(db: D1Database, userId: string, orgId: string): Promise<boolean> {
@@ -13,7 +15,10 @@ export async function inOtherSharedOrg(db: D1Database, userId: string, orgId: st
                       WHERE a.user_id = ?1 AND r.owner_id <> ?1 AND (r.organization_id IS NULL OR r.organization_id <> ?2))
            OR EXISTS(SELECT 1 FROM team_members t JOIN repository_teams rt ON rt.team_id = t.team_id
                       JOIN repositories r ON r.id = rt.repository_id
-                      WHERE t.user_id = ?1 AND r.owner_id <> ?1 AND (r.organization_id IS NULL OR r.organization_id <> ?2)) AS reaches`,
+                      WHERE t.user_id = ?1 AND r.owner_id <> ?1 AND (r.organization_id IS NULL OR r.organization_id <> ?2))
+           OR EXISTS(SELECT 1 FROM sso_identities i JOIN repositories r ON r.owner_id = i.user_id
+                      WHERE i.organization_id = ?2 AND i.user_id = ?1 AND i.linked_by = 'self'
+                        AND (r.organization_id IS NULL OR r.organization_id <> ?2)) AS reaches`,
     )
     .bind(userId, orgId)
     .first<{ reaches: number }>();

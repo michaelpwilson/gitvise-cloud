@@ -5,7 +5,9 @@
  * a secret.
  */
 
-export type SsoAuditKind = 'sso.connection_saved' | 'sso.connection_removed' | 'sso.domain_verified' | 'sso.domain_removed';
+export type SsoAuditKind = 'sso.connection_saved' | 'sso.connection_removed' | 'sso.domain_verified' | 'sso.domain_removed'
+  | 'sso.removal_cleared'
+  | 'sso.account_unlinked';
 
 /**
  * `row` selects the record's `data` and yields no row when there is no change to record. In it `?2` is the

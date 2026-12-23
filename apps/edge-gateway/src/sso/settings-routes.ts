@@ -385,7 +385,15 @@ ssoSettingsRoutes.delete('/orgs/:orgId/link', member, shared, async (c) => {
   if (other === null) {
     throw new GalelightError('CONFLICT', 'set a password or add a passkey first, or you could not sign in again');
   }
-  const [removed] = await db.batch([
+  const [, removed] = await db.batch([
+    owedAudit(
+      db,
+      orgId,
+      'sso.account_unlinked',
+      `SELECT json_object('actorId', ?6) AS data FROM sso_identities
+        WHERE organization_id = ?2 AND user_id = ?6 AND removed_at IS NULL`,
+      userId,
+    ),
     db.prepare('DELETE FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NULL').bind(orgId, userId),
     db
       .prepare(
@@ -400,11 +408,21 @@ ssoSettingsRoutes.delete('/orgs/:orgId/link', member, shared, async (c) => {
 
 /** Clears a removal, whichever provider it names, so that person may sign in with single sign-on again. */
 ssoSettingsRoutes.delete('/orgs/:orgId/removed/:userId', member, shared, requireOwner, async (c) => {
-  const removed = await c.env.D1.prepare(
-    'DELETE FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NOT NULL',
-  )
-    .bind(c.get('principal').orgId, c.req.param('userId'))
-    .run();
-  if (removed.meta.changes === 0) return c.json({ error: { code: 'NOT_FOUND', message: 'no such removed person' } }, 404);
+  const { orgId, userId } = c.get('principal');
+  const db = c.env.D1;
+  const person = c.req.param('userId');
+  const [, removed] = await db.batch([
+    owedAudit(
+      db,
+      orgId,
+      'sso.removal_cleared',
+      `SELECT json_object('actorId', ?6, 'userId', user_id) AS data FROM sso_identities
+        WHERE organization_id = ?2 AND user_id = ?7 AND removed_at IS NOT NULL`,
+      userId,
+      person,
+    ),
+    db.prepare('DELETE FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NOT NULL').bind(orgId, person),
+  ]);
+  if (removed?.meta.changes === 0) return c.json({ error: { code: 'NOT_FOUND', message: 'no such removed person' } }, 404);
   return c.body(null, 204);
 });
