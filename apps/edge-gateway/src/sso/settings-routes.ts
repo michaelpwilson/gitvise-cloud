@@ -503,9 +503,15 @@ ssoSettingsRoutes.delete('/orgs/:orgId/removed/:userId', member, shared, require
     ),
     // Only an account single sign-on made gets its identity back: it has no password, so this is how it is let back in.
     // A connection the person made themselves goes, or apps/api would keep them from joining anyone else; they connect
-    // again from their own session. An identity from a provider that is no longer saved goes too.
+    // again from their own session. So does anyone who has since set a password or a passkey: the account is theirs now,
+    // and nothing is to tie it back to the provider. An identity from a provider that is no longer saved goes too.
     db
-      .prepare(`DELETE FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NOT NULL AND (issuer IS NOT ${saved} OR linked_by <> 'jit')`)
+      .prepare(
+        `DELETE FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NOT NULL
+            AND (issuer IS NOT ${saved} OR linked_by <> 'jit'
+              OR EXISTS(SELECT 1 FROM users u WHERE u.id = sso_identities.user_id
+                         AND (u.password_hash IS NOT NULL OR json_array_length(u.webauthn_credentials) > 0)))`,
+      )
       .bind(orgId, person),
     db
       .prepare('UPDATE sso_identities SET removed_at = NULL WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NOT NULL')

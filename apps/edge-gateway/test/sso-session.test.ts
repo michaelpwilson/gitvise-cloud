@@ -456,9 +456,12 @@ describe('what clearing a removal leaves behind', () => {
   const live = (userId: string) =>
     count('SELECT COUNT(*) AS n FROM sso_identities WHERE user_id = ?1 AND removed_at IS NULL', userId);
 
-  async function removedThenCleared(linkedBy: 'jit' | 'self'): Promise<string> {
+  /** `signsIn` is what the account has of its own by then: one single sign-on made has nothing until it sets it. */
+  async function removedThenCleared(linkedBy: 'jit' | 'self', signsIn: 'nothing' | 'password' | 'passkey' = 'nothing'): Promise<string> {
     const { orgId, account: owner } = await world('owner');
     const gone = await registerAccount(env);
+    if (signsIn !== 'password') await run('UPDATE users SET password_hash = NULL WHERE id = ?1', gone.userId);
+    if (signsIn === 'passkey') await run(`UPDATE users SET webauthn_credentials = '[{"id":"p"}]' WHERE id = ?1`, gone.userId);
     await identity(orgId, gone.userId, linkedBy, Date.now());
     expect((await send(owner, 'DELETE', `/api/sso/orgs/${orgId}/removed/${gone.userId}`)).status).toBe(204);
     return gone.userId;
@@ -470,6 +473,10 @@ describe('what clearing a removal leaves behind', () => {
 
   it('is the identity of an account single sign-on made, so that person can be let back', async () => {
     expect(await live(await removedThenCleared('jit'))).toBe(1);
+  });
+
+  it.each(['password', 'passkey'] as const)('is nothing once that account has a %s of its own', async (signsIn) => {
+    expect(await live(await removedThenCleared('jit', signsIn))).toBe(0);
   });
 });
 
