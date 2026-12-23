@@ -149,6 +149,8 @@ export const SSO_ALLOWED: readonly SsoRoute[] = [
   ...because(
     'builds, backlog runs, checks and previews',
     `POST ${REPO}/projects/{}/releases/{}/build`,
+    // Starts the run a push to the branch starts.
+    `POST ${REPO}/pulls/{}/checks/start`,
     `POST ${REPO}/swarm/flows`,
     `POST ${REPO}/swarm/tasks`,
     'POST /api/projects/{}/autopilot/start',

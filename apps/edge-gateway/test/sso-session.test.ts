@@ -127,7 +127,7 @@ async function world(role = 'member'): Promise<World> {
 /** A path as listed, made concrete. */
 const concrete = (path: string) => path.replace('/**', '/x').replaceAll('{}', 'x');
 /** Decided here before apps/api's openapi.json lists them. */
-const COMING = ['DELETE /api/v1/organizations/{}/members/{}', 'POST /api/v1/platform/transferred-repositories/{}/repair'];
+const COMING = ['DELETE /api/v1/organizations/{}/members/{}', 'POST /api/v1/platform/transferred-repositories/{}/repair', 'POST /api/v1/repositories/{}/pulls/{}/checks/start'];
 const named = (route: { method: string; path: string }) => `${route.method} ${route.path}`;
 /** A repository write that carries a setting is judged by its body too. */
 const bodyFor = (path: string) => (path.endsWith('/visibility') ? { visibility: 'private' } : {});
