@@ -19,10 +19,14 @@ const API_ONLY_MIGRATIONS = [
   { file: '0021_repository_previews.sql', after: '0018_workspace_agent_configs.sql' },
   // Usage Credits: wallets, ledger_entries, wallet_caps and wallet_holds. Skipped once `migrations/` carries the file.
   { file: '0063_usage_credits.sql', after: '0061_comment_and_reply_reactions.sql' },
+  // Feedback reports, which 0032_feedback_attachments.sql refers to. Without them no organization can be deleted.
+  { file: '0023_feedback_reports.sql', after: '0018_workspace_agent_configs.sql' },
   // A workspace's inference policy, which every hosted model call now reads.
   { file: '0014_organization_inference_policies.sql', after: '0018_workspace_agent_configs.sql' },
   // Provider keys, and the teammate table rebuilt to allow their models. Skipped once `migrations/` carries the file.
   { file: '0068_provider_keys.sql', after: '0067_usage_credits_payments.sql' },
+  // Single sign-on per Team. Skipped once `migrations/` carries the file.
+  { file: '0071_team_sso.sql', after: '0067_usage_credits_payments.sql' },
 ];
 
 /**

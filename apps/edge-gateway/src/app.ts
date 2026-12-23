@@ -28,12 +28,13 @@ import { retirePenceBalances } from './billing/pence-retirement';
 import { billingStatus } from './billing/credit-status';
 import { liveModeAllowed, stripeWebhookSecret, BILLING_NOT_CONFIGURED, LIVE_MODE_REFUSED } from './billing/stripe-access';
 import { createUsageCreditsStore, usageCreditsEnforced } from './billing/usage-credits';
-import { refuseCrossSiteWrite, requireOperator, requireOwner, requirePrincipal, resolvePrincipal } from './auth/principal';
+import { refuseCrossSiteWrite, requireOperator, requireOwner, requirePrincipal, requireSession, resolvePrincipal } from './auth/principal';
 import { limitForwardedRequest, limitSignIn } from './rate-limit';
 import { CLIENT_ADDRESS_HEADER, FORWARDED_CLIENT_ADDRESS_HEADER, forwardedClientAddress } from './client-address';
 import { GATEWAY_IDENTITY_HEADERS, setGatewayIdentity } from './auth/gateway-identity';
 import { authRoutes } from './routes/auth';
 import { keyRoutes } from './routes/keys';
+import { ssoSettingsRoutes } from './sso/settings-routes';
 import { internalRoutes } from './internal/routes';
 import { chatSocket, notificationSocket } from './realtime/routes';
 import { collabSocket } from './collab/routes';
@@ -158,6 +159,10 @@ app.get('/collaboration/socket', collabSocket);
 app.use('/v1/*', requirePrincipal);
 app.use('/api/billing/*', requirePrincipal);
 app.use('/api/admin/*', requireOperator);
+
+// Single sign-on settings for a Team organization, for a signed-in person only: ./sso/settings-routes.ts.
+app.use('/api/sso/*', requireSession);
+app.route('/api/sso', ssoSettingsRoutes);
 
 // Sandbox: one-shot runs and leases. Repo ids are scoped to the caller's org, and a lease is usable only by its owner.
 

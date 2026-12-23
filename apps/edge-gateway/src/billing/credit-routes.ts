@@ -26,11 +26,14 @@ export const creditRoutes = new Hono<AppEnv>();
  * session request. For another organization, anyone outside it, and an API key (it belongs to one organization), gets
  * the answer an organization that does not exist gets. A member of it is told to ask an owner or admin, except where
  * `members` lets them in. After this, `principal.orgId` and `principal.role` are those of the request.
+ *
+ * With `named`, the route says which organization instead of `?org=`, and there is no one it lets in without a
+ * membership of it: see ../sso/settings-routes.ts.
  */
-function accountFor(members: boolean): MiddlewareHandler<AppEnv> {
+export function accountFor(members: boolean, named?: (c: Context<AppEnv>) => string): MiddlewareHandler<AppEnv> {
   return async (c, next) => {
     const principal = c.get('principal');
-    const asked = c.req.query('org') ?? principal.orgId;
+    const asked = named?.(c) ?? c.req.query('org') ?? principal.orgId;
     const other = asked !== principal.orgId;
     const row =
       principal.via === 'session'
@@ -38,7 +41,8 @@ function accountFor(members: boolean): MiddlewareHandler<AppEnv> {
             .bind(asked, principal.userId)
             .first<{ role: string }>()
         : null;
-    if (other && row === null) return c.json({ error: { code: 'NOT_FOUND', message: 'no such organization' } }, 404);
+    // An organization named by the route (`named`) is only ever a member's, the session's own included.
+    if ((other || named !== undefined) && row === null) return c.json({ error: { code: 'NOT_FOUND', message: 'no such organization' } }, 404);
     // An API key keeps the role it was made with, for the one organization it belongs to.
     if (principal.via !== 'session') return next();
     // Someone with no membership of their session's organization keeps a member's reads and nothing more.
