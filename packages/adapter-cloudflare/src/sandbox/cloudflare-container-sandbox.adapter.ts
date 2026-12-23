@@ -48,6 +48,53 @@ export interface SandboxArchiveRef {
 /** A run's request without its archive. The archive is passed separately, as a reference. */
 export type StagedExecRequest = Omit<SandboxExecRequest, 'archive'>;
 
+/**
+ * Packages to install before the command: from these URLs and nowhere else, after which the network is closed for good.
+ * The gateway checks every field before it gets here (`installOf` in the gateway's sandbox/registry-egress.ts).
+ */
+export interface SandboxInstall {
+  /** argv that downloads and lays out the packages with scripts off. */
+  readonly command: readonly string[];
+  /** argv that runs the packages' install scripts, after the network is closed. */
+  readonly rebuild?: readonly string[];
+  /** The only URLs that may be fetched while `command` runs. */
+  readonly urls: readonly string[];
+  /** Only `https://files.pythonhosted.org/packages/` is accepted. */
+  readonly prefixes: readonly string[];
+  /** For `command` and `rebuild` together. */
+  readonly timeoutMs: number;
+}
+
+/** Why the command did not run: the packages did not arrive, the network was not proven closed, or a script failed. */
+export type SandboxInstallFailure = 'download' | 'not_closed' | 'script';
+
+/** A run's result. With `installFailure`, the command did not run and the output is that of the step that failed. */
+export type StagedExecResult = SandboxExecResult & { readonly installFailure?: SandboxInstallFailure };
+
+/** Where the platform puts the CA its TLS egress proxy signs with. */
+export const EGRESS_CA_FILE = '/etc/cloudflare/certs/cloudflare-containers-ca.crt';
+
+/** Set, with the value `closed`, on the refusal of the handler that denies everything, and on nothing else. */
+export const EGRESS_CLOSED_HEADER = 'x-gitvise-egress';
+
+const PROBE_TIMEOUT_MS = 15_000;
+
+/**
+ * Exits 0 only when a listed URL is answered by the deny handler. A 403 alone is not enough: the registry can send one
+ * through a proxy that is still open.
+ */
+const CLOSED_PROBE =
+  "fetch(process.argv[1],{redirect:'manual',signal:AbortSignal.timeout(10000)})" +
+  `.then((r)=>process.exit(r.status===403&&r.headers.get('${EGRESS_CLOSED_HEADER}')==='closed'?0:1),()=>process.exit(1))`;
+
+/**
+ * The probe's argv. `env -i` and the absolute path keep the run's own environment away from it: a `PATH`, a proxy
+ * variable, or a certificate from the workflow cannot answer in the platform's place.
+ */
+function probeArgv(url: string): string[] {
+  return ['/usr/bin/env', '-i', `NODE_EXTRA_CA_CERTS=${EGRESS_CA_FILE}`, '/usr/local/bin/node', '-e', CLOSED_PROBE, url];
+}
+
 /** Resolves a commit to the packfile holding its tree. Implemented by the gateway over D1. */
 export interface CommitSnapshotLocator {
   locate(repoId: string, commitHash: string): Promise<BlobRef | undefined>;
@@ -108,7 +155,11 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
    * One command in a fresh sandbox against a commit. With `archive`, the stored archive is unpacked into the workspace
    * after the commit is hydrated and before the command starts. A missing or mismatched archive fails the run.
    */
-  async runStaged(request: StagedExecRequest, archive: SandboxArchiveRef | undefined): Promise<SandboxExecResult> {
+  async runStaged(
+    request: StagedExecRequest,
+    archive: SandboxArchiveRef | undefined,
+    install?: SandboxInstall,
+  ): Promise<StagedExecResult> {
     this.assertSpec(request.sandbox.image, request.sandbox.vcpus, request.sandbox.memoryMiB);
     this.assertArgv(request.command);
     this.assertEnv(request.env);
@@ -118,13 +169,14 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
         vcpus: request.sandbox.vcpus,
         memoryMiB: request.sandbox.memoryMiB,
         network: 'none',
-        timeoutMs: request.timeoutMs,
+        timeoutMs: request.timeoutMs + (install?.timeoutMs ?? 0),
         env: request.env,
         source: { repoId: request.repoId, commitHash: request.commitHash },
       },
       archive,
     );
     try {
+      if (install !== undefined) return await runAfterInstall(lease, install, request);
       return await lease.execute(request.command, request.timeoutMs, undefined, undefined);
     } finally {
       await lease.release();
@@ -301,6 +353,30 @@ class ContainerLease implements ContainerSandboxLease {
     return this.releasing;
   }
 
+  /**
+   * Runs argv in the workspace as it stands. A container that lost its disk is an error here, never restored: a
+   * restored workspace would have no packages, and the run would report the command's failure as its own.
+   */
+  executeOnce(argv: readonly string[], timeoutMs: number): Promise<SandboxExecResult> {
+    return this.runOnce(argv, timeoutMs, AbortSignal.timeout(timeoutMs + 5_000), undefined, false);
+  }
+
+  /** Lets the container fetch what `install` lists. */
+  async openEgress(install: SandboxInstall): Promise<boolean> {
+    const response = await this.stub.fetch('https://sandbox.internal/egress', {
+      method: 'PUT',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ urls: install.urls, prefixes: install.prefixes }),
+    });
+    return response.ok;
+  }
+
+  /** Denies every request from here on. */
+  async closeEgress(): Promise<boolean> {
+    const response = await this.stub.fetch('https://sandbox.internal/egress', { method: 'DELETE' });
+    return response.ok;
+  }
+
   async exportPack(commitHash: string, maxBytes: number): Promise<Uint8Array> {
     if (!isGitCommitHex(commitHash)) throw invalid('commitHash must be a git object id');
     const guard = AbortSignal.timeout(EXPORT_TIMEOUT_MS);
@@ -346,13 +422,14 @@ class ContainerLease implements ContainerSandboxLease {
     timeoutMs: number,
     signal: AbortSignal,
     stdin: string | undefined,
+    restore = true,
   ): Promise<SandboxExecResult> {
     const started = Date.now();
     try {
       // Wake-up path. If the container slept, its disk was wiped and the DO answers 409 `not-hydrated`.
       // Re-hydrate from R2 with the lease's own source, then run the same argv again.
       let response = await this.post(argv, timeoutMs, signal, stdin);
-      if (response.status === 409 && (await isNotHydrated(response))) {
+      if (restore && response.status === 409 && (await isNotHydrated(response))) {
         if (this.source === undefined) {
           throw new GalelightError('INVALID_STATE', 'sandbox lost its workspace and has no source to restore');
         }
@@ -392,6 +469,49 @@ class ContainerLease implements ContainerSandboxLease {
       signal,
     });
   }
+}
+
+/**
+ * The order is the guarantee. The list is opened, `command` downloads with scripts off, the network is closed and a
+ * probe in this container proves it, and only then do install scripts and the command run. Anything short of that
+ * ends the run without the command.
+ */
+async function runAfterInstall(
+  lease: ContainerLease,
+  install: SandboxInstall,
+  request: StagedExecRequest,
+): Promise<StagedExecResult> {
+  if (!(await lease.openEgress(install))) return notRun('download', 'the registries could not be opened');
+
+  const startedAtMs = Date.now();
+  const download = await lease.executeOnce(install.command, install.timeoutMs);
+  const tookMs = Date.now() - startedAtMs;
+  if (download.exitCode !== 0 || download.timedOut) return failed('download', download);
+
+  if (!(await lease.closeEgress())) return notRun('not_closed', 'the network could not be closed');
+  const probe = await lease.executeOnce(probeArgv(install.urls[0] ?? ''), PROBE_TIMEOUT_MS);
+  if (probe.exitCode !== 0 || probe.timedOut) {
+    return failed('not_closed', { ...probe, stderr: probe.stderr || 'the network was not proven closed' });
+  }
+
+  if (install.rebuild !== undefined) {
+    const leftMs = install.timeoutMs - tookMs;
+    if (leftMs < MIN_TIMEOUT_MS) {
+      return { ...notRun('script', 'no install time was left for the install scripts'), exitCode: EXIT_TIMED_OUT, timedOut: true };
+    }
+    const scripts = await lease.executeOnce(install.rebuild, leftMs);
+    if (scripts.exitCode !== 0 || scripts.timedOut) return failed('script', scripts);
+  }
+  return lease.executeOnce(request.command, request.timeoutMs);
+}
+
+/** The failing step's result. A command that timed out with exit 0 still reads as a failure. */
+function failed(installFailure: SandboxInstallFailure, result: SandboxExecResult): StagedExecResult {
+  return { ...result, exitCode: result.exitCode === 0 ? 1 : result.exitCode, installFailure };
+}
+
+function notRun(installFailure: SandboxInstallFailure, why: string): StagedExecResult {
+  return { exitCode: 1, stdout: '', stderr: why, timedOut: false, durationMs: 0, installFailure };
 }
 
 /** Reads a response body into memory, refusing anything over `maxBytes` before it is fully buffered. */

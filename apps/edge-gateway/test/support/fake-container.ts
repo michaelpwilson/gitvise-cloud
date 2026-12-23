@@ -34,6 +34,8 @@ export interface FakeScript {
   exportPack?(commitHash: string): Uint8Array | { readonly status: number; readonly error: string };
   /** Runs right after an archive lands, so a test can simulate the container sleeping mid-run. */
   onUnpack?(): void;
+  /** The status of `PUT /egress` or `DELETE /egress`. 200 when it returns nothing. */
+  egress?(method: 'PUT' | 'DELETE'): number | undefined;
 }
 
 export class FakeContainerInstance {
@@ -44,6 +46,10 @@ export class FakeContainerInstance {
   /** The archive bytes the last `/unpack` received, so a test can check they arrived unchanged. */
   unpacked: string | undefined;
   readonly log: string[] = [];
+  /** Every command run, with the time limit it was given. */
+  readonly execs: { argv: string[]; timeoutMs: number | undefined }[] = [];
+  /** What the last `PUT /egress` allowed. */
+  rules: unknown;
 
   constructor(
     private readonly blobs: FakeBlobs,
@@ -112,15 +118,23 @@ export class FakeContainerInstance {
       return json({ unpacked: true, sha256: digest });
     }
 
+    if (url.pathname === '/egress' && (method === 'PUT' || method === 'DELETE')) {
+      this.log.push(method === 'PUT' ? 'egress' : 'closed');
+      const status = this.script?.egress?.(method) ?? 200;
+      if (method === 'PUT') this.rules = JSON.parse(String(init.body));
+      return json(status === 200 ? { ok: true } : { error: 'egress failed' }, status);
+    }
+
     if (url.pathname === '/exec' && method === 'POST') {
       if (this.lease === undefined) return json({ error: 'lease expired' }, 410);
-      const body = JSON.parse(String(init.body)) as { argv: string[]; stdin?: string };
+      const body = JSON.parse(String(init.body)) as { argv: string[]; stdin?: string; timeoutMs?: number };
       if (this.lease.source !== undefined && (!this.hydrated || !this.running)) {
         this.log.push('exec:409');
         return json({ error: 'not-hydrated' }, 409);
       }
       this.running = true;
       this.log.push(`exec:${body.argv.join(' ')}`);
+      this.execs.push({ argv: body.argv, timeoutMs: body.timeoutMs });
       const scripted = this.script?.exec?.(body.argv, body.stdin);
       const result = scripted ?? { exitCode: 0, stdout: `ran ${body.argv.join(' ')}`, stderr: '' };
       return json({ ...result, timedOut: false, durationMs: 1 });
