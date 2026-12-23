@@ -44,7 +44,16 @@ export function agentRouter(options: AgentRouterOptions) {
     const memberId = request.memberId;
     if (memberId === undefined || !isSquadMember(memberId)) return undefined;
     const [org, row, keys] = await Promise.all([
-      db.prepare('SELECT plan, subscription_status AS status FROM organizations WHERE id = ?1').bind(principal.orgId).first<{ plan: string; status: string | null }>(),
+      // A shared organization nobody has paid a plan for is on Free, whatever its `plan` column says: apps/api applies
+      // the same rule (`neverPaidFor`).
+      db
+        .prepare(
+          `SELECT CASE WHEN is_personal = 0 AND coalesce(subscription_status, 'none') = 'none' THEN 'free' ELSE plan END AS plan,
+                  subscription_status AS status
+             FROM organizations WHERE id = ?1`,
+        )
+        .bind(principal.orgId)
+        .first<{ plan: string; status: string | null }>(),
       db
         .prepare(
           `SELECT enabled, model_id, fallback_model_id, temperature, max_tokens, debate_verbosity, tone_style, custom_instructions
