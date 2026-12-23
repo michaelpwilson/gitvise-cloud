@@ -64,6 +64,19 @@ const shared: MiddlewareHandler<AppEnv> = async (c, next) => {
   return next();
 };
 
+const NO_PASSWORD_WARNING =
+  'People whose account was created by single sign-on have no password. They use Forgot password on the sign-in page, then connect again.';
+
+/** Whether single sign-on has made an account here that still signs in only that way. */
+async function madeAccounts(db: D1Database, orgId: string): Promise<boolean> {
+  return (
+    (await db
+      .prepare("SELECT 1 FROM sso_identities WHERE organization_id = ?1 AND linked_by = 'jit' AND removed_at IS NULL LIMIT 1")
+      .bind(orgId)
+      .first()) !== null
+  );
+}
+
 async function teamActive(db: D1Database, orgId: string): Promise<boolean> {
   return hasTeam(await findTeam(db, orgId), Date.now());
 }
@@ -124,6 +137,7 @@ ssoSettingsRoutes.get('/orgs/:orgId', member, shared, async (c) => {
           },
     linked,
     removed: removed.results,
+    ...((await madeAccounts(db, orgId)) ? { warning: NO_PASSWORD_WARNING } : {}),
   });
 });
 
@@ -345,6 +359,8 @@ ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, r
               WHERE organization_id = ?1 AND id = ?9 AND updated_at = ?10`,
           )
           .bind(...values, current.id, current.updated_at);
+  // Read before the write, which drops the identities of the issuer being left.
+  const strands = current !== null && current.issuer !== found && (await madeAccounts(db, orgId));
   // In one transaction: the identities of any other issuer than the one now saved go, but for the removed ones.
   const [written] = await db.batch([
     write,
@@ -375,15 +391,11 @@ ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, r
     .prepare('SELECT 1 FROM sso_identities WHERE organization_id = ?1 AND removed_at IS NOT NULL AND issuer <> ?2 LIMIT 1')
     .bind(orgId, found)
     .first();
-  return c.json({
-    issuer: found,
-    clientId,
-    hasSecret: true,
-    enabled,
-    ...(stale === null
-      ? {}
-      : { warning: 'People removed earlier stay out while this provider gives the same email address for them.' }),
-  });
+  const warnings = [
+    ...(strands ? [NO_PASSWORD_WARNING] : []),
+    ...(stale === null ? [] : ['People removed earlier stay out while this provider gives the same email address for them.']),
+  ];
+  return c.json({ issuer: found, clientId, hasSecret: true, enabled, ...(warnings.length === 0 ? {} : { warning: warnings.join(' ') }) });
 });
 
 /** Removes the provider, with or without a Team. People an owner removed stay removed. */
@@ -437,9 +449,13 @@ ssoSettingsRoutes.post('/orgs/:orgId/link', member, shared, requireTeam, async (
 /**
  * Disconnects the caller's own single sign-on, and ends the sessions it made for them. Only with a password or a
  * passkey on the account, so nobody is left with no way in. A removal by an owner is not a link and stays.
+ *
+ * No membership is asked for: it touches only the caller's own rows, and a person who has left the organization must
+ * still be able to take its provider off their account.
  */
-ssoSettingsRoutes.delete('/orgs/:orgId/link', member, shared, async (c) => {
-  const { orgId, userId } = c.get('principal');
+ssoSettingsRoutes.delete('/orgs/:orgId/link', async (c) => {
+  const orgId = c.req.param('orgId');
+  const { userId } = c.get('principal');
   const db = c.env.D1;
   const other = await db
     .prepare('SELECT 1 FROM users WHERE id = ?1 AND (password_hash IS NOT NULL OR json_array_length(webauthn_credentials) > 0)')
@@ -485,10 +501,11 @@ ssoSettingsRoutes.delete('/orgs/:orgId/removed/:userId', member, shared, require
       userId,
       person,
     ),
-    // An identity from a provider that is no longer saved says nothing now, and goes. The saved provider's one is the
-    // person's again, so they can be let back in.
+    // Only an account single sign-on made gets its identity back: it has no password, so this is how it is let back in.
+    // A connection the person made themselves goes, or apps/api would keep them from joining anyone else; they connect
+    // again from their own session. An identity from a provider that is no longer saved goes too.
     db
-      .prepare(`DELETE FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NOT NULL AND issuer IS NOT ${saved}`)
+      .prepare(`DELETE FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NOT NULL AND (issuer IS NOT ${saved} OR linked_by <> 'jit')`)
       .bind(orgId, person),
     db
       .prepare('UPDATE sso_identities SET removed_at = NULL WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NOT NULL')

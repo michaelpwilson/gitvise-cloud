@@ -30,13 +30,15 @@ export async function limitForwardedRequest(
 
 /** Sign-in attempts one client address may make on one sign-in route in a window. */
 export const SIGN_IN_ATTEMPTS_PER_MINUTE = 10;
+const SSO_ATTEMPTS_PER_MINUTE = 60;
 const SIGN_IN_WINDOW_MS = 60_000;
 
 /** The sign-in routes that are counted. Each has its own counter, so one GitHub sign-in (a start and an exchange) costs one of each. */
 export type SignInRoute = 'password' | 'passkey-verify' | 'github-start' | 'github-exchange' | 'sso-start' | 'sso-callback';
 
 /**
- * The tighter limit on sign-in attempts: ten a minute for each client address on each sign-in route. It is counted
+ * The tighter limit on sign-in attempts: ten a minute for each client address on each sign-in route (60 for single
+ * sign-on, which an office behind one address shares and which has no password to guess). It is counted
  * before anything single-use (a passkey challenge, a GitHub state) is spent, before a password is hashed, and before
  * apps/api is asked.
  *
@@ -45,7 +47,8 @@ export type SignInRoute = 'password' | 'passkey-verify' | 'github-start' | 'gith
 export function limitSignIn(c: Context<AppEnv>, route: SignInRoute): Promise<Response | undefined> {
   return limitPerClient(c, {
     name: `sign-in:${route}`,
-    max: SIGN_IN_ATTEMPTS_PER_MINUTE,
+    // A whole office can be behind one address, and single sign-on has no secret here to guess.
+    max: route === 'sso-start' || route === 'sso-callback' ? SSO_ATTEMPTS_PER_MINUTE : SIGN_IN_ATTEMPTS_PER_MINUTE,
     windowMs: SIGN_IN_WINDOW_MS,
     message: 'Too many sign-in attempts. Wait a minute and try again.',
   });

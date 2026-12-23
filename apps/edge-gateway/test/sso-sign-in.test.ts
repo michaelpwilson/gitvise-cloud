@@ -45,6 +45,7 @@ interface Team {
   readonly connectionId: string;
   readonly ownerId: string;
   readonly ownerEmail: string;
+  readonly ownerCookie: string;
 }
 
 /** A shared organization with a Team, a proved domain, a saved connection and an owner. */
@@ -71,7 +72,7 @@ async function team(options: { seats?: number; issuer?: string } = {}): Promise<
        VALUES (?1, ?2, ?3, 'c', ?4, 1, ?5, 1)`,
     ).bind(orgId, connectionId, options.issuer ?? ISSUER, sealed, owner.userId),
   ]);
-  return { orgId, domain, connectionId, ownerId: owner.userId, ownerEmail: owner.email };
+  return { orgId, domain, connectionId, ownerId: owner.userId, ownerEmail: owner.email, ownerCookie: owner.cookie };
 }
 
 const post = (path: string, body: unknown, headers: Record<string, string> = {}) =>
@@ -625,5 +626,71 @@ describe('signing in', () => {
     }) as typeof fetch);
     const response = await post('/api/auth/login', { email: t.ownerEmail, password: TEST_PASSWORD });
     expect(response.status).toBe(200);
+  });
+});
+
+describe('an office behind one address', () => {
+  let next = 0;
+  const from = (ip: string, path: string, type: string, body: string) =>
+    Promise.resolve(app.fetch(new Request(`https://api.gitvise.com${path}`, { method: 'POST', headers: { 'content-type': type, 'cf-connecting-ip': ip }, body }), env));
+
+  it.each([
+    ['start', '/api/auth/sso/start', 'application/json', '{"email":"a@nobody.com"}'],
+    ['callback', '/api/auth/sso/callback/org-1', 'application/x-www-form-urlencoded', 'state=x'],
+  ])('gets 60 attempts a minute at %s', async (_name, path, type, body) => {
+    next += 1;
+    const ip = `203.0.113.${next}`;
+    for (let attempt = 0; attempt < 60; attempt += 1) {
+      expect((await from(ip, path, type, body)).status).not.toBe(429);
+    }
+    expect((await from(ip, path, type, body)).status).toBe(429);
+  });
+});
+
+describe('what an owner is warned of', () => {
+  const WARNING =
+    'People whose account was created by single sign-on have no password. They use Forgot password on the sign-in page, then connect again.';
+  const settings = async (t: Team, method = 'GET', body?: unknown) => {
+    const response = await app.request(
+      `/api/sso/orgs/${t.orgId}${method === 'GET' ? '' : '/connection'}`,
+      { method, headers: { 'content-type': 'application/json', cookie: t.ownerCookie }, ...(body === undefined ? {} : { body: JSON.stringify(body) }) },
+      env,
+    );
+    expect(response.status).toBe(200);
+    return (await response.json()) as { warning?: string };
+  };
+  const moveTo = async (t: Team, issuer: string) => {
+    const other = await fakeIdp({ issuer });
+    vi.stubGlobal('fetch', other.fetch);
+    return settings(t, 'PUT', { issuer, clientId: 'c', clientSecret: 'another', enabled: true });
+  };
+
+  it('before a change or removal, only when single sign-on has made accounts', async () => {
+    const t = await team();
+    await connected(t);
+    expect((await settings(t)).warning).toBeUndefined();
+    await signInAs(t, { sub: 'made', email: `made@${t.domain}` });
+    expect((await settings(t)).warning).toBe(WARNING);
+  });
+
+  it('when the issuer changes, and not when it stays', async () => {
+    const t = await team();
+    await signInAs(t, { sub: 'made', email: `made@${t.domain}` });
+    expect((await settings(t, 'PUT', { issuer: ISSUER, clientId: 'c', enabled: true })).warning).toBeUndefined();
+    expect((await moveTo(t, 'https://login.another-idp.com')).warning).toBe(WARNING);
+  });
+
+  it('of removed people, once the issuer has changed', async () => {
+    const t = await team();
+    const gone = await registerAccount(env);
+    await db()
+      .prepare(
+        "INSERT INTO sso_identities (organization_id, issuer, subject, user_id, linked_by, removed_at, created_at) VALUES (?1, ?2, 'g', ?3, 'self', 1, 1)",
+      )
+      .bind(t.orgId, ISSUER, gone.userId)
+      .run();
+    expect((await moveTo(t, 'https://login.another-idp.com')).warning).toBe(
+      'People removed earlier stay out while this provider gives the same email address for them.',
+    );
   });
 });

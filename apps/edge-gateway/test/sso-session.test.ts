@@ -415,6 +415,16 @@ describe('disconnecting your own single sign-on', () => {
     expect((await send(account, 'DELETE', link(orgId))).status).toBe(204);
   });
 
+  it('works for someone no longer in the organization, and tells an outsider nothing', async () => {
+    const { orgId, account } = await world();
+    await identity(orgId, account.userId, 'self');
+    await run('DELETE FROM organization_members WHERE organization_id = ?1 AND user_id = ?2', orgId, account.userId);
+    expect((await send(account, 'DELETE', link(orgId))).status).toBe(204);
+    expect(await identities(orgId, account.userId)).toBe(0);
+    expect((await send(account, 'DELETE', link(await organization()))).status).toBe(404);
+    expect((await send(account, 'DELETE', link('org-nowhere'))).status).toBe(404);
+  });
+
   it('never clears a removal', async () => {
     const { orgId, account } = await world();
     await identity(orgId, account.userId, 'jit', Date.now());
@@ -438,6 +448,28 @@ describe('clearing a removed person', () => {
     expect((await send(owner, 'DELETE', path)).status).toBe(404);
     await identity(orgId, gone.userId, 'self');
     expect((await send(owner, 'DELETE', path)).status).toBe(404);
+  });
+});
+
+describe('what clearing a removal leaves behind', () => {
+  /** What apps/api asks before someone is added elsewhere: a single sign-on identity that is not a removal. */
+  const live = (userId: string) =>
+    count('SELECT COUNT(*) AS n FROM sso_identities WHERE user_id = ?1 AND removed_at IS NULL', userId);
+
+  async function removedThenCleared(linkedBy: 'jit' | 'self'): Promise<string> {
+    const { orgId, account: owner } = await world('owner');
+    const gone = await registerAccount(env);
+    await identity(orgId, gone.userId, linkedBy, Date.now());
+    expect((await send(owner, 'DELETE', `/api/sso/orgs/${orgId}/removed/${gone.userId}`)).status).toBe(204);
+    return gone.userId;
+  }
+
+  it('is nothing for a person who connected their own account, so another organization can add them', async () => {
+    expect(await live(await removedThenCleared('self'))).toBe(0);
+  });
+
+  it('is the identity of an account single sign-on made, so that person can be let back', async () => {
+    expect(await live(await removedThenCleared('jit'))).toBe(1);
   });
 });
 
