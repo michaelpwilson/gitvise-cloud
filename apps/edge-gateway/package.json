@@ -24,10 +24,13 @@
     "@galelight/core": "file:../../../gitvise/packages/core",
     "hono": "^4.13.19",
     "lib0": "^0.2.119",
+    "openid-client": "6.9.0",
+    "tldts": "6.1.86",
     "yjs": "^13.6.33"
   },
   "devDependencies": {
     "@cloudflare/vitest-plugin": "^1.8.5",
+    "jose": "6.2.17",
     "vitest": "^4.1.0"
   }
 }
