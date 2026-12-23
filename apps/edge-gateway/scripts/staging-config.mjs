@@ -106,7 +106,7 @@ function stagingQueue(name) {
  * the standard-2 one dropped connections under that load. Production keeps the type in wrangler.jsonc.
  */
 const STAGING_INSTANCE_TYPES = { GitViseApiContainer: 'standard-4' };
-const STAGING_MAX_INSTANCES = { GitViseSandbox: 3, PreviewContainer: 3, GitViseApiContainer: 2, GitViseCheckSandbox: 10 };
+const STAGING_MAX_INSTANCES = { GitViseSandbox: 3, GitViseTestSandbox: 3, PreviewContainer: 3, GitViseApiContainer: 2, GitViseCheckSandbox: 10 };
 
 export function stagingConfigOf(production, resources) {
   const subdomain = required(resources, 'workersSubdomain', /^[a-z0-9-]+$/);

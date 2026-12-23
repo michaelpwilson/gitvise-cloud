@@ -235,6 +235,14 @@
 			"image_build_context": ".",
 			"max_instances": 10,
 			"instance_type": "standard-2"
+		},
+		// The test sandbox: the sandbox image again, for a test run that installs packages first (src/sandbox). It is a
+		// class of its own because it intercepts outbound requests, which the ordinary sandbox never does.
+		{
+			"class_name": "GitViseTestSandbox",
+			"image": "./Dockerfile",
+			"max_instances": 10,
+			"instance_type": "standard-2"
 		}
 	],
 	// Durable Objects. CONTAINERS is the sandbox namespace. BILLING_GUARD is the single writer for credit balances.
@@ -278,6 +286,10 @@
 			{
 				"name": "CHECK_CONTAINERS",
 				"class_name": "GitViseCheckSandbox"
+			},
+			{
+				"name": "TEST_SANDBOXES",
+				"class_name": "GitViseTestSandbox"
 			},
 			// Realtime sockets. One object per user holds that user's notification sockets; one per chat holds the chat's.
 			// apps/api pushes through /internal/*, and the browser connects on a ticket. Both are reached only through this Worker.
@@ -350,6 +362,12 @@
 			"tag": "v8",
 			"new_sqlite_classes": [
 				"CollabDocumentDO"
+			]
+		},
+		{
+			"tag": "v9",
+			"new_sqlite_classes": [
+				"GitViseTestSandbox"
 			]
 		}
 	],

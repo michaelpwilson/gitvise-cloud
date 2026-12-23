@@ -34,6 +34,7 @@ export { ContainerProxy } from '@cloudflare/containers';
 // The preview host Worker's way in (gitvise-cloud apps/preview-host). It serves previews and nothing else, and has no URL.
 export { PreviewHostEntry } from './previews/preview-host-entry';
 export { GitViseCheckSandbox } from './checks/check-sandbox';
+export { GitViseTestSandbox } from './sandbox/test-sandbox';
 export { UserNotificationDO } from './realtime/user-notification.do';
 export { ChatRoomDO } from './realtime/chat-room.do';
 export { CollabDocumentDO } from './collab/collab-document.do';
