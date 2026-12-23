@@ -13,6 +13,7 @@ import {
 import type { GitViseSandbox, StoredLease } from './sandbox-container';
 import { errorMessage, invalid, upstreamError } from '../shared/errors';
 import { isGitCommitHex } from '../shared/bytes';
+import { installArgv, probeArgv } from './install-argv';
 
 /** Environment keys a caller may never set. Mirrors the core denylist as a backstop. */
 const DENIED_ENV_KEYS: ReadonlySet<string> = new Set([
@@ -71,29 +72,12 @@ export type SandboxInstallFailure = 'download' | 'not_closed' | 'script';
 /** A run's result. With `installFailure`, the command did not run and the output is that of the step that failed. */
 export type StagedExecResult = SandboxExecResult & { readonly installFailure?: SandboxInstallFailure };
 
-/** Where the platform puts the CA its TLS egress proxy signs with. */
-export const EGRESS_CA_FILE = '/etc/cloudflare/certs/cloudflare-containers-ca.crt';
-
-/** Set, with the value `closed`, on the refusal of the handler that denies everything, and on nothing else. */
-export const EGRESS_CLOSED_HEADER = 'x-gitvise-egress';
-
 const PROBE_TIMEOUT_MS = 15_000;
-
 /**
- * Exits 0 only when a listed URL is answered by the deny handler. A 403 alone is not enough: the registry can send one
- * through a proxy that is still open.
+ * What an install's lease has on top of the install and the step, for starting the container, hydrating the commit and
+ * the probe. The step is still limited to its own `timeoutMs`, and starts with all of it.
  */
-const CLOSED_PROBE =
-  "fetch(process.argv[1],{redirect:'manual',signal:AbortSignal.timeout(10000)})" +
-  `.then((r)=>process.exit(r.status===403&&r.headers.get('${EGRESS_CLOSED_HEADER}')==='closed'?0:1),()=>process.exit(1))`;
-
-/**
- * The probe's argv. `env -i` and the absolute path keep the run's own environment away from it: a `PATH`, a proxy
- * variable, or a certificate from the workflow cannot answer in the platform's place.
- */
-function probeArgv(url: string): string[] {
-  return ['/usr/bin/env', '-i', `NODE_EXTRA_CA_CERTS=${EGRESS_CA_FILE}`, '/usr/local/bin/node', '-e', CLOSED_PROBE, url];
-}
+const SETUP_ALLOWANCE_MS = 180_000;
 
 /** Resolves a commit to the packfile holding its tree. Implemented by the gateway over D1. */
 export interface CommitSnapshotLocator {
@@ -169,7 +153,7 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
         vcpus: request.sandbox.vcpus,
         memoryMiB: request.sandbox.memoryMiB,
         network: 'none',
-        timeoutMs: request.timeoutMs + (install?.timeoutMs ?? 0),
+        timeoutMs: request.timeoutMs + (install === undefined ? 0 : install.timeoutMs + SETUP_ALLOWANCE_MS),
         env: request.env,
         source: { repoId: request.repoId, commitHash: request.commitHash },
       },
@@ -205,17 +189,23 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
     const stub = this.stubFor(leaseId);
     const expiresAtMs = Date.now() + request.timeoutMs;
 
-    const configured = await stub.fetch('https://sandbox.internal/lease', {
-      method: 'PUT',
-      headers: { 'content-type': 'application/json' },
-      body: JSON.stringify({
-        env: request.env ?? {},
-        expiresAtMs,
-        ...(source === undefined ? {} : { source }),
-      } satisfies Partial<StoredLease>),
-    });
-    if (!configured.ok) {
-      throw upstreamError(`sandbox ${leaseId} failed to start (${configured.status})`, new Error(await configured.text()));
+    try {
+      const configured = await stub.fetch('https://sandbox.internal/lease', {
+        method: 'PUT',
+        headers: { 'content-type': 'application/json' },
+        body: JSON.stringify({
+          env: request.env ?? {},
+          expiresAtMs,
+          ...(source === undefined ? {} : { source }),
+        } satisfies Partial<StoredLease>),
+      });
+      if (!configured.ok) {
+        throw upstreamError(`sandbox ${leaseId} failed to start (${configured.status})`, new Error(await configured.text()));
+      }
+    } catch (error) {
+      // The lease may be stored and the container half started. Nothing else would end it before it expires.
+      await new ContainerLease(this, leaseId, stub, source).release();
+      throw error;
     }
 
     const lease = new ContainerLease(this, leaseId, stub, source, archive);
@@ -371,10 +361,16 @@ class ContainerLease implements ContainerSandboxLease {
     return response.ok;
   }
 
-  /** Denies every request from here on. */
-  async closeEgress(): Promise<boolean> {
+  /** Denies every request from here on. Answers with the nonce the probe must carry, or nothing if it failed. */
+  async closeEgress(): Promise<string | undefined> {
     const response = await this.stub.fetch('https://sandbox.internal/egress', { method: 'DELETE' });
-    return response.ok;
+    return response.ok ? ((await response.json()) as { nonce?: string }).nonce : undefined;
+  }
+
+  /** Whether the deny handler, outside the container, was reached by a request carrying this close's nonce. */
+  async egressProven(): Promise<boolean> {
+    const response = await this.stub.fetch('https://sandbox.internal/egress', { method: 'GET' });
+    return response.ok && ((await response.json()) as { proven?: unknown }).proven === true;
   }
 
   async exportPack(commitHash: string, maxBytes: number): Promise<Uint8Array> {
@@ -472,9 +468,13 @@ class ContainerLease implements ContainerSandboxLease {
 }
 
 /**
- * The order is the guarantee. The list is opened, `command` downloads with scripts off, the network is closed and a
- * probe in this container proves it, and only then do install scripts and the command run. Anything short of that
- * ends the run without the command.
+ * The order is the guarantee. The list is opened, `command` downloads with scripts off in a fixed environment, the
+ * network is closed and a probe from this container reaches the deny handler, and only then do install scripts and the
+ * command run. Anything short of that ends the run without the command.
+ *
+ * Code that ran during the download shares a user with the probe and the agent, and could fake what they report. It
+ * cannot fake the deny handler's own record, which is kept outside the container and is written only if the request
+ * reaches that handler with a nonce made after the close.
  */
 async function runAfterInstall(
   lease: ContainerLease,
@@ -484,13 +484,14 @@ async function runAfterInstall(
   if (!(await lease.openEgress(install))) return notRun('download', 'the registries could not be opened');
 
   const startedAtMs = Date.now();
-  const download = await lease.executeOnce(install.command, install.timeoutMs);
+  const download = await lease.executeOnce(installArgv(install.command), install.timeoutMs);
   const tookMs = Date.now() - startedAtMs;
   if (download.exitCode !== 0 || download.timedOut) return failed('download', download);
 
-  if (!(await lease.closeEgress())) return notRun('not_closed', 'the network could not be closed');
-  const probe = await lease.executeOnce(probeArgv(install.urls[0] ?? ''), PROBE_TIMEOUT_MS);
-  if (probe.exitCode !== 0 || probe.timedOut) {
+  const nonce = await lease.closeEgress();
+  if (nonce === undefined) return notRun('not_closed', 'the network could not be closed');
+  const probe = await lease.executeOnce(probeArgv(install.urls[0] ?? '', nonce), PROBE_TIMEOUT_MS);
+  if (probe.exitCode !== 0 || probe.timedOut || !(await lease.egressProven())) {
     return failed('not_closed', { ...probe, stderr: probe.stderr || 'the network was not proven closed' });
   }
 

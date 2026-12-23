@@ -1,8 +1,6 @@
 // Adapters: one per @galelight/core port.
 export {
   CloudflareContainerSandboxAdapter,
-  EGRESS_CA_FILE,
-  EGRESS_CLOSED_HEADER,
   MAX_ARCHIVE_BYTES,
   type CommitSnapshotLocator,
   type ContainerSandboxLease,
@@ -14,6 +12,15 @@ export {
   type StagedExecRequest,
   type StagedExecResult,
 } from './sandbox/cloudflare-container-sandbox.adapter';
+export {
+  EGRESS_CA_FILE,
+  EGRESS_CLOSED_HEADER,
+  INSTALL_ENV,
+  MAX_INSTALL_ARGS,
+  PROBE_HEADER,
+  installArgv,
+  probeArgv,
+} from './sandbox/install-argv';
 export { CloudflareWorkflowQueueAdapter, workflowInstanceId, type SwarmQueueBindings } from './swarm/cloudflare-workflow-queue.adapter';
 export { CloudflareDurableRealtimeAdapter } from './realtime/cloudflare-durable-realtime.adapter';
 export { CloudflareVectorizeAdapter } from './memory/cloudflare-vectorize.adapter';

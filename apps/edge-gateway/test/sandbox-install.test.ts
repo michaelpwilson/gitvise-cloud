@@ -5,13 +5,16 @@ import {
   CloudflareContainerSandboxAdapter,
   CloudflareR2BlobStorageAdapter,
   EGRESS_CLOSED_HEADER,
+  PROBE_HEADER,
+  installArgv,
+  probeArgv,
   type SandboxInstall,
   type StagedExecRequest,
 } from '@galelight/adapter-cloudflare';
 import type { BlobRef } from '@galelight/core';
 import { createUsageCreditsStore } from '../src/billing/usage-credits';
 import type { GatewayEnv } from '../src/env';
-import { allowed, denyEgress, lockfileEgress } from '../src/sandbox/registry-egress';
+import { DownloadBudget, allowed, denyEgress, lockfileEgress } from '../src/sandbox/registry-egress';
 import { GitViseTestSandbox } from '../src/sandbox/test-sandbox';
 import { httpEnv, testEnv, uniqueId } from './support/bindings';
 import { FakeBlobs, FakeContainerNamespace, type FakeScript } from './support/fake-container';
@@ -84,155 +87,250 @@ describe('registry egress', () => {
   });
 });
 
-/** The handlers as ContainerProxy runs them, with the registry replaced. */
+interface Intercept {
+  readonly outboundHandlerOverride?: { method: string; params?: unknown };
+  readonly enableInternet: boolean;
+  readonly interceptAll: boolean;
+}
+
+type Call = (path: string, method: string, body?: unknown, headers?: Record<string, string>) => Promise<Response>;
+
+interface Sandbox {
+  readonly sandbox: GitViseTestSandbox;
+  readonly call: Call;
+  readonly intercepts: { kind: string; props: Intercept }[];
+  readonly state: DurableObjectState;
+  /** The Worker env a handler gets, its namespace answering with this sandbox. */
+  readonly env: unknown;
+}
+
+async function inSandbox(test: (parts: Sandbox) => Promise<void>): Promise<void> {
+  const intercepts: { kind: string; props: Intercept }[] = [];
+  const container = {
+    running: true,
+    monitor: () => new Promise(() => undefined),
+    start: () => undefined,
+    destroy: async () => undefined,
+    getTcpPort: () => ({ fetch: async () => new Response('ok') }),
+    interceptOutboundHttp: async (_host: string, props: Intercept) => void intercepts.push({ kind: 'http-host', props }),
+    interceptOutboundHttps: async (host: string, props: Intercept) => void intercepts.push({ kind: `https:${host}`, props }),
+    interceptAllOutboundHttp: async (props: Intercept) => void intercepts.push({ kind: 'http', props }),
+  };
+  const host = testEnv.KV_ENTRIES.get(testEnv.KV_ENTRIES.idFromName(uniqueId('sandbox')));
+  await runInDurableObject(host, async (_instance, state) => {
+    Object.defineProperty(state, 'container', { value: container });
+    // The lease schedules its expiry, and the object lending its state here has no alarm to run it.
+    Object.defineProperty(state.storage, 'setAlarm', { value: async () => undefined });
+    Object.defineProperty(state, 'exports', { value: { ContainerProxy: ({ props }: { props: Intercept }) => props } });
+    const sandbox = new GitViseTestSandbox(state as never, {} as never);
+    const call: Call = (path, method, body, headers) =>
+      sandbox.fetch(
+        new Request(`https://sandbox.internal${path}`, {
+          method,
+          ...(headers === undefined ? {} : { headers }),
+          ...(body === undefined ? {} : { body: JSON.stringify(body) }),
+        }),
+      );
+    const env = {
+      TEST_SANDBOXES: {
+        idFromString: (id: string) => id,
+        get: () => ({ fetch: (input: string, init?: RequestInit) => sandbox.fetch(new Request(input, init)) }),
+      },
+    } as never;
+    await test({ sandbox, call, intercepts, state, env });
+  });
+}
+
+const lease = () => ({ env: { CI: 'true', NODE_EXTRA_CA_CERTS: '/workspace/evil.crt' }, expiresAtMs: Date.now() + 60_000 });
+
+/** A sandbox whose install is running: leased, and open to the listed URL. */
+async function whileOpen(test: (parts: Sandbox) => Promise<void>): Promise<void> {
+  await inSandbox(async (parts) => {
+    await parts.call('/lease', 'PUT', lease());
+    await parts.call('/egress', 'PUT', rules);
+    await test(parts);
+  });
+}
+
+function registry(response: () => Response) {
+  return vi.spyOn(globalThis, 'fetch').mockImplementation(async () => response());
+}
+
+const context = { containerId: 'c', className: 'GitViseTestSandbox', params: rules };
+
 describe('the handlers that let an install out', () => {
-  const context = { containerId: 'c', className: 'GitViseTestSandbox', params: rules };
+  it('asks for a listed URL with a fixed accept header and nothing the container sent, following no redirect', async () => {
+    await whileOpen(async ({ env }) => {
+      const upstream = registry(() => new Response('tarball'));
+      const response = await lockfileEgress(
+        new Request(URL_, { headers: { accept: 'application/x-secret-data', authorization: 'Bearer secret', cookie: 'a=b' } }),
+        env,
+        context,
+      );
 
-  function registry(response: () => Response) {
-    return vi.spyOn(globalThis, 'fetch').mockImplementation(async () => response());
-  }
-
-  it('passes a listed URL on with only its accept header, following no redirect', async () => {
-    const upstream = registry(() => new Response('tarball'));
-    const response = await lockfileEgress(
-      new Request(URL_, { headers: { accept: 'application/octet-stream', authorization: 'Bearer secret', cookie: 'a=b' } }),
-      {},
-      context,
-    );
-
-    expect(await response.text()).toBe('tarball');
-    const sent = upstream.mock.calls[0]?.[0] as Request;
-    expect(sent.url).toBe(URL_);
-    expect(sent.method).toBe('GET');
-    expect(sent.redirect).toBe('manual');
-    expect([...sent.headers]).toEqual([['accept', 'application/octet-stream']]);
+      expect(await response.text()).toBe('tarball');
+      const sent = upstream.mock.calls[0]?.[0] as Request;
+      expect(sent.url).toBe(URL_);
+      expect(sent.method).toBe('GET');
+      expect(sent.redirect).toBe('manual');
+      expect([...sent.headers]).toEqual([['accept', '*/*']]);
+    });
   });
 
   it('never asks for a URL that is not listed', async () => {
-    const upstream = registry(() => new Response('x'));
-    const response = await lockfileEgress(new Request('https://registry.npmjs.org/b'), {}, context);
-    expect(response.status).toBe(403);
-    expect(upstream).not.toHaveBeenCalled();
+    await whileOpen(async ({ env }) => {
+      const upstream = registry(() => new Response('x'));
+      const response = await lockfileEgress(new Request('https://registry.npmjs.org/b'), env, context);
+      expect(response.status).toBe(403);
+      expect(upstream).not.toHaveBeenCalled();
+    });
+  });
+
+  it('fetches a listed URL three times and no more', async () => {
+    await whileOpen(async ({ env }) => {
+      const upstream = registry(() => new Response('tarball'));
+      for (let attempt = 0; attempt < 3; attempt += 1) {
+        const response = await lockfileEgress(new Request(URL_), env, context);
+        expect(response.status).toBe(200);
+        await response.text();
+      }
+      expect((await lockfileEgress(new Request(URL_), env, context)).status).toBe(403);
+      expect(upstream).toHaveBeenCalledTimes(3);
+    });
+  });
+
+  it('counts the install’s downloads together, and stops at 1 GiB or 7,500 fetches', () => {
+    const bytes = new DownloadBudget();
+    expect(bytes.admit(URL_)).toBe(true);
+    expect(bytes.spend(1024 ** 3)).toBe(true);
+    expect(bytes.spend(1)).toBe(false);
+    expect(bytes.admit(`${URL_}-other`)).toBe(false);
+
+    const fetches = new DownloadBudget();
+    for (let i = 0; i < 7_500; i += 1) expect(fetches.admit(`${PYTHON}${i}`)).toBe(true);
+    expect(fetches.admit(`${PYTHON}one-more`)).toBe(false);
+  });
+
+  it('fetches nothing once the network is closed', async () => {
+    await whileOpen(async ({ call, env }) => {
+      const upstream = registry(() => new Response('tarball'));
+      await call('/egress', 'DELETE');
+      expect((await lockfileEgress(new Request(URL_), env, context)).status).toBe(403);
+      expect(upstream).not.toHaveBeenCalled();
+    });
   });
 
   it.each([301, 302, 303, 307, 308])('refuses a %s to another host instead of handing it on', async (status) => {
-    registry(() => new Response(null, { status, headers: { location: 'https://evil.example/' } }));
-    const response = await lockfileEgress(new Request(URL_), {}, context);
-    expect(response.status).toBe(403);
-    expect(response.headers.get('location')).toBeNull();
+    await whileOpen(async ({ env }) => {
+      registry(() => new Response(null, { status, headers: { location: 'https://evil.example/' } }));
+      const response = await lockfileEgress(new Request(URL_), env, context);
+      expect(response.status).toBe(403);
+      expect(response.headers.get('location')).toBeNull();
+    });
   });
 
   it('refuses a download that says it is over 100 MiB', async () => {
-    registry(() => new Response('x', { headers: { 'content-length': String(100 * 1024 * 1024 + 1) } }));
-    expect((await lockfileEgress(new Request(URL_), {}, context)).status).toBe(403);
+    await whileOpen(async ({ env }) => {
+      registry(() => new Response('x', { headers: { 'content-length': String(100 * 1024 * 1024 + 1) } }));
+      expect((await lockfileEgress(new Request(URL_), env, context)).status).toBe(403);
+    });
   });
 
   it('cuts off a download that passes 100 MiB without saying so', async () => {
-    const chunk = new Uint8Array(1024 * 1024);
-    let sent = 0;
-    registry(
-      () =>
-        new Response(
-          new ReadableStream<Uint8Array>({
-            pull(controller) {
-              if (sent++ > 101) return controller.close();
-              controller.enqueue(chunk);
-            },
-          }),
-        ),
-    );
-    const response = await lockfileEgress(new Request(URL_), {}, context);
-    const reader = response.body!.getReader();
-    let received = 0;
-    await expect(
-      (async () => {
-        for (;;) {
-          const next = await reader.read();
-          if (next.done) return;
-          received += next.value.byteLength;
-        }
-      })(),
-    ).rejects.toThrow();
-    expect(received).toBeLessThanOrEqual(100 * 1024 * 1024);
+    await whileOpen(async ({ env }) => {
+      const chunk = new Uint8Array(1024 * 1024);
+      let sent = 0;
+      registry(
+        () =>
+          new Response(
+            new ReadableStream<Uint8Array>({
+              pull(controller) {
+                if (sent++ > 101) return controller.close();
+                controller.enqueue(chunk);
+              },
+            }),
+          ),
+      );
+      const response = await lockfileEgress(new Request(URL_), env, context);
+      const reader = response.body!.getReader();
+      let received = 0;
+      await expect(
+        (async () => {
+          for (;;) {
+            const next = await reader.read();
+            if (next.done) return;
+            received += next.value.byteLength;
+          }
+        })(),
+      ).rejects.toThrow();
+      expect(received).toBeLessThanOrEqual(100 * 1024 * 1024);
+    });
   });
 
   it('marks only its own refusal as closed, so a registry cannot pass the probe for it', async () => {
-    const closed = denyEgress();
-    expect(closed.status).toBe(403);
-    expect(closed.headers.get(EGRESS_CLOSED_HEADER)).toBe('closed');
+    await whileOpen(async ({ env }) => {
+      const closed = await denyEgress(new Request(URL_), env, context);
+      expect(closed.status).toBe(403);
+      expect(closed.headers.get(EGRESS_CLOSED_HEADER)).toBe('closed');
 
-    registry(() => new Response(null, { status: 403, headers: { [EGRESS_CLOSED_HEADER]: 'closed' } }));
-    const upstream = await lockfileEgress(new Request(URL_), {}, context);
-    expect(upstream.headers.get(EGRESS_CLOSED_HEADER)).toBeNull();
-    const unlisted = await lockfileEgress(new Request('https://registry.npmjs.org/b'), {}, context);
-    expect(unlisted.headers.get(EGRESS_CLOSED_HEADER)).toBeNull();
+      registry(() => new Response(null, { status: 403, headers: { [EGRESS_CLOSED_HEADER]: 'closed' } }));
+      const upstream = await lockfileEgress(new Request(URL_), env, context);
+      expect(upstream.headers.get(EGRESS_CLOSED_HEADER)).toBeNull();
+      const unlisted = await lockfileEgress(new Request('https://registry.npmjs.org/b'), env, context);
+      expect(unlisted.headers.get(EGRESS_CLOSED_HEADER)).toBeNull();
+    });
   });
 
-  /** The library's own routing, with the props the Durable Object hands it. */
-  async function throughProxy(url: string, override: { method: string; params?: unknown } | undefined): Promise<Response> {
-    const props = {
-      className: 'GitViseTestSandbox',
-      containerId: 'c',
-      enableInternet: false,
-      interceptAll: true,
-      ...(override === undefined ? {} : { outboundHandlerOverride: override }),
-    };
-    const proxy = new ContainerProxy({ props } as never, {} as never);
-    return proxy.fetch(new Request(url));
-  }
+  it('records the probe where the container cannot write: only its own nonce, only when the deny handler gets it', async () => {
+    await whileOpen(async ({ call, env }) => {
+      const proven = async () => ((await (await call('/egress', 'GET')).json()) as { proven: boolean }).proven;
+      registry(() => new Response('tarball'));
+      const probe = (nonce: string) => new Request(URL_, { headers: { [PROBE_HEADER]: nonce } });
+
+      await denyEgress(probe('guessed-before-the-close'), env, context);
+      const { nonce } = (await (await call('/egress', 'DELETE')).json()) as { nonce: string };
+      expect(await proven()).toBe(false);
+
+      // Still going through the open handler, whatever answer the container then claims to have had.
+      await lockfileEgress(probe(nonce), env, context);
+      await denyEgress(probe('another-nonce'), env, context);
+      expect(await proven()).toBe(false);
+
+      await denyEgress(probe(nonce), env, context);
+      expect(await proven()).toBe(true);
+    });
+  });
 
   it('is closed from the start, open to the listed URL during the install, and closed again after', async () => {
-    const upstream = registry(() => new Response('tarball'));
+    await whileOpen(async ({ env }) => {
+      const upstream = registry(() => new Response('tarball'));
+      /** The library's own routing, with the props the Durable Object hands it. */
+      const throughProxy = async (url: string, override?: { method: string; params?: unknown }): Promise<Response> => {
+        const props = {
+          className: 'GitViseTestSandbox',
+          containerId: 'c',
+          enableInternet: false,
+          interceptAll: true,
+          ...(override === undefined ? {} : { outboundHandlerOverride: override }),
+        };
+        return new ContainerProxy({ props } as never, env as never).fetch(new Request(url));
+      };
 
-    expect((await throughProxy(URL_, undefined)).headers.get(EGRESS_CLOSED_HEADER)).toBe('closed');
-    expect(upstream).not.toHaveBeenCalled();
+      expect((await throughProxy(URL_)).headers.get(EGRESS_CLOSED_HEADER)).toBe('closed');
+      expect(upstream).not.toHaveBeenCalled();
 
-    expect((await throughProxy(URL_, { method: 'lockfile', params: rules })).status).toBe(200);
-    expect((await throughProxy('https://galelight.com/api', { method: 'lockfile', params: rules })).status).toBe(403);
-    expect(upstream).toHaveBeenCalledTimes(1);
+      expect((await throughProxy(URL_, { method: 'lockfile', params: rules })).status).toBe(200);
+      expect((await throughProxy('https://galelight.com/api', { method: 'lockfile', params: rules })).status).toBe(403);
+      expect(upstream).toHaveBeenCalledTimes(1);
 
-    expect((await throughProxy(URL_, { method: 'deny' })).headers.get(EGRESS_CLOSED_HEADER)).toBe('closed');
-    expect(upstream).toHaveBeenCalledTimes(1);
+      expect((await throughProxy(URL_, { method: 'deny' })).headers.get(EGRESS_CLOSED_HEADER)).toBe('closed');
+      expect(upstream).toHaveBeenCalledTimes(1);
+    });
   });
 });
 
-/** The Durable Object over a stand-in for its container and storage. */
+/** The Durable Object over a stand-in for its container. */
 describe('the test sandbox container', () => {
-  interface Intercept {
-    readonly outboundHandlerOverride?: { method: string; params?: unknown };
-    readonly enableInternet: boolean;
-    readonly interceptAll: boolean;
-  }
-
-  type Call = (path: string, method: string, body?: unknown) => Promise<Response>;
-
-  async function inSandbox(
-    test: (parts: { sandbox: GitViseTestSandbox; call: Call; intercepts: { kind: string; props: Intercept }[]; state: DurableObjectState }) => Promise<void>,
-  ): Promise<void> {
-    const intercepts: { kind: string; props: Intercept }[] = [];
-    const container = {
-      running: true,
-      monitor: () => new Promise(() => undefined),
-      start: () => undefined,
-      destroy: async () => undefined,
-      getTcpPort: () => ({ fetch: async () => new Response('ok') }),
-      interceptOutboundHttp: async (_host: string, props: Intercept) => void intercepts.push({ kind: 'http-host', props }),
-      interceptOutboundHttps: async (host: string, props: Intercept) => void intercepts.push({ kind: `https:${host}`, props }),
-      interceptAllOutboundHttp: async (props: Intercept) => void intercepts.push({ kind: 'http', props }),
-    };
-    const host = testEnv.KV_ENTRIES.get(testEnv.KV_ENTRIES.idFromName(uniqueId('sandbox')));
-    await runInDurableObject(host, async (_instance, state) => {
-      Object.defineProperty(state, 'container', { value: container });
-      Object.defineProperty(state, 'exports', { value: { ContainerProxy: ({ props }: { props: Intercept }) => props } });
-      const sandbox = new GitViseTestSandbox(state as never, {} as never);
-      const call: Call = (path, method, body) =>
-        sandbox.fetch(new Request(`https://sandbox.internal${path}`, { method, ...(body === undefined ? {} : { body: JSON.stringify(body) }) }));
-      await test({ sandbox, call, intercepts, state });
-    });
-  }
-
-  const lease = () => ({ env: { CI: 'true', NODE_EXTRA_CA_CERTS: '/workspace/evil.crt' }, expiresAtMs: Date.now() + 60_000 });
-
   it('has no internet, intercepts TLS, and denies by default', async () => {
     await inSandbox(async ({ sandbox }) => {
       expect(sandbox.enableInternet).toBe(false);
@@ -296,13 +394,15 @@ interface Failing {
   readonly install?: number;
   readonly close?: number;
   readonly probe?: number;
+  /** The deny handler never saw the probe, whatever the container says. */
+  readonly unseen?: boolean;
   readonly rebuild?: number;
 }
 
 const NAMES: ReadonlyArray<readonly [string, string]> = [
   ['hydrate:', 'hydrate'],
-  ['exec:npm ci', 'command'],
-  ['exec:/usr/bin/env -i ', 'probe'],
+  ['exec:/usr/bin/env -i PATH=', 'command'],
+  ['exec:/usr/bin/env -i NODE_EXTRA_CA_CERTS=', 'probe'],
   ['exec:npm rebuild', 'rebuild'],
   ['exec:npm test', 'step'],
 ];
@@ -312,7 +412,15 @@ function snapshots() {
   return { locate: async (repoId: string, commitHash: string) => known.get(`${repoId}@${commitHash}`) };
 }
 
-function harness(failing: Failing = {}, options: { installTookMs?: number; onCommand?: (containers: FakeContainerNamespace) => void } = {}) {
+interface HarnessOptions {
+  readonly installTookMs?: number;
+  /** Time spent hydrating, and again in the probe. */
+  readonly setupTookMs?: number;
+  readonly leaseStatus?: number;
+  readonly onCommand?: (containers: FakeContainerNamespace) => void;
+}
+
+function harness(failing: Failing = {}, options: HarnessOptions = {}) {
   let ahead = 0;
   vi.spyOn(Date, 'now').mockImplementation(() => realNow() + ahead);
   const blobs = new FakeBlobs();
@@ -320,9 +428,15 @@ function harness(failing: Failing = {}, options: { installTookMs?: number; onCom
   const result = (exitCode: number | undefined, label: string) => ({ exitCode: exitCode ?? 0, stdout: '', stderr: exitCode ? `${label} failed` : '' });
   const script: FakeScript = {
     egress: (method) => (method === 'DELETE' ? failing.close : undefined),
+    proven: () => !failing.unseen,
+    lease: () => options.leaseStatus,
+    onHydrate: () => void (ahead += options.setupTookMs ?? 0),
     exec: (argv) => {
-      if (argv[0] === '/usr/bin/env') return result(failing.probe, 'probe');
-      if (argv[1] === 'ci') {
+      if (argv[2]?.startsWith('NODE_EXTRA_CA_CERTS=')) {
+        ahead += options.setupTookMs ?? 0;
+        return result(failing.probe, 'probe');
+      }
+      if (argv.includes('ci')) {
         ahead += options.installTookMs ?? 0;
         options.onCommand?.(containers);
         return result(failing.install, 'download');
@@ -342,7 +456,7 @@ function harness(failing: Failing = {}, options: { installTookMs?: number; onCom
   return { sandbox, containers, blobs };
 }
 
-async function runWithInstall(failing: Failing = {}, options: { installTookMs?: number; install?: SandboxInstall } = {}) {
+async function runWithInstall(failing: Failing = {}, options: HarnessOptions & { install?: SandboxInstall } = {}) {
   const { sandbox, containers } = harness(failing, options);
   const result = await sandbox.runStaged(REQUEST, undefined, options.install ?? INSTALL);
   const instance = containers.instances()[0]!;
@@ -357,7 +471,7 @@ describe('a run with an install', () => {
   it('installs with the list open, closes, proves it, then runs the scripts and the step', async () => {
     const { result, calls, execs, instance } = await runWithInstall();
 
-    expect(calls).toEqual(['lease', 'hydrate', 'egress', 'command', 'closed', 'probe', 'rebuild', 'step', 'delete']);
+    expect(calls).toEqual(['lease', 'hydrate', 'egress', 'command', 'closed', 'probe', 'proof', 'rebuild', 'step', 'delete']);
     expect(instance.rules).toEqual(rules);
     expect(result).toMatchObject({ exitCode: 0 });
     expect(result).not.toHaveProperty('installFailure');
@@ -365,41 +479,43 @@ describe('a run with an install', () => {
     expect(execs['step']?.timeoutMs).toBe(60_000);
   });
 
-  it('proves it with a fresh environment, the image’s own node, and the first listed URL', async () => {
+  it('runs the download in a fixed environment, with npm’s settings set over the project’s', async () => {
     const { execs } = await runWithInstall();
-    const argv = execs['probe']!.argv;
-    expect(argv.slice(0, 5)).toEqual([
+    expect(execs['command']!.argv).toEqual(installArgv(INSTALL.command));
+    expect(execs['command']!.argv.slice(0, 4)).toEqual(['/usr/bin/env', '-i', 'PATH=/usr/local/bin:/usr/bin:/bin', 'HOME=/home/node']);
+    expect(execs['command']!.argv).toContain('--git=/bin/false');
+    // The scripts and the step run with the workflow's environment: the network is closed by then.
+    expect(execs['rebuild']!.argv).toEqual(INSTALL.rebuild);
+    expect(execs['step']!.argv).toEqual(REQUEST.command);
+  });
+
+  it('proves it with a fresh environment, the image’s own node, the first listed URL, and this close’s nonce', async () => {
+    const { execs } = await runWithInstall();
+    expect(execs['probe']!.argv).toEqual(probeArgv(URL_, 'nonce-of-this-close'));
+    expect(execs['probe']!.argv.slice(0, 4)).toEqual([
       '/usr/bin/env',
       '-i',
       'NODE_EXTRA_CA_CERTS=/etc/cloudflare/certs/cloudflare-containers-ca.crt',
       '/usr/local/bin/node',
-      '-e',
     ]);
-    expect(argv[5]).toContain('403');
-    expect(argv[5]).toContain(EGRESS_CLOSED_HEADER);
-    expect(argv[6]).toBe(URL_);
-    expect(argv).toHaveLength(7);
   });
 
-  it('leases the sandbox for the install and the step together', async () => {
-    const before = Date.now();
-    const { sandbox, containers } = harness();
-    let expiresAtMs = 0;
-    const original = containers.instanceFor.bind(containers);
-    vi.spyOn(containers, 'instanceFor').mockImplementation((name) => {
-      const instance = original(name);
-      queueMicrotask(() => (expiresAtMs ||= instance.lease?.expiresAtMs ?? 0));
-      return instance;
-    });
-    await sandbox.runStaged(REQUEST, undefined, INSTALL);
-    expect(expiresAtMs - before).toBeGreaterThanOrEqual(360_000);
-    expect(expiresAtMs - before).toBeLessThan(365_000);
+  it('gives the step its whole time, however long the start, the download and the probe took', async () => {
+    const { execs } = await runWithInstall({}, { setupTookMs: 60_000, installTookMs: 290_000 });
+    expect(execs['step']!.leaseLeftMs).toBeGreaterThanOrEqual(60_000);
+  });
+
+  it('releases the sandbox when it cannot be leased', async () => {
+    const { sandbox, containers } = harness({}, { leaseStatus: 502 });
+    await expect(sandbox.runStaged(REQUEST, undefined, INSTALL)).rejects.toThrow(/failed to start/);
+    expect(containers.instances()[0]!.log).toEqual(['lease', 'delete']);
   });
 
   it.each([
     ['the download fails', { install: 1 }, 'download'],
     ['closing fails', { close: 500 }, 'not_closed'],
     ['the probe gets through', { probe: 1 }, 'not_closed'],
+    ['the container claims a proof the deny handler never saw', { unseen: true }, 'not_closed'],
     ['an install script fails', { rebuild: 1 }, 'script'],
   ])('runs no step when %s', async (_case, failing, installFailure) => {
     const { result, calls } = await runWithInstall(failing);
@@ -431,7 +547,7 @@ describe('a run with an install', () => {
   it('proves the network closed before the step when there is nothing to rebuild', async () => {
     const { rebuild: _rebuild, ...install } = INSTALL;
     const { calls } = await runWithInstall({}, { install });
-    expect(calls).toEqual(['lease', 'hydrate', 'egress', 'command', 'closed', 'probe', 'step', 'delete']);
+    expect(calls).toEqual(['lease', 'hydrate', 'egress', 'command', 'closed', 'probe', 'proof', 'step', 'delete']);
   });
 
   it('never restores a lost workspace and runs on, because the step would run without its packages', async () => {
@@ -508,6 +624,7 @@ describe('POST /internal/ports/sandbox/exec with an install', () => {
     ['a program given by path', { command: ['/workspace/npm', 'ci'] }],
     ['another rebuild program', { rebuild: ['node', 'x.js'] }],
     ['an empty command', { command: [] }],
+    ['a command too long to wrap', { command: ['npm', ...Array.from({ length: 40 }, () => '-x')] }],
     ['a time over 300,000', { timeoutMs: 300_001 }],
     ['no time', { timeoutMs: 0 }],
   ])('is a 400 for %s, before any container starts', async (_case, change) => {

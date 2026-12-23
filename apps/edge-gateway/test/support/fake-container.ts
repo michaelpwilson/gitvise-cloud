@@ -36,6 +36,12 @@ export interface FakeScript {
   onUnpack?(): void;
   /** The status of `PUT /egress` or `DELETE /egress`. 200 when it returns nothing. */
   egress?(method: 'PUT' | 'DELETE'): number | undefined;
+  /** Whether the deny handler saw the probe. Yes when it returns nothing. */
+  proven?(): boolean | undefined;
+  /** The status of `PUT /lease`. 201 when it returns nothing. */
+  lease?(): number | undefined;
+  /** Runs while a commit is being hydrated. */
+  onHydrate?(): void;
 }
 
 export class FakeContainerInstance {
@@ -47,7 +53,7 @@ export class FakeContainerInstance {
   unpacked: string | undefined;
   readonly log: string[] = [];
   /** Every command run, with the time limit it was given. */
-  readonly execs: { argv: string[]; timeoutMs: number | undefined }[] = [];
+  readonly execs: { argv: string[]; timeoutMs: number | undefined; leaseLeftMs: number }[] = [];
   /** What the last `PUT /egress` allowed. */
   rules: unknown;
 
@@ -73,11 +79,12 @@ export class FakeContainerInstance {
 
     if (url.pathname === '/lease' && method === 'PUT') {
       const body = JSON.parse(String(init.body)) as { env: Record<string, string>; expiresAtMs: number; source?: FakeLeaseState['source'] };
+      const refused = this.script?.lease?.();
       this.lease = { env: body.env, expiresAtMs: body.expiresAtMs, source: body.source };
       this.running = true;
       this.hydrated = false;
       this.log.push('lease');
-      return json({ ok: true });
+      return refused === undefined ? json({ ok: true }) : json({ error: 'the container did not start' }, refused);
     }
 
     if (url.pathname === '/lease' && method === 'GET') {
@@ -97,6 +104,7 @@ export class FakeContainerInstance {
       const commit = new Headers(init.headers).get('x-gitvise-commit') ?? '';
       const bytes = await new Response(init.body as ReadableStream).text();
       if (bytes.length === 0) return json({ error: 'empty pack' }, 422);
+      this.script?.onHydrate?.();
       this.hydrations += 1;
       this.hydrated = true;
       this.running = true;
@@ -118,11 +126,16 @@ export class FakeContainerInstance {
       return json({ unpacked: true, sha256: digest });
     }
 
+    if (url.pathname === '/egress' && method === 'GET') {
+      this.log.push('proof');
+      return json({ proven: this.script?.proven?.() ?? true });
+    }
+
     if (url.pathname === '/egress' && (method === 'PUT' || method === 'DELETE')) {
       this.log.push(method === 'PUT' ? 'egress' : 'closed');
       const status = this.script?.egress?.(method) ?? 200;
       if (method === 'PUT') this.rules = JSON.parse(String(init.body));
-      return json(status === 200 ? { ok: true } : { error: 'egress failed' }, status);
+      return json(status === 200 ? { ok: true, nonce: 'nonce-of-this-close' } : { error: 'egress failed' }, status);
     }
 
     if (url.pathname === '/exec' && method === 'POST') {
@@ -134,7 +147,7 @@ export class FakeContainerInstance {
       }
       this.running = true;
       this.log.push(`exec:${body.argv.join(' ')}`);
-      this.execs.push({ argv: body.argv, timeoutMs: body.timeoutMs });
+      this.execs.push({ argv: body.argv, timeoutMs: body.timeoutMs, leaseLeftMs: this.lease.expiresAtMs - Date.now() });
       const scripted = this.script?.exec?.(body.argv, body.stdin);
       const result = scripted ?? { exitCode: 0, stdout: `ran ${body.argv.join(' ')}`, stderr: '' };
       return json({ ...result, timedOut: false, durationMs: 1 });

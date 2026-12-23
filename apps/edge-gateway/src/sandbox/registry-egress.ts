@@ -1,4 +1,10 @@
-import { EGRESS_CLOSED_HEADER, type SandboxInstall } from '@galelight/adapter-cloudflare';
+import {
+  EGRESS_CLOSED_HEADER,
+  MAX_INSTALL_ARGS,
+  PROBE_HEADER,
+  type GitViseSandbox,
+  type SandboxInstall,
+} from '@galelight/adapter-cloudflare';
 import { intField, invalid, objectBody, stringField } from '../internal/validate';
 
 /**
@@ -22,6 +28,12 @@ const MAX_URL_CHARS = 2_048;
 /** All the URLs together. They are kept in the Durable Object, whose values stop at 2 MB. */
 const MAX_URLS_CHARS = 1_048_576;
 const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
+/** One install's downloads together, and how often each URL may be asked for: npm tries a failed one twice more. */
+const MAX_INSTALL_BYTES = 1024 * 1024 * 1024;
+const MAX_FETCHES_PER_URL = 3;
+const MAX_FETCHES = MAX_FETCHES_PER_URL * MAX_URLS;
+/** Where the handlers put the URL, for the sandbox's object to fetch. */
+export const URL_HEADER = 'x-gitvise-url';
 const MAX_INSTALL_MS = 300_000;
 const MIN_INSTALL_MS = 1_000;
 const MAX_ARGV = 64;
@@ -52,24 +64,82 @@ export function allowed(request: Request, rules: EgressRules): boolean {
   return rules.urls.includes(url) || rules.prefixes.some((prefix) => prefix === PYTHON_FILES_PREFIX && url.startsWith(prefix));
 }
 
-/** The closed network. Its mark is what the probe looks for, so no other answer carries it. */
-export function denyEgress(): Response {
+/** What the handlers need of the Worker: the namespace of the sandboxes they serve. */
+interface EgressEnv {
+  readonly TEST_SANDBOXES?: DurableObjectNamespace<GitViseSandbox> | undefined;
+}
+
+interface EgressContext {
+  readonly containerId: string;
+  readonly params?: unknown;
+}
+
+/** The library types a handler's env as the empty `Cloudflare.Env`, so it arrives here as unknown. */
+function sandboxOf(env: unknown, context: EgressContext): DurableObjectStub<GitViseSandbox> | undefined {
+  const namespace = (env as EgressEnv).TEST_SANDBOXES;
+  return namespace?.get(namespace.idFromString(context.containerId));
+}
+
+/**
+ * The closed network. Its mark is what the probe looks for, so no other answer carries it. A request with a probe's
+ * nonce is also reported to the sandbox's object: that record is the proof the container cannot forge.
+ */
+export async function denyEgress(request: Request, env: unknown, context: EgressContext): Promise<Response> {
+  const nonce = request.headers.get(PROBE_HEADER);
+  if (nonce !== null && nonce.length <= 64) {
+    try {
+      await sandboxOf(env, context)?.fetch('https://sandbox.internal/egress/probed', { method: 'PUT', headers: { [PROBE_HEADER]: nonce } });
+    } catch (error) {
+      // Unrecorded is unproven, and the run stops there.
+      console.error(`the probe was not recorded: ${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
   return new Response('the network is closed', { status: 403, headers: { [EGRESS_CLOSED_HEADER]: 'closed' } });
 }
 
-/** The install's handler: a listed URL is fetched afresh with only its `accept` header, and no redirect is followed. */
-export async function lockfileEgress(request: Request, _env: unknown, context: { params?: unknown }): Promise<Response> {
+/**
+ * The install's handler. A listed URL is handed to the sandbox's object, which counts and fetches it: nothing the
+ * container sent goes on, and the limits are kept in one place outside it.
+ */
+export async function lockfileEgress(request: Request, env: unknown, context: EgressContext): Promise<Response> {
   const rules = context.params as EgressRules | undefined;
   if (rules === undefined || !allowed(request, rules)) return refused('not listed in the lockfile');
+  const sandbox = sandboxOf(env, context);
+  if (sandbox === undefined) return refused('there is no sandbox to fetch for');
+  return sandbox.fetch('https://sandbox.internal/egress/download', { headers: { [URL_HEADER]: request.url } });
+}
 
-  const accept = request.headers.get('accept');
-  const response = await fetch(new Request(request.url, { headers: accept === null ? {} : { accept }, redirect: 'manual' }));
+/** What one install has asked for and received. */
+export class DownloadBudget {
+  private readonly perUrl = new Map<string, number>();
+  private fetches = 0;
+  private bytes = 0;
+
+  /** Counts a fetch of `url`, or refuses it. */
+  admit(url: string): boolean {
+    const asked = this.perUrl.get(url) ?? 0;
+    if (asked >= MAX_FETCHES_PER_URL || this.fetches >= MAX_FETCHES || this.bytes >= MAX_INSTALL_BYTES) return false;
+    this.perUrl.set(url, asked + 1);
+    this.fetches += 1;
+    return true;
+  }
+
+  /** Counts bytes received. False once the install has had too many. */
+  spend(bytes: number): boolean {
+    this.bytes += bytes;
+    return this.bytes <= MAX_INSTALL_BYTES;
+  }
+}
+
+/** One GET of a listed URL: a fixed `accept`, no redirect followed, and a body cut off where a limit is passed. */
+export async function fetchListed(url: string, spend: (bytes: number) => boolean): Promise<Response> {
+  const response = await fetch(new Request(url, { headers: { accept: '*/*' }, redirect: 'manual' }));
   if (response.status >= 300 && response.status < 400) return discard(response, 'redirects are not followed');
   if (Number(response.headers.get('content-length') ?? 0) > MAX_DOWNLOAD_BYTES) return discard(response, 'the download is too large');
 
   const headers = new Headers(response.headers);
   headers.delete(EGRESS_CLOSED_HEADER);
-  return new Response(response.body?.pipeThrough(capped(MAX_DOWNLOAD_BYTES)) ?? null, { status: response.status, headers });
+  return new Response(response.body?.pipeThrough(capped(spend)) ?? null, { status: response.status, headers });
 }
 
 function refused(why: string): Response {
@@ -81,13 +151,13 @@ async function discard(response: Response, why: string): Promise<Response> {
   return refused(why);
 }
 
-/** Breaks a body that runs past `limit`, whatever its headers said. */
-function capped(limit: number): TransformStream<Uint8Array, Uint8Array> {
+/** Breaks a body that passes the limit of one download, or of the install, whatever its headers said. */
+function capped(spend: (bytes: number) => boolean): TransformStream<Uint8Array, Uint8Array> {
   let total = 0;
   return new TransformStream({
     transform(chunk, controller) {
       total += chunk.byteLength;
-      if (total > limit) controller.error(new Error('the download is too large'));
+      if (total > MAX_DOWNLOAD_BYTES || !spend(chunk.byteLength)) controller.error(new Error('the download is too large'));
       else controller.enqueue(chunk);
     },
   });
@@ -98,17 +168,17 @@ export function installOf(value: unknown): SandboxInstall | undefined {
   if (value === undefined) return undefined;
   const body = objectBody(value, 'install');
   return {
-    command: installArgv(body['command'], 'install.command'),
-    ...(body['rebuild'] === undefined ? {} : { rebuild: installArgv(body['rebuild'], 'install.rebuild') }),
+    command: programOf(body['command'], 'install.command', MAX_INSTALL_ARGS),
+    ...(body['rebuild'] === undefined ? {} : { rebuild: programOf(body['rebuild'], 'install.rebuild', MAX_ARGV) }),
     urls: urlsOf(body['urls']),
     prefixes: prefixesOf(body['prefixes']),
     timeoutMs: intField(body['timeoutMs'], 'install.timeoutMs', MIN_INSTALL_MS, MAX_INSTALL_MS),
   };
 }
 
-function installArgv(value: unknown, label: string): string[] {
-  if (!Array.isArray(value) || value.length === 0 || value.length > MAX_ARGV) {
-    throw invalid(`${label} must be an array of 1 to ${MAX_ARGV} strings`);
+function programOf(value: unknown, label: string, most: number): string[] {
+  if (!Array.isArray(value) || value.length === 0 || value.length > most) {
+    throw invalid(`${label} must be an array of 1 to ${most} strings`);
   }
   const argv = value.map((arg: unknown) => stringField(arg, `${label} entry`, MAX_ARG_CHARS, 0));
   if (!INSTALL_PROGRAMS.has(argv[0] ?? '')) throw invalid(`${label} must run npm, pnpm, yarn or python3`);
