@@ -115,7 +115,10 @@ export class GitViseSandbox extends Container {
     } catch {
       // Already stopped. Nothing to destroy.
     }
-    await this.ctx.storage.deleteAll();
+    // Every stored value, but not `deleteAll`: that also drops the library's table of schedules, which it makes only when
+    // the object starts. Its alarm then throws before it can end itself and fires again at once, for ever.
+    const stored = await this.ctx.storage.list();
+    if (stored.size > 0) await this.ctx.storage.delete([...stored.keys()]);
   }
 
   private async hydrate(request: Request): Promise<Response> {
