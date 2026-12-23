@@ -20,18 +20,27 @@ const REGISTRY_HOSTS: ReadonlySet<string> = new Set([
 ]);
 /** Python's files are not listed by name in a requirements file, so this one directory is allowed whole. */
 const PYTHON_FILES_PREFIX = 'https://files.pythonhosted.org/packages/';
-/** The programs an install may run. */
-const INSTALL_PROGRAMS: ReadonlySet<string> = new Set(['npm', 'pnpm', 'yarn', 'python3']);
+/**
+ * The program that may download, with the network open: npm, whose project settings `installArgv` overrides.
+ * pnpm, yarn and python3 join it only when the same is true of them: nothing in the project (`.npmrc`, `.yarnrc`,
+ * `yarnPath`, `.pnpmfile.cjs`, `packageManager`, a requirements option, a `setup.py`) can start a program or name
+ * another registry during their download, shown by a test that runs each against a hostile project.
+ */
+const DOWNLOAD_PROGRAMS: ReadonlySet<string> = new Set(['npm']);
+/** The programs that may run install scripts, after the close. */
+const REBUILD_PROGRAMS: ReadonlySet<string> = new Set(['npm', 'pnpm', 'yarn', 'python3']);
 
 const MAX_URLS = 2_500;
 const MAX_URL_CHARS = 2_048;
 /** All the URLs together. They are kept in the Durable Object, whose values stop at 2 MB. */
 const MAX_URLS_CHARS = 1_048_576;
 const MAX_DOWNLOAD_BYTES = 100 * 1024 * 1024;
-/** One install's downloads together, and how often each URL may be asked for: npm tries a failed one twice more. */
+/**
+ * One install's downloads together, and its fetches. There is no limit per URL: npm asks for a tarball once for every
+ * place the package is installed.
+ */
 const MAX_INSTALL_BYTES = 1024 * 1024 * 1024;
-const MAX_FETCHES_PER_URL = 3;
-const MAX_FETCHES = MAX_FETCHES_PER_URL * MAX_URLS;
+const MAX_FETCHES = 20_000;
 /** Where the handlers put the URL, for the sandbox's object to fetch. */
 export const URL_HEADER = 'x-gitvise-url';
 const MAX_INSTALL_MS = 300_000;
@@ -86,9 +95,13 @@ function sandboxOf(env: unknown, context: EgressContext): DurableObjectStub<GitV
  */
 export async function denyEgress(request: Request, env: unknown, context: EgressContext): Promise<Response> {
   const nonce = request.headers.get(PROBE_HEADER);
-  if (nonce !== null && nonce.length <= 64) {
+  if (nonce !== null && nonce.length <= 64 && request.method === 'GET') {
     try {
-      await sandboxOf(env, context)?.fetch('https://sandbox.internal/egress/probed', { method: 'PUT', headers: { [PROBE_HEADER]: nonce } });
+      // With the URL as it was asked for, scheme included: the object records only the one the probe was given.
+      await sandboxOf(env, context)?.fetch('https://sandbox.internal/egress/probed', {
+        method: 'PUT',
+        headers: { [PROBE_HEADER]: nonce, [URL_HEADER]: request.url },
+      });
     } catch (error) {
       // Unrecorded is unproven, and the run stops there.
       console.error(`the probe was not recorded: ${error instanceof Error ? error.message : String(error)}`);
@@ -111,15 +124,12 @@ export async function lockfileEgress(request: Request, env: unknown, context: Eg
 
 /** What one install has asked for and received. */
 export class DownloadBudget {
-  private readonly perUrl = new Map<string, number>();
   private fetches = 0;
   private bytes = 0;
 
-  /** Counts a fetch of `url`, or refuses it. */
-  admit(url: string): boolean {
-    const asked = this.perUrl.get(url) ?? 0;
-    if (asked >= MAX_FETCHES_PER_URL || this.fetches >= MAX_FETCHES || this.bytes >= MAX_INSTALL_BYTES) return false;
-    this.perUrl.set(url, asked + 1);
+  /** Counts a fetch, or refuses it. */
+  admit(): boolean {
+    if (this.fetches >= MAX_FETCHES || this.bytes >= MAX_INSTALL_BYTES) return false;
     this.fetches += 1;
     return true;
   }
@@ -168,20 +178,20 @@ export function installOf(value: unknown): SandboxInstall | undefined {
   if (value === undefined) return undefined;
   const body = objectBody(value, 'install');
   return {
-    command: programOf(body['command'], 'install.command', MAX_INSTALL_ARGS),
-    ...(body['rebuild'] === undefined ? {} : { rebuild: programOf(body['rebuild'], 'install.rebuild', MAX_ARGV) }),
+    command: programOf(body['command'], 'install.command', MAX_INSTALL_ARGS, DOWNLOAD_PROGRAMS),
+    ...(body['rebuild'] === undefined ? {} : { rebuild: programOf(body['rebuild'], 'install.rebuild', MAX_ARGV, REBUILD_PROGRAMS) }),
     urls: urlsOf(body['urls']),
     prefixes: prefixesOf(body['prefixes']),
     timeoutMs: intField(body['timeoutMs'], 'install.timeoutMs', MIN_INSTALL_MS, MAX_INSTALL_MS),
   };
 }
 
-function programOf(value: unknown, label: string, most: number): string[] {
+function programOf(value: unknown, label: string, most: number, programs: ReadonlySet<string>): string[] {
   if (!Array.isArray(value) || value.length === 0 || value.length > most) {
     throw invalid(`${label} must be an array of 1 to ${most} strings`);
   }
   const argv = value.map((arg: unknown) => stringField(arg, `${label} entry`, MAX_ARG_CHARS, 0));
-  if (!INSTALL_PROGRAMS.has(argv[0] ?? '')) throw invalid(`${label} must run npm, pnpm, yarn or python3`);
+  if (!programs.has(argv[0] ?? '')) throw invalid(`${label} must run ${[...programs].join(', ')}`);
   return argv;
 }
 

@@ -1,7 +1,7 @@
 // What the test sandbox runs, run for real on this machine: node, npm and a local server. The vitest suite runs
 // inside workerd, which can start none of them.
 //
-//   node --test scripts/install-argv.test.mjs
+//   node --test scripts/install-argv.test.mjs     (part of `npm test`)
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
@@ -12,6 +12,7 @@ import { test } from 'node:test';
 import {
   CLOSED_PROBE,
   EGRESS_CLOSED_HEADER,
+  INSTALL_ENV,
   MAX_INSTALL_ARGS,
   PROBE_HEADER,
   installArgv,
@@ -190,3 +191,56 @@ for (const dockerfile of ['Dockerfile', 'check/Dockerfile']) {
     assert.doesNotMatch(errors, /Debugger listening/);
   });
 }
+
+/** The real in-container agent, on a port of this machine, with an empty workspace. */
+async function withAgent(use) {
+  const root = mkdtempSync(path.join(tmpdir(), 'gitvise-agent-'));
+  const port = await new Promise((resolve) => {
+    const probe = http.createServer().listen(0, '127.0.0.1', () => {
+      const free = probe.address().port;
+      probe.close(() => resolve(free));
+    });
+  });
+  const agent = spawn(process.execPath, [new URL('../container/agent.mjs', import.meta.url).pathname], {
+    env: { PATH: HOST_PATH, PORT: String(port), GITVISE_WORKSPACE: path.join(root, 'workspace'), GITVISE_REPO: path.join(root, 'repo.git') },
+    stdio: ['ignore', 'pipe', 'inherit'],
+  });
+  try {
+    await new Promise((resolve) => agent.stdout.once('data', resolve));
+    const exec = async (argv, env) => {
+      const response = await fetch(`http://127.0.0.1:${port}/exec`, { method: 'POST', body: JSON.stringify({ argv, env, timeoutMs: 20_000 }) });
+      return { status: response.status, ...(await response.json()) };
+    };
+    await use({ exec, root });
+  } finally {
+    agent.kill('SIGKILL');
+    rmSync(root, { recursive: true, force: true });
+  }
+}
+
+test('the real agent takes the environment a test sandbox gives its commands, and the install argv', async () => {
+  await withAgent(async ({ exec, root }) => {
+    const result = await exec(['/usr/bin/env'], { ...INSTALL_ENV });
+    assert.equal(result.status, 200, result.error);
+    assert.match(result.stdout, /^npm_config_nodedir=\/usr\/local$/m);
+
+    const install = await exec(hosted(['npm', '--version'], root), {});
+    assert.equal(install.status, 200, install.error);
+    assert.equal(install.exitCode, 0, install.stderr);
+  });
+});
+
+test('the real agent refuses every variable the loader acts on, before anything runs', async () => {
+  await withAgent(async ({ exec, root }) => {
+    for (const name of ['LD_AUDIT', 'LD_PRELOAD', 'LD_LIBRARY_PATH', 'LD_DEBUG_OUTPUT', 'LD_ANYTHING', 'GLIBC_TUNABLES']) {
+      const marker = path.join(root, 'ran');
+      const result = await exec(['/bin/sh', '-c', `echo ran > '${marker}'`], { [name]: './x.so' });
+      assert.equal(result.status, 400, name);
+      assert.match(result.error, /cannot be set/, name);
+      assert.ok(!existsSync(marker), name);
+    }
+    // The one lower-case name the agent takes is node-gyp's. Every other stays refused, as it was.
+    assert.equal((await exec(['/usr/bin/env'], { npm_config_git: './evil' })).status, 400);
+    assert.equal((await exec(['/usr/bin/env'], { ld_audit: './x.so' })).status, 400);
+  });
+});

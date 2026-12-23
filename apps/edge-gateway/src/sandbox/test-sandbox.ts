@@ -3,7 +3,9 @@ import { DownloadBudget, URL_HEADER, denyEgress, fetchListed, lockfileEgress, ty
 
 /** The nonce of the close, once the network is closed. */
 const CLOSED_KEY = 'egress-closed';
-/** Set when the deny handler was reached with that nonce. */
+/** The URL the probe of that close asks for. */
+const PROBE_URL_KEY = 'egress-probe-url';
+/** Set when the deny handler was reached with that nonce, for that URL. */
 const PROVEN_KEY = 'egress-proven';
 
 /**
@@ -11,10 +13,10 @@ const PROVEN_KEY = 'egress-proven';
  * control routes:
  *
  *   PUT    /egress           let the container GET what the lockfile lists
- *   DELETE /egress           deny everything, for the rest of this lease; answers with a nonce
- *   GET    /egress           whether the deny handler has been reached with that nonce
+ *   DELETE /egress           deny everything, for the rest of this lease; takes the probe's URL, answers with a nonce
+ *   GET    /egress           whether the deny handler has been reached with that nonce, for that URL
  *   GET    /egress/download  one listed URL, counted and fetched (from the lockfile handler)
- *   PUT    /egress/probed    a probe's nonce (from the deny handler)
+ *   PUT    /egress/probed    a probe's nonce and URL (from the deny handler)
  *
  * The container reaches none of them: only the Worker holds this object.
  *
@@ -29,7 +31,7 @@ export class GitViseTestSandbox extends GitViseSandbox {
     const { pathname } = new URL(request.url);
     try {
       if (pathname === '/egress' && request.method === 'PUT') return await this.openEgress(request);
-      if (pathname === '/egress' && request.method === 'DELETE') return await this.closeEgress();
+      if (pathname === '/egress' && request.method === 'DELETE') return await this.closeEgress(request);
       if (pathname === '/egress' && request.method === 'GET') return await this.proof();
       if (pathname === '/egress/download') return await this.download(request);
       if (pathname === '/egress/probed' && request.method === 'PUT') return await this.probed(request);
@@ -59,7 +61,9 @@ export class GitViseTestSandbox extends GitViseSandbox {
     return Response.json({ open: true });
   }
 
-  private async closeEgress(): Promise<Response> {
+  private async closeEgress(request: Request): Promise<Response> {
+    const { probe } = (await request.json()) as { probe?: string };
+    await this.ctx.storage.put(PROBE_URL_KEY, probe ?? '');
     const nonce = crypto.randomUUID();
     // Marked first: if the handler cannot be replaced, the run is refused and nothing can open it again.
     await this.ctx.storage.put(CLOSED_KEY, nonce);
@@ -73,14 +77,17 @@ export class GitViseTestSandbox extends GitViseSandbox {
 
   private async probed(request: Request): Promise<Response> {
     const nonce = request.headers.get(PROBE_HEADER);
-    if (nonce !== null && nonce === (await this.ctx.storage.get(CLOSED_KEY))) await this.ctx.storage.put(PROVEN_KEY, true);
+    const asked = request.headers.get(URL_HEADER);
+    if (nonce !== null && nonce === (await this.ctx.storage.get(CLOSED_KEY)) && asked === (await this.ctx.storage.get(PROBE_URL_KEY))) {
+      await this.ctx.storage.put(PROVEN_KEY, true);
+    }
     return Response.json({ ok: true });
   }
 
   private async download(request: Request): Promise<Response> {
     const url = request.headers.get(URL_HEADER) ?? '';
     const open = (await this.ctx.storage.get('lease')) !== undefined && (await this.ctx.storage.get(CLOSED_KEY)) === undefined;
-    if (!open || !this.budget.admit(url)) return new Response('no more downloads', { status: 403 });
+    if (!open || !this.budget.admit()) return new Response('no more downloads', { status: 403 });
     return fetchListed(url, (bytes) => this.budget.spend(bytes));
   }
 }

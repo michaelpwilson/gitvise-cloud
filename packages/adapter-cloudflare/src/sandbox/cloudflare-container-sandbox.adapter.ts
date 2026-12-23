@@ -17,8 +17,8 @@ import { installArgv, probeArgv } from './install-argv';
 
 /** Environment keys a caller may never set. Mirrors the core denylist as a backstop. */
 const DENIED_ENV_KEYS: ReadonlySet<string> = new Set([
-  'LD_PRELOAD',
-  'LD_LIBRARY_PATH',
+  // With every `LD_*` name (see `assertEnv`): what the dynamic loader acts on before a program's first line.
+  'GLIBC_TUNABLES',
   'DYLD_INSERT_LIBRARIES',
   'DYLD_LIBRARY_PATH',
   'NODE_OPTIONS',
@@ -305,7 +305,7 @@ export class CloudflareContainerSandboxAdapter implements SandboxPort {
 
   private assertEnv(env: Readonly<Record<string, string>>): void {
     for (const key of Object.keys(env)) {
-      if (DENIED_ENV_KEYS.has(key)) throw invalid(`env.${key} cannot be set in a sandbox`);
+      if (key.startsWith('LD_') || DENIED_ENV_KEYS.has(key)) throw invalid(`env.${key} cannot be set in a sandbox`);
     }
   }
 }
@@ -347,8 +347,8 @@ class ContainerLease implements ContainerSandboxLease {
    * Runs argv in the workspace as it stands. A container that lost its disk is an error here, never restored: a
    * restored workspace would have no packages, and the run would report the command's failure as its own.
    */
-  executeOnce(argv: readonly string[], timeoutMs: number): Promise<SandboxExecResult> {
-    return this.runOnce(argv, timeoutMs, AbortSignal.timeout(timeoutMs + 5_000), undefined, false);
+  executeOnce(argv: readonly string[], timeoutMs: number, options: { bare?: boolean } = {}): Promise<SandboxExecResult> {
+    return this.runOnce(argv, timeoutMs, AbortSignal.timeout(timeoutMs + 5_000), undefined, { restore: false, ...options });
   }
 
   /** Lets the container fetch what `install` lists. */
@@ -361,9 +361,16 @@ class ContainerLease implements ContainerSandboxLease {
     return response.ok;
   }
 
-  /** Denies every request from here on. Answers with the nonce the probe must carry, or nothing if it failed. */
-  async closeEgress(): Promise<string | undefined> {
-    const response = await this.stub.fetch('https://sandbox.internal/egress', { method: 'DELETE' });
+  /**
+   * Denies every request from here on. `probe` is the URL the probe will ask for. Answers with the nonce it must
+   * carry, or nothing if the close failed.
+   */
+  async closeEgress(probe: string): Promise<string | undefined> {
+    const response = await this.stub.fetch('https://sandbox.internal/egress', {
+      method: 'DELETE',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ probe }),
+    });
     return response.ok ? ((await response.json()) as { nonce?: string }).nonce : undefined;
   }
 
@@ -418,13 +425,13 @@ class ContainerLease implements ContainerSandboxLease {
     timeoutMs: number,
     signal: AbortSignal,
     stdin: string | undefined,
-    restore = true,
+    { restore = true, bare = false }: { restore?: boolean; bare?: boolean } = {},
   ): Promise<SandboxExecResult> {
     const started = Date.now();
     try {
       // Wake-up path. If the container slept, its disk was wiped and the DO answers 409 `not-hydrated`.
       // Re-hydrate from R2 with the lease's own source, then run the same argv again.
-      let response = await this.post(argv, timeoutMs, signal, stdin);
+      let response = await this.post(argv, timeoutMs, signal, stdin, bare);
       if (restore && response.status === 409 && (await isNotHydrated(response))) {
         if (this.source === undefined) {
           throw new GalelightError('INVALID_STATE', 'sandbox lost its workspace and has no source to restore');
@@ -453,7 +460,13 @@ class ContainerLease implements ContainerSandboxLease {
     }
   }
 
-  private post(argv: readonly string[], timeoutMs: number, signal: AbortSignal, stdin: string | undefined): Promise<Response> {
+  private post(
+    argv: readonly string[],
+    timeoutMs: number,
+    signal: AbortSignal,
+    stdin: string | undefined,
+    bare = false,
+  ): Promise<Response> {
     return this.stub.fetch('https://sandbox.internal/exec', {
       method: 'POST',
       headers: { 'content-type': 'application/json' },
@@ -461,6 +474,7 @@ class ContainerLease implements ContainerSandboxLease {
         argv,
         timeoutMs: Math.max(MIN_TIMEOUT_MS, Math.min(timeoutMs, MAX_TIMEOUT_MS)),
         ...(stdin === undefined ? {} : { stdin }),
+        ...(bare ? { bare } : {}),
       }),
       signal,
     });
@@ -484,13 +498,15 @@ async function runAfterInstall(
   if (!(await lease.openEgress(install))) return notRun('download', 'the registries could not be opened');
 
   const startedAtMs = Date.now();
-  const download = await lease.executeOnce(installArgv(install.command), install.timeoutMs);
+  // Nothing that runs before the close gets the lease's environment: not even `/usr/bin/env`, ahead of its `-i`.
+  const download = await lease.executeOnce(installArgv(install.command), install.timeoutMs, { bare: true });
   const tookMs = Date.now() - startedAtMs;
   if (download.exitCode !== 0 || download.timedOut) return failed('download', download);
 
-  const nonce = await lease.closeEgress();
+  const listed = install.urls[0] ?? '';
+  const nonce = await lease.closeEgress(listed);
   if (nonce === undefined) return notRun('not_closed', 'the network could not be closed');
-  const probe = await lease.executeOnce(probeArgv(install.urls[0] ?? '', nonce), PROBE_TIMEOUT_MS);
+  const probe = await lease.executeOnce(probeArgv(listed, nonce), PROBE_TIMEOUT_MS, { bare: true });
   if (probe.exitCode !== 0 || probe.timedOut || !(await lease.egressProven())) {
     return failed('not_closed', { ...probe, stderr: probe.stderr || 'the network was not proven closed' });
   }

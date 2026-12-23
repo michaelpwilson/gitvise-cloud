@@ -53,7 +53,9 @@ export class FakeContainerInstance {
   unpacked: string | undefined;
   readonly log: string[] = [];
   /** Every command run, with the time limit it was given. */
-  readonly execs: { argv: string[]; timeoutMs: number | undefined; leaseLeftMs: number }[] = [];
+  readonly execs: { argv: string[]; timeoutMs: number | undefined; leaseLeftMs: number; bare: boolean }[] = [];
+  /** The body of the last `DELETE /egress`. */
+  closedWith: unknown;
   /** What the last `PUT /egress` allowed. */
   rules: unknown;
 
@@ -135,19 +137,20 @@ export class FakeContainerInstance {
       this.log.push(method === 'PUT' ? 'egress' : 'closed');
       const status = this.script?.egress?.(method) ?? 200;
       if (method === 'PUT') this.rules = JSON.parse(String(init.body));
+      else this.closedWith = init.body === undefined ? undefined : JSON.parse(String(init.body));
       return json(status === 200 ? { ok: true, nonce: 'nonce-of-this-close' } : { error: 'egress failed' }, status);
     }
 
     if (url.pathname === '/exec' && method === 'POST') {
       if (this.lease === undefined) return json({ error: 'lease expired' }, 410);
-      const body = JSON.parse(String(init.body)) as { argv: string[]; stdin?: string; timeoutMs?: number };
+      const body = JSON.parse(String(init.body)) as { argv: string[]; stdin?: string; timeoutMs?: number; bare?: boolean };
       if (this.lease.source !== undefined && (!this.hydrated || !this.running)) {
         this.log.push('exec:409');
         return json({ error: 'not-hydrated' }, 409);
       }
       this.running = true;
       this.log.push(`exec:${body.argv.join(' ')}`);
-      this.execs.push({ argv: body.argv, timeoutMs: body.timeoutMs, leaseLeftMs: this.lease.expiresAtMs - Date.now() });
+      this.execs.push({ argv: body.argv, timeoutMs: body.timeoutMs, leaseLeftMs: this.lease.expiresAtMs - Date.now(), bare: body.bare === true });
       const scripted = this.script?.exec?.(body.argv, body.stdin);
       const result = scripted ?? { exitCode: 0, stdout: `ran ${body.argv.join(' ')}`, stderr: '' };
       return json({ ...result, timedOut: false, durationMs: 1 });

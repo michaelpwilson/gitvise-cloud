@@ -102,16 +102,25 @@ interface Sandbox {
   readonly state: DurableObjectState;
   /** The Worker env a handler gets, its namespace answering with this sandbox. */
   readonly env: unknown;
+  /** The bodies the object passed on to the agent's `/exec`. */
+  readonly forwarded: unknown[];
 }
 
 async function inSandbox(test: (parts: Sandbox) => Promise<void>): Promise<void> {
   const intercepts: { kind: string; props: Intercept }[] = [];
+  const forwarded: unknown[] = [];
   const container = {
     running: true,
     monitor: () => new Promise(() => undefined),
     start: () => undefined,
     destroy: async () => undefined,
-    getTcpPort: () => ({ fetch: async () => new Response('ok') }),
+    getTcpPort: () => ({
+      fetch: async (input: string | Request, init?: RequestInit | Request) => {
+        const request = new Request(input, init);
+        if (request.url.endsWith('/exec')) forwarded.push(await request.json());
+        return new Response('ok');
+      },
+    }),
     interceptOutboundHttp: async (_host: string, props: Intercept) => void intercepts.push({ kind: 'http-host', props }),
     interceptOutboundHttps: async (host: string, props: Intercept) => void intercepts.push({ kind: `https:${host}`, props }),
     interceptAllOutboundHttp: async (props: Intercept) => void intercepts.push({ kind: 'http', props }),
@@ -137,7 +146,7 @@ async function inSandbox(test: (parts: Sandbox) => Promise<void>): Promise<void>
         get: () => ({ fetch: (input: string, init?: RequestInit) => sandbox.fetch(new Request(input, init)) }),
       },
     } as never;
-    await test({ sandbox, call, intercepts, state, env });
+    await test({ sandbox, call, intercepts, state, env, forwarded });
   });
 }
 
@@ -186,35 +195,34 @@ describe('the handlers that let an install out', () => {
     });
   });
 
-  it('fetches a listed URL three times and no more', async () => {
+  it('fetches a listed URL as often as npm asks: once for every place a package is installed', async () => {
     await whileOpen(async ({ env }) => {
       const upstream = registry(() => new Response('tarball'));
-      for (let attempt = 0; attempt < 3; attempt += 1) {
+      for (let place = 0; place < 30; place += 1) {
         const response = await lockfileEgress(new Request(URL_), env, context);
         expect(response.status).toBe(200);
         await response.text();
       }
-      expect((await lockfileEgress(new Request(URL_), env, context)).status).toBe(403);
-      expect(upstream).toHaveBeenCalledTimes(3);
+      expect(upstream).toHaveBeenCalledTimes(30);
     });
   });
 
-  it('counts the install’s downloads together, and stops at 1 GiB or 7,500 fetches', () => {
+  it('counts the install’s downloads together, and stops at 1 GiB or 20,000 fetches', () => {
     const bytes = new DownloadBudget();
-    expect(bytes.admit(URL_)).toBe(true);
+    expect(bytes.admit()).toBe(true);
     expect(bytes.spend(1024 ** 3)).toBe(true);
     expect(bytes.spend(1)).toBe(false);
-    expect(bytes.admit(`${URL_}-other`)).toBe(false);
+    expect(bytes.admit()).toBe(false);
 
     const fetches = new DownloadBudget();
-    for (let i = 0; i < 7_500; i += 1) expect(fetches.admit(`${PYTHON}${i}`)).toBe(true);
-    expect(fetches.admit(`${PYTHON}one-more`)).toBe(false);
+    for (let i = 0; i < 20_000; i += 1) expect(fetches.admit()).toBe(true);
+    expect(fetches.admit()).toBe(false);
   });
 
   it('fetches nothing once the network is closed', async () => {
     await whileOpen(async ({ call, env }) => {
       const upstream = registry(() => new Response('tarball'));
-      await call('/egress', 'DELETE');
+      await call('/egress', 'DELETE', { probe: URL_ });
       expect((await lockfileEgress(new Request(URL_), env, context)).status).toBe(403);
       expect(upstream).not.toHaveBeenCalled();
     });
@@ -288,7 +296,7 @@ describe('the handlers that let an install out', () => {
       const probe = (nonce: string) => new Request(URL_, { headers: { [PROBE_HEADER]: nonce } });
 
       await denyEgress(probe('guessed-before-the-close'), env, context);
-      const { nonce } = (await (await call('/egress', 'DELETE')).json()) as { nonce: string };
+      const { nonce } = (await (await call('/egress', 'DELETE', { probe: URL_ })).json()) as { nonce: string };
       expect(await proven()).toBe(false);
 
       // Still going through the open handler, whatever answer the container then claims to have had.
@@ -298,6 +306,18 @@ describe('the handlers that let an install out', () => {
 
       await denyEgress(probe(nonce), env, context);
       expect(await proven()).toBe(true);
+    });
+  });
+
+  it.each([
+    ['another URL', 'https://registry.npmjs.org/b/-/b-1.0.0.tgz'],
+    ['plain http', URL_.replace('https', 'http')],
+    ['another host', 'https://example.com/a/-/a-1.0.0.tgz'],
+  ])('records no probe that asked for %s', async (_case, url) => {
+    await whileOpen(async ({ call, env }) => {
+      const { nonce } = (await (await call('/egress', 'DELETE', { probe: URL_ })).json()) as { nonce: string };
+      await denyEgress(new Request(url, { headers: { [PROBE_HEADER]: nonce } }), env, context);
+      expect(await (await call('/egress', 'GET')).json()).toEqual({ proven: false });
     });
   });
 
@@ -365,7 +385,7 @@ describe('the test sandbox container', () => {
       }
 
       intercepts.length = 0;
-      expect((await call('/egress', 'DELETE')).status).toBe(200);
+      expect((await call('/egress', 'DELETE', { probe: URL_ })).status).toBe(200);
       expect(intercepts.map((entry) => entry.kind)).toEqual(['https:*', 'http']);
       for (const { props } of intercepts) expect(props.outboundHandlerOverride).toEqual({ method: 'deny' });
 
@@ -379,6 +399,16 @@ describe('the test sandbox container', () => {
     await inSandbox(async ({ call, intercepts }) => {
       expect((await call('/egress', 'PUT', rules)).status).toBe(409);
       expect(intercepts.filter((entry) => entry.props.outboundHandlerOverride?.method === 'lockfile')).toEqual([]);
+    });
+  });
+
+  it('runs a bare command with none of the lease’s environment', async () => {
+    await inSandbox(async ({ call, forwarded }) => {
+      await call('/lease', 'PUT', lease());
+      await call('/exec', 'POST', { argv: ['true'], timeoutMs: 5_000, bare: true });
+      await call('/exec', 'POST', { argv: ['true'], timeoutMs: 5_000 });
+      expect((forwarded[0] as { env: unknown }).env).toEqual({});
+      expect(forwarded[1]).toMatchObject({ env: { CI: 'true' } });
     });
   });
 
@@ -487,6 +517,19 @@ describe('a run with an install', () => {
     // The scripts and the step run with the workflow's environment: the network is closed by then.
     expect(execs['rebuild']!.argv).toEqual(INSTALL.rebuild);
     expect(execs['step']!.argv).toEqual(REQUEST.command);
+  });
+
+  it('gives the workflow’s environment to the scripts and the step, and to nothing before the close', async () => {
+    const { execs, instance } = await runWithInstall();
+    expect([execs['command']!.bare, execs['probe']!.bare, execs['rebuild']!.bare, execs['step']!.bare]).toEqual([true, true, false, false]);
+    expect(instance.closedWith).toEqual({ probe: URL_ });
+  });
+
+  it.each(['LD_AUDIT', 'LD_PRELOAD', 'LD_ANYTHING', 'GLIBC_TUNABLES'])('refuses %s before any container starts', async (name) => {
+    const { sandbox, containers } = harness();
+    await expect(sandbox.runStaged({ ...REQUEST, env: { [name]: './x.so' } }, undefined, INSTALL)).rejects.toThrow(/cannot be set/);
+    await expect(sandbox.runStaged({ ...REQUEST, env: { [name]: './x.so' } }, undefined)).rejects.toThrow(/cannot be set/);
+    expect(containers.instances()).toHaveLength(0);
   });
 
   it('proves it with a fresh environment, the image’s own node, the first listed URL, and this close’s nonce', async () => {
@@ -621,6 +664,9 @@ describe('POST /internal/ports/sandbox/exec with an install', () => {
     ['another prefix', { prefixes: ['https://registry.npmjs.org/'] }],
     ['no prefixes field', { prefixes: undefined }],
     ['another program', { command: ['sh', '-c', 'curl evil'] }],
+    ['pnpm, whose project settings are not yet neutralised', { command: ['pnpm', 'install', '--frozen-lockfile'] }],
+    ['yarn, the same', { command: ['yarn', 'install', '--frozen-lockfile'] }],
+    ['python3, the same', { command: ['python3', '-m', 'pip', 'install', '-r', 'requirements.txt'] }],
     ['a program given by path', { command: ['/workspace/npm', 'ci'] }],
     ['another rebuild program', { rebuild: ['node', 'x.js'] }],
     ['an empty command', { command: [] }],
