@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import type { ApiJobMessage } from '../src/queues/api-job-message';
-import { deliverApiJobs } from '../src/queues/api-jobs';
+import { isApiJobsDeadLetterQueue, type ApiJobMessage } from '../src/queues/api-job-message';
+import { deliverApiJobs, deliverDeadApiJobs } from '../src/queues/api-jobs';
 import { verifyInternalSignature } from '../src/internal/signature';
 import type { GatewayEnv } from '../src/env';
 import { httpEnv, TEST_SECRETS, testEnv, uniqueId } from './support/bindings';
@@ -363,5 +363,79 @@ describe('repository preview job settlement', () => {
     await deliver(env, [msg]);
     expect(msg.retry).toHaveBeenCalledTimes(1);
     expect(msg.ack).not.toHaveBeenCalled();
+  });
+});
+
+describe('a redelivery while the delivery claim is still held', () => {
+  it('waits longer than the claim holds, so an invocation that died costs one retry and not all of them', async () => {
+    const { env } = fakeJobQueue();
+    const calls = stubContainer(completed);
+    const jobId = uniqueId('held');
+    // What a killed invocation leaves behind: its claim, for ten minutes.
+    await testEnv.KV_ENTRIES.getByName(`job-inflight:${jobId}`).put('1', { ifAbsent: true, ttlMs: 10 * 60 * 1000 });
+    const msg = message({ queue: 'ci', jobName: 'run-check', jobId, data: {}, maxAttempts: 1 }, 2);
+
+    await deliver(env, [msg]);
+
+    expect(calls).toHaveLength(0);
+    expect(msg.retry).toHaveBeenCalledWith({ delaySeconds: 10 * 60 + 30 });
+  });
+});
+
+describe('a dead-lettered api job', () => {
+  const job = (): ApiJobMessage => ({ queue: 'autopilot', jobName: 'tick', jobId: uniqueId('dead'), data: { projectId: 'p1' }, maxAttempts: 1 });
+  const dead = async (env: GatewayEnv, msg: ReturnType<typeof message>) =>
+    deliverDeadApiJobs({ messages: [msg] } as unknown as MessageBatch<ApiJobMessage>, env);
+
+  it('is logged by kind and id, told to apps/api, and acked', async () => {
+    const { env } = fakeJobQueue();
+    const calls = stubContainer(() => new Response('{"status":"quarantined"}', { status: 200 }));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const body = job();
+    const msg = message(body, 1);
+
+    await dead(env, msg);
+
+    expect(log).toHaveBeenCalledWith({ event: 'api_job.dead_lettered', queue: 'autopilot', jobName: 'tick', jobId: body.jobId });
+    expect(new URL(calls[0]!.url).pathname).toBe('/internal/queues/dead-letter');
+    expect(JSON.parse(new TextDecoder().decode(calls[0]!.body))).toEqual({
+      queue: 'autopilot',
+      jobName: 'tick',
+      jobId: body.jobId,
+      data: { projectId: 'p1' },
+      attemptsMade: 1,
+      failedReason: 'Delivery retries exhausted',
+    });
+    expect(
+      await verifyInternalSignature({
+        secret: TEST_SECRETS.INTERNAL_GATEWAY_SECRET,
+        method: 'POST',
+        pathAndQuery: '/internal/queues/dead-letter',
+        headers: calls[0]!.headers,
+        body: calls[0]!.body,
+      }),
+    ).toBe(true);
+    expect(msg.ack).toHaveBeenCalledTimes(1);
+    log.mockRestore();
+  });
+
+  it('is kept for later when apps/api cannot be told', async () => {
+    const { env } = fakeJobQueue();
+    stubContainer(() => new Response(null, { status: 503 }));
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    const msg = message(job(), 1);
+
+    await dead(env, msg);
+
+    expect(msg.ack).not.toHaveBeenCalled();
+    expect(msg.retry).toHaveBeenCalledWith({ delaySeconds: 15 * 60 });
+    log.mockRestore();
+  });
+
+  it('comes from the dead-letter queue of the job queue, in production and staging', () => {
+    expect(isApiJobsDeadLetterQueue('gitvise-api-jobs-dlq')).toBe(true);
+    expect(isApiJobsDeadLetterQueue('gitvise-api-jobs-staging-dlq')).toBe(true);
+    expect(isApiJobsDeadLetterQueue('gitvise-api-jobs')).toBe(false);
+    expect(isApiJobsDeadLetterQueue('gitvise-swarm-tasks-dlq')).toBe(false);
   });
 });

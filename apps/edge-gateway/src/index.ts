@@ -12,8 +12,8 @@ import { expireTeamGrace } from './billing/credit-events';
 import { retirePenceBalances } from './billing/pence-retirement';
 import { createUsageCreditsStore, sweepUsageCredits, usageCreditsEnforced } from './billing/usage-credits';
 import { pruneExpiredSessions } from './auth/sessions';
-import { deliverApiJobs } from './queues/api-jobs';
-import { isApiJobsQueue, type ApiJobMessage } from './queues/api-job-message';
+import { deliverApiJobs, deliverDeadApiJobs } from './queues/api-jobs';
+import { isApiJobsDeadLetterQueue, isApiJobsQueue, type ApiJobMessage } from './queues/api-job-message';
 import { wakeSelfHostLoop } from './self-host/loop';
 import { WEEKLY_DIGEST_CRON, sendWeeklyDigest } from './notifications/weekly-digest';
 
@@ -47,6 +47,10 @@ export default {
   async queue(batch: MessageBatch<unknown>, env: GatewayEnv): Promise<void> {
     if (isApiJobsQueue(batch.queue)) {
       await deliverApiJobs(batch as MessageBatch<ApiJobMessage>, env);
+      return;
+    }
+    if (isApiJobsDeadLetterQueue(batch.queue)) {
+      await deliverDeadApiJobs(batch as MessageBatch<ApiJobMessage>, env);
       return;
     }
     // Every other queue on this Worker is the swarm queue, which carries only SwarmFlowWorkflow messages.

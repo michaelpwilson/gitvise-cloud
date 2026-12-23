@@ -39,6 +39,9 @@ const CLAIM_TTL_MS = 30 * DAY_MS;
 const INFLIGHT_TTL_MS = 10 * 60 * 1000;
 const DELIVERY_TIMEOUT_MS = 9 * 60 * 1000;
 const DELIVERY_PATH = '/internal/queues/deliver';
+const DEAD_LETTER_PATH = '/internal/queues/dead-letter';
+/** Outlasts a delivery claim, so a claim left by a dead invocation has expired at the next delivery. */
+const HELD_RETRY_DELAY_SECONDS = INFLIGHT_TTL_MS / 1000 + 30;
 /** Origin for a container request. The container ignores it, so only the path matters. */
 const CONTAINER_ORIGIN = 'http://api-container';
 const MAX_DELAY_SECONDS = 12 * 60 * 60;
@@ -130,6 +133,55 @@ export async function enqueueFlow(env: GatewayEnv, root: FlowNodeInput): Promise
 }
 
 /**
+ * Consumer for `gitvise-api-jobs-dlq`. Each job the queue gave up on is logged, and apps/api records it, as it does
+ * for its own queues. A job that did settle is only acked.
+ */
+export async function deliverDeadApiJobs(batch: MessageBatch<ApiJobMessage>, env: GatewayEnv): Promise<void> {
+  for (const message of batch.messages) {
+    const job = message.body;
+    if ((await entry(env, doneKey(job.jobId)).get()) !== undefined) {
+      message.ack();
+      continue;
+    }
+    console.error({ event: 'api_job.dead_lettered', queue: job.queue, jobName: job.jobName, jobId: job.jobId });
+    try {
+      const response = await postToApi(env, DEAD_LETTER_PATH, {
+        queue: job.queue,
+        jobName: job.jobName,
+        jobId: job.jobId,
+        data: job.data,
+        attemptsMade: message.attempts,
+        failedReason: 'Delivery retries exhausted',
+      });
+      await response.body?.cancel();
+      // A refusal of the message itself would be refused again.
+      if (response.ok || response.status === 400) message.ack();
+      else message.retry({ delaySeconds: MAX_RETRY_DELAY_SECONDS });
+    } catch {
+      message.retry({ delaySeconds: MAX_RETRY_DELAY_SECONDS });
+    }
+  }
+}
+
+/** POSTs a signed body to apps/api. Throws `TransportFailed` when no answer comes. */
+async function postToApi(env: GatewayEnv, path: string, payload: unknown): Promise<Response> {
+  const secret = env.INTERNAL_GATEWAY_SECRET ?? '';
+  if (secret === '') throw new TransportFailed('delivery is not configured');
+  const body = new TextEncoder().encode(JSON.stringify(payload));
+  const headers = await signedInternalHeaders(secret, 'POST', path, body);
+  const request = new Request(`${CONTAINER_ORIGIN}${path}`, {
+    method: 'POST',
+    headers: { ...headers, 'content-type': 'application/json' },
+    body,
+  });
+  try {
+    return await withTimeout(apiContainer(env).fetch(request), DELIVERY_TIMEOUT_MS);
+  } catch (error: unknown) {
+    throw new TransportFailed(error instanceof Error ? error.message : 'delivery request failed');
+  }
+}
+
+/**
  * Consumer for `gitvise-api-jobs`. Each message is delivered once to the apps/api container, and redelivery is
  * absorbed by the done marker. A message is acked when it is settled (completed, failed past its attempts, or
  * unrecoverable). Anything else is retried under the queue's policy.
@@ -152,7 +204,7 @@ async function deliverOne(message: Message<ApiJobMessage>, env: GatewayEnv): Pro
 
   const inflight = inflightKey(job.jobId);
   if (!(await entry(env, inflight).put('1', { ifAbsent: true, ttlMs: INFLIGHT_TTL_MS }))) {
-    message.retry({ delaySeconds: 30 });
+    message.retry({ delaySeconds: HELD_RETRY_DELAY_SECONDS });
     return;
   }
   try {
@@ -191,25 +243,14 @@ async function deliver(env: GatewayEnv, job: ApiJobMessage, attemptsMade: number
   if (job.queue === PREVIEW_JOB_QUEUE && (job.jobName === PULL_PREVIEW_START_JOB || job.jobName === PULL_PREVIEW_STOP_JOB)) {
     return runPullPreviewJob(env, job);
   }
-  const secret = env.INTERNAL_GATEWAY_SECRET ?? '';
-  if (secret === '') throw new TransportFailed('delivery is not configured');
-
-  const body = new TextEncoder().encode(
-    JSON.stringify({ queue: job.queue, jobName: job.jobName, jobId: job.jobId, data: job.data, attemptsMade, maxAttempts: job.maxAttempts }),
-  );
-  const headers = await signedInternalHeaders(secret, 'POST', DELIVERY_PATH, body);
-  const request = new Request(`${CONTAINER_ORIGIN}${DELIVERY_PATH}`, {
-    method: 'POST',
-    headers: { ...headers, 'content-type': 'application/json' },
-    body,
+  const response = await postToApi(env, DELIVERY_PATH, {
+    queue: job.queue,
+    jobName: job.jobName,
+    jobId: job.jobId,
+    data: job.data,
+    attemptsMade,
+    maxAttempts: job.maxAttempts,
   });
-  let response: Response;
-  try {
-    const container = apiContainer(env);
-    response = await withTimeout(container.fetch(request), DELIVERY_TIMEOUT_MS);
-  } catch (error: unknown) {
-    throw new TransportFailed(error instanceof Error ? error.message : 'delivery request failed');
-  }
   if (response.status >= 500) {
     await response.body?.cancel();
     throw new ProcessorFailed(response.status);

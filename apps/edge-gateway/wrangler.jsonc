@@ -189,12 +189,24 @@
 				"max_retries": 3,
 				"dead_letter_queue": "gitvise-swarm-tasks-dlq"
 			},
+			// One job an invocation: a job may take 9 minutes and Cloudflare ends an invocation after 15.
+			// Five at once: one apps/api container takes them all beside its own requests, so this is kept below the
+			// eight workers that made it drop connections on staging. A judgement, not a measurement of this setting.
 			{
 				"queue": "gitvise-api-jobs",
-				"max_batch_size": 10,
+				"max_batch_size": 1,
 				"max_batch_timeout": 5,
+				"max_concurrency": 5,
 				"max_retries": 5,
 				"dead_letter_queue": "gitvise-api-jobs-dlq"
+			},
+			// What the job queue gave up on: logged, and recorded by apps/api.
+			{
+				"queue": "gitvise-api-jobs-dlq",
+				"max_batch_size": 1,
+				"max_batch_timeout": 5,
+				"max_concurrency": 1,
+				"max_retries": 20
 			}
 		]
 	},

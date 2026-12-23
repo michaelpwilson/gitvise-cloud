@@ -143,7 +143,7 @@ export function stagingConfigOf(production, resources) {
     consumers: production.queues.consumers.map((consumer) => ({
       ...consumer,
       queue: stagingQueue(consumer.queue),
-      dead_letter_queue: stagingQueue(consumer.dead_letter_queue),
+      ...(consumer.dead_letter_queue === undefined ? {} : { dead_letter_queue: stagingQueue(consumer.dead_letter_queue) }),
     })),
   };
   config.containers = production.containers.map((container) => ({

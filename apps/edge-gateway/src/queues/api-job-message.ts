@@ -9,6 +9,11 @@ export function isApiJobsQueue(name: string): boolean {
   return name === API_JOBS_QUEUE || name === `${API_JOBS_QUEUE}-staging`;
 }
 
+/** Whether a batch is what that queue gave up on: its dead-letter queue, in production or staging. */
+export function isApiJobsDeadLetterQueue(name: string): boolean {
+  return name.endsWith('-dlq') && isApiJobsQueue(name.slice(0, -'-dlq'.length));
+}
+
 /**
  * One job on the apps/api queue. `queue` is the BullMQ queue name the apps/api processor is registered under, so one
  * Cloudflare Queue carries every queue. `parentJobId` is set for a flow child. When this job completes, the gateway
