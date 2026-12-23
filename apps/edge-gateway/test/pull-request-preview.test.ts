@@ -1157,6 +1157,108 @@ describe('what the app may send back (items 4 and 6)', () => {
     expect((await visit(w, url, { redirect: 'manual' })).headers.get('location')).toBe('sibling/page');
   });
 
+  it('asks the app as localhost, which is the only name a dev server answers to', async () => {
+    const { w, pullRequestId, url } = await running();
+    const hosts: string[] = [];
+    const container = w.container(pullRequestId);
+    const original = container.containerFetch.bind(container);
+    container.containerFetch = async (request, port) => {
+      if (port === 3000) hosts.push(new URL(request.url).host);
+      return original(request, port);
+    };
+    await visit(w, `${url}api`);
+    expect(hosts).toEqual(['localhost:3000']);
+  });
+
+  it.each([
+    ['null', 'http://localhost:3000'],
+    [ORIGIN, 'http://localhost:3000'],
+    ['https://elsewhere.example', 'https://elsewhere.example'],
+  ])('tells the app the origin %s as %s, asks for no compression and names no forwarded host', async (sent, seen) => {
+    const { w, pullRequestId, url } = await running();
+    await visit(w, url, { headers: { origin: sent, 'x-forwarded-host': 'previews.gitvise.test', 'accept-encoding': 'gzip, br' } });
+    const headers = w.container(pullRequestId).calls.filter((call) => call.port === 3000).at(-1)?.headers;
+    expect(headers?.get('origin')).toBe(seen);
+    expect(headers?.get('x-forwarded-host')).toBeNull();
+    expect(headers?.get('accept-encoding')).toBe('identity');
+  });
+
+  it.each(['http://localhost:3000', 'http://127.0.0.1:3000', 'http://0.0.0.0:3000', 'http://[::1]:3000', 'https://localhost:3000', 'http://preview'])(
+    'keeps a redirect to %s inside the link',
+    async (own) => {
+      const { w, pullRequestId, url } = await running();
+      w.container(pullRequestId).app = () => new Response(null, { status: 302, headers: { location: `${own}/next?x=1` } });
+      expect((await visit(w, url, { redirect: 'manual' })).headers.get('location')).toBe(`${new URL(url).pathname}next?x=1`);
+    },
+  );
+
+  it('drops a redirect to another port of the app’s host', async () => {
+    const { w, pullRequestId, url } = await running();
+    w.container(pullRequestId).app = () => new Response(null, { status: 302, headers: { location: 'http://localhost:8080/logs' } });
+    expect((await visit(w, url, { redirect: 'manual' })).headers.get('location')).toBeNull();
+  });
+
+  it('puts the root addresses of a page under the link, and no other address', async () => {
+    const { w, pullRequestId, url } = await running();
+    const base = new URL(url).pathname;
+    const html = [
+      '<head><link rel="stylesheet" href="/assets/a.css"><link rel="preload" imagesrcset="/a.png 1x, /b.png 2x">',
+      '<style>body{background:url(/bg.png)}</style></head><body>',
+      '<script src="/assets/a.js"></script><img src="/a.png" srcset="data:image/png;base64,/9j/AA 1x,/b.png 2x, c.png 3x">',
+      '<video poster="/p.png"></video><form action="/send"><button formaction="/other">x</button></form>',
+      `<div style="background:url('/s.png')"></div>`,
+      '<a href="//cdn.example/x">c</a><a href="https://e.example/">e</a><a href="rel/y">r</a><a href="#top">t</a><a href="mailto:a@b.example">m</a>',
+      `<a href="${base}done">d</a><a href="/\\evil.example">b</a></body>`,
+    ].join('');
+    w.container(pullRequestId).app = () => new Response(html, { headers: { 'content-type': 'text/html; charset=utf-8', 'content-length': String(html.length), etag: '"v1"' } });
+    const response = await visit(w, url);
+    const out = await response.text();
+    for (const part of [
+      `href="${base}assets/a.css"`,
+      `imagesrcset="${base}a.png 1x, ${base}b.png 2x"`,
+      `url(${base}bg.png)`,
+      `src="${base}assets/a.js"`,
+      `src="${base}a.png" srcset="data:image/png;base64,/9j/AA 1x,${base}b.png 2x, c.png 3x"`,
+      `poster="${base}p.png"`,
+      `action="${base}send"`,
+      `formaction="${base}other"`,
+      `url('${base}s.png')`,
+      'href="//cdn.example/x"',
+      'href="https://e.example/"',
+      'href="rel/y"',
+      'href="#top"',
+      'href="mailto:a@b.example"',
+      `href="${base}done"`,
+      'href="/\\evil.example"',
+    ]) {
+      expect(out, part).toContain(part);
+    }
+    expect(response.headers.get('content-length')).toBeNull();
+    expect(response.headers.get('etag')).toBeNull();
+    expect(response.headers.get('content-security-policy')).toContain('sandbox');
+  });
+
+  it('puts the root addresses of a stylesheet under the link', async () => {
+    const { w, pullRequestId, url } = await running();
+    const base = new URL(url).pathname;
+    const css = '@import "/i.css";@font-face{src:url("/assets/f.woff2")}a{background:url( /x.png )}b{background:url(//cdn.example/y.png)}c{background:url(z.png)}';
+    w.container(pullRequestId).app = () => new Response(css, { headers: { 'content-type': 'text/css', etag: '"v1"' } });
+    const response = await visit(w, url);
+    expect(await response.text()).toBe(
+      `@import "${base}i.css";@font-face{src:url("${base}assets/f.woff2")}a{background:url( ${base}x.png )}b{background:url(//cdn.example/y.png)}c{background:url(z.png)}`,
+    );
+    expect(response.headers.get('etag')).toBeNull();
+  });
+
+  it('leaves a stylesheet too large to hold, and a compressed page, as they are', async () => {
+    const { w, pullRequestId, url } = await running();
+    const css = `a{background:url(/x.png)}${' '.repeat(3 * 1024 * 1024)}`;
+    w.container(pullRequestId).app = () => new Response(css, { headers: { 'content-type': 'text/css' } });
+    expect((await (await visit(w, url)).text()) === css).toBe(true);
+    w.container(pullRequestId).app = () => new Response('<a href="/x">x</a>', { headers: { 'content-type': 'text/html', 'content-encoding': 'x-unknown' } });
+    expect(await (await visit(w, url)).text()).toBe('<a href="/x">x</a>');
+  });
+
   it('passes only the response headers a page needs, and none that act on the host', async () => {
     const { w, pullRequestId, url } = await running();
     w.container(pullRequestId).app = () =>

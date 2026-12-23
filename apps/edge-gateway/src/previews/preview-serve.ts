@@ -1,6 +1,7 @@
 import { pullRequestPreviewSettings } from '../api-container';
 import { NO_ADDRESS, WORKER_SUBREQUEST_ADDRESS } from '../client-address';
 import type { GatewayEnv } from '../env';
+import { underLink } from './preview-rewrite';
 import { requireSecret } from './preview-api';
 import { PREVIEW_APP_PORT, type PreviewStub } from './preview-container';
 import { parsePreviewPath, previewLinkKey, readPreviewLink, verifyLinkToken } from './preview-link';
@@ -16,7 +17,9 @@ import { PREVIEW_MAX_LIFETIME_MS, type PreviewEndReason } from './preview-meter'
  * running. Only then is the app asked. A link that fails costs no call to apps/api and wakes no container.
  *
  * The visitor's cookies and credentials never reach the app. Of what the app answers, only the headers a page needs
- * pass, a redirect can only stay inside the link, and every page is sandboxed without an origin.
+ * pass, a redirect can only stay inside the link, and every page is sandboxed without an origin. The app is asked as
+ * localhost, which is the only name many dev servers answer to, and a page's addresses from the root are put under
+ * the link (preview-rewrite.ts).
  */
 
 /** Requests one client address may make to previews in a minute. A dev server's page is hundreds of requests. */
@@ -30,6 +33,10 @@ const WINDOW_MS = 60_000;
  * cookies and no storage, and cannot act as the host it is served from, so one tenant's preview cannot read another's.
  */
 const PREVIEW_CSP = 'sandbox allow-scripts allow-forms allow-modals allow-popups allow-downloads';
+
+/** What the app is called when it is asked, and the hosts it may mean itself by. */
+const APP_ORIGIN = `http://localhost:${PREVIEW_APP_PORT}`;
+const OWN_HOSTS = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]']);
 
 /** The only headers of the app's answer that reach the browser. Everything else is the app speaking for the host. */
 const RESPONSE_HEADERS = new Set([
@@ -111,8 +118,15 @@ export async function servePreview(request: Request, env: GatewayEnv, visitor: P
       headers.delete(name);
     }
   }
+  headers.delete('x-forwarded-host');
+  // Compressed pages and stylesheets could not be rewritten. Cloudflare compresses what reaches the browser.
+  headers.set('accept-encoding', 'identity');
+  // The preview's own page has no origin ("null"), and the app is not at the preview host: to the app, both are
+  // itself. No credential is forwarded, so this gives nobody anything. Another site's origin stays as it was.
+  const from = headers.get('origin');
+  if (from === 'null' || from === origin.origin) headers.set('origin', APP_ORIGIN);
   const hasBody = request.method !== 'GET' && request.method !== 'HEAD';
-  const forwarded = new Request(`http://preview${link.rest}${incoming.search}`, {
+  const forwarded = new Request(`${APP_ORIGIN}${link.rest}${incoming.search}`, {
     method: request.method,
     headers,
     body: hasBody ? request.body : null,
@@ -141,12 +155,12 @@ export async function servePreview(request: Request, env: GatewayEnv, visitor: P
   outgoing.set('referrer-policy', 'no-referrer');
   // A sandboxed page has no origin, so its own module scripts and fetches are cross-origin requests to this link.
   outgoing.set('access-control-allow-origin', '*');
-  return new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: outgoing });
+  return underLink(new Response(upstream.body, { status: upstream.status, statusText: upstream.statusText, headers: outgoing }), link.base);
 }
 
 /**
  * Where an app's redirect may send the browser: only somewhere inside its own link. A path from the root is put
- * under the link. An address on the app's own internal origin is too. A relative path is left alone, because the
+ * under the link. An address on the app itself, in any of its spellings, is too. A relative path is left alone, because the
  * browser resolves it under the link already. Anything else (another host, another scheme) is dropped, so a preview
  * cannot bounce a visitor, or the screenshot browser, anywhere else.
  */
@@ -161,7 +175,9 @@ function insideLink(location: string | null, base: string): string | undefined {
   } catch {
     return undefined;
   }
-  if (parsed.origin !== 'http://preview') return undefined;
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return undefined;
+  const own = parsed.hostname === 'preview' ? parsed.port === '' : OWN_HOSTS.has(parsed.hostname) && parsed.port === String(PREVIEW_APP_PORT);
+  if (!own) return undefined;
   return `${base}${parsed.pathname.slice(1)}${parsed.search}${parsed.hash}`;
 }
 

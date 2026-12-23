@@ -6,6 +6,8 @@
 const APP_PORT = 3000;
 const RUN_MAX_CHARS = 4_000;
 const NO_PREVIEW = 'the workflow file has no preview';
+/** A build script that is Vite's own, after at most a type check, so an argument added to it reaches Vite. */
+const PLAIN_VITE_BUILD = /^(?:tsc(?: -b| --noEmit)? && )?vite build$/;
 
 /**
  * The preview command for a package.json: install, run `build` when the package has one, then `start`. The app is
@@ -24,7 +26,9 @@ export function packagePreview(source) {
   if (typeof start !== 'string' || start.trim().length === 0) {
     return { error: 'package.json has no start script' };
   }
-  return { command: 'npm install --no-audit --no-fund && npm run build --if-present && npm start', port: APP_PORT };
+  // A preview is served under a path, and a Vite build asks for its files from the root unless told otherwise.
+  const build = typeof scripts.build === 'string' && PLAIN_VITE_BUILD.test(scripts.build.trim()) ? 'npm run build -- --base=./' : 'npm run build --if-present';
+  return { command: `npm install --no-audit --no-fund && ${build} && npm start`, port: APP_PORT };
 }
 
 /**

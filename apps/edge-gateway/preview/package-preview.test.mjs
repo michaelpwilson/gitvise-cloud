@@ -94,3 +94,19 @@ test('without package scripts, or without a package.json, a file with no preview
   assert.deepEqual(from(undefined), { command: PACKAGE_COMMAND, port: 3000 });
   assert.deepEqual(from(scaffoldWorkflow(), pkg({ test: 'node --test' })), { error: 'package.json has no start script' });
 });
+
+test('a plain Vite build is built with a relative base, because a preview is served under a path', () => {
+  for (const build of ['vite build', 'tsc -b && vite build', 'tsc && vite build', 'tsc --noEmit && vite build']) {
+    assert.equal(
+      packagePreview(pkg({ start: 'vite preview --port 3000', build })).command,
+      'npm install --no-audit --no-fund && npm run build -- --base=./ && npm start',
+      build,
+    );
+  }
+});
+
+test('any other build command is run as it is written', () => {
+  for (const build of ['vite build --base=/app/', 'vite build && node ssr.js', 'next build', 'vite-ssg build']) {
+    assert.equal(packagePreview(pkg({ start: 'node server.js', build })).command, 'npm install --no-audit --no-fund && npm run build --if-present && npm start', build);
+  }
+});
