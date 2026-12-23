@@ -3,6 +3,7 @@ import { getCookie } from 'hono/cookie';
 import type { AppEnv } from '../app-env';
 import type { GatewayEnv } from '../env';
 import { sha256Hex, timingSafeEqualText, verifyToken } from '../crypto';
+import { inOtherSharedOrg } from '../sso/reach';
 import type { Principal, Role, SessionClaims } from './types';
 
 /** Every tenant API key starts with this prefix, so a bearer token can be routed to the right check. */
@@ -88,13 +89,36 @@ async function resolveSession(c: Context<AppEnv>, token: string): Promise<Princi
 
   // The row is the authority. A token whose session was logged out, or that the server never issued, is refused
   // even though its signature checks out. This is what makes logout take effect at once.
-  const row = await c.env.D1.prepare('SELECT user_id, org_id, role, expires_at, revoked_at FROM sessions WHERE id = ?1')
+  // `sso_sessions` marks the sessions single sign-on made. The join asks, in the same read, whether the connection that
+  // made this one is still the organization's and on, and whether the person is still a member.
+  const row = await c.env.D1.prepare(
+    `SELECT s.user_id, s.org_id, s.role, s.expires_at, s.revoked_at, x.organization_id AS sso_org,
+            EXISTS(SELECT 1 FROM sso_connections n
+                    WHERE n.organization_id = x.organization_id AND n.id = x.connection_id AND n.enabled = 1) AS sso_connected,
+            EXISTS(SELECT 1 FROM organization_members m
+                    WHERE m.organization_id = x.organization_id AND m.user_id = s.user_id) AS sso_member
+       FROM sessions s LEFT JOIN sso_sessions x ON x.session_id = s.id
+      WHERE s.id = ?1`,
+  )
     .bind(claims.sid)
-    .first<{ user_id: string; org_id: string; role: string; expires_at: number; revoked_at: number | null }>();
+    .first<{
+      user_id: string;
+      org_id: string;
+      role: string;
+      expires_at: number;
+      revoked_at: number | null;
+      sso_org: string | null;
+      sso_connected: number;
+      sso_member: number;
+    }>();
   if (row === null || row.revoked_at !== null || row.expires_at <= now) return undefined;
   if (row.user_id !== claims.sub || row.org_id !== claims.org) return undefined;
   if (row.role !== 'owner' && row.role !== 'member') return undefined;
-  return { orgId: row.org_id, userId: row.user_id, role: row.role, via: 'session' };
+  const principal: Principal = { orgId: row.org_id, userId: row.user_id, role: row.role, via: 'session' };
+  if (row.sso_org === null) return principal;
+  if (row.sso_connected !== 1 || row.sso_member !== 1) return undefined;
+  if (await inOtherSharedOrg(c.env.D1, row.user_id, row.sso_org)) return undefined;
+  return { ...principal, sso: { orgId: row.sso_org } };
 }
 
 /** Any authenticated tenant caller: an API key, or a signed-in dashboard session. */

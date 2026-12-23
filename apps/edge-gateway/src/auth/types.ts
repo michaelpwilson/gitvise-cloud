@@ -7,6 +7,8 @@ export interface Principal {
   readonly via: 'api-key' | 'session';
   /** Set for API-key callers, so the key can be identified in logs and revoked. */
   readonly keyId?: string | undefined;
+  /** Set for a session made by single sign-on, with the organization whose provider made it. */
+  readonly sso?: { readonly orgId: string } | undefined;
 }
 
 export type Role = 'owner' | 'member';

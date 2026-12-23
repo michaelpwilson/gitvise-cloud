@@ -1,4 +1,4 @@
-import { existsSync, realpathSync } from 'node:fs';
+import { existsSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { cloudflareTest, readD1Migrations } from '@cloudflare/vitest-plugin';
@@ -93,6 +93,14 @@ async function testMigrations() {
   return ordered;
 }
 
+/**
+ * The API's own description of its routes, so a test can list every write an SSO session might reach there. It sits
+ * beside the Drizzle folder.
+ */
+function apiOpenApi(): unknown {
+  return JSON.parse(readFileSync(path.resolve(apiDrizzleDir(), '../openapi.json'), 'utf8'));
+}
+
 // Tests run inside workerd through the Cloudflare Vitest plugin. Bindings come from the test config, not
 // from wrangler.jsonc, so tests never touch containers, R2, Workers AI, or any remote resource. D1 is a local
 // Miniflare database that gets the real migrations applied in test/support/apply-migrations.ts.
@@ -103,6 +111,7 @@ export default defineConfig({
       miniflare: {
         bindings: {
           TEST_MIGRATIONS: await testMigrations(),
+          TEST_OPENAPI: apiOpenApi(),
         },
       },
     })),

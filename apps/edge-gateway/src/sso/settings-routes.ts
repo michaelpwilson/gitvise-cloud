@@ -34,6 +34,23 @@ async function overLimit(c: Context<AppEnv>, name: string, max: number, message:
   return tooManyRequests(c, message, await counter.remainingMs());
 }
 
+/**
+ * Ends the sessions an organization's connection made, and its sign-ins on their way, when `when` holds (`?1` is the
+ * organization, `values` are bound from `?2`). The marks in `sso_sessions` stay: a session without its mark would be
+ * an unrestricted one.
+ */
+function endSessions(db: D1Database, orgId: string, when = '1', ...values: readonly string[]): D1PreparedStatement[] {
+  return [
+    db
+      .prepare(
+        `UPDATE sessions SET revoked_at = unixepoch()
+          WHERE revoked_at IS NULL AND id IN (SELECT session_id FROM sso_sessions WHERE organization_id = ?1) AND ${when}`,
+      )
+      .bind(orgId, ...values),
+    db.prepare(`DELETE FROM sso_logins WHERE organization_id = ?1 AND ${when}`).bind(orgId, ...values),
+  ];
+}
+
 const member = accountFor(true, (c) => c.req.param('orgId') ?? '');
 
 const shared: MiddlewareHandler<AppEnv> = async (c, next) => {
@@ -326,6 +343,10 @@ ssoSettingsRoutes.put('/orgs/:orgId/connection', member, shared, requireOwner, r
       userId,
       sealed,
     ),
+    // Turned off, or another provider: what the old connection signed in is signed out. Only by the save that wrote.
+    ...(enabled && current?.issuer === found
+      ? []
+      : endSessions(db, orgId, 'EXISTS (SELECT 1 FROM sso_connections WHERE organization_id = ?1 AND client_secret_sealed = ?2)', sealed)),
   ]);
   if (written?.meta.changes !== 1) throw new GalelightError('CONFLICT', 'the connection changed while it was being saved: try again');
   return c.json({ issuer: found, clientId, hasSecret: true, enabled });
@@ -344,7 +365,46 @@ ssoSettingsRoutes.delete('/orgs/:orgId/connection', member, shared, requireOwner
       userId,
     ),
     db.prepare('DELETE FROM sso_connections WHERE organization_id = ?1').bind(orgId),
+    ...endSessions(db, orgId),
     db.prepare('DELETE FROM sso_identities WHERE organization_id = ?1 AND removed_at IS NULL').bind(orgId),
   ]);
+  return c.body(null, 204);
+});
+
+/**
+ * Disconnects the caller's own single sign-on, and ends the sessions it made for them. Only with a password or a
+ * passkey on the account, so nobody is left with no way in. A removal by an owner is not a link and stays.
+ */
+ssoSettingsRoutes.delete('/orgs/:orgId/link', member, shared, async (c) => {
+  const { orgId, userId } = c.get('principal');
+  const db = c.env.D1;
+  const other = await db
+    .prepare('SELECT 1 FROM users WHERE id = ?1 AND (password_hash IS NOT NULL OR json_array_length(webauthn_credentials) > 0)')
+    .bind(userId)
+    .first();
+  if (other === null) {
+    throw new GalelightError('CONFLICT', 'set a password or add a passkey first, or you could not sign in again');
+  }
+  const [removed] = await db.batch([
+    db.prepare('DELETE FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NULL').bind(orgId, userId),
+    db
+      .prepare(
+        `UPDATE sessions SET revoked_at = unixepoch()
+          WHERE user_id = ?2 AND revoked_at IS NULL AND id IN (SELECT session_id FROM sso_sessions WHERE organization_id = ?1)`,
+      )
+      .bind(orgId, userId),
+  ]);
+  if (removed?.meta.changes === 0) return c.json({ error: { code: 'NOT_FOUND', message: 'your account is not connected' } }, 404);
+  return c.body(null, 204);
+});
+
+/** Clears a removal, whichever provider it names, so that person may sign in with single sign-on again. */
+ssoSettingsRoutes.delete('/orgs/:orgId/removed/:userId', member, shared, requireOwner, async (c) => {
+  const removed = await c.env.D1.prepare(
+    'DELETE FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2 AND removed_at IS NOT NULL',
+  )
+    .bind(c.get('principal').orgId, c.req.param('userId'))
+    .run();
+  if (removed.meta.changes === 0) return c.json({ error: { code: 'NOT_FOUND', message: 'no such removed person' } }, 404);
   return c.body(null, 204);
 });

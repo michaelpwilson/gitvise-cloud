@@ -34,6 +34,7 @@ import { CLIENT_ADDRESS_HEADER, FORWARDED_CLIENT_ADDRESS_HEADER, forwardedClient
 import { GATEWAY_IDENTITY_HEADERS, setGatewayIdentity } from './auth/gateway-identity';
 import { authRoutes } from './routes/auth';
 import { keyRoutes } from './routes/keys';
+import { refusedInSsoSession } from './sso/restricted-routes';
 import { ssoSettingsRoutes } from './sso/settings-routes';
 import { internalRoutes } from './internal/routes';
 import { chatSocket, notificationSocket } from './realtime/routes';
@@ -131,6 +132,14 @@ app.onError((error, c) => {
 });
 
 app.notFound((c) => c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404));
+
+// A session made by single sign-on can sign in and work, and cannot make anything that outlives it. Held here, before
+// every route, so what this Worker answers and what it forwards to apps/api are held alike: ./sso/restricted-routes.ts.
+app.use('*', async (c, next) => {
+  if (!refusedInSsoSession(c.req.method, new URL(c.req.url).pathname)) return next();
+  if ((await resolvePrincipal(c))?.sso === undefined) return next();
+  return c.json({ error: { code: 'SSO_SESSION', message: 'Sign in with your password or passkey to change this.' } }, 403);
+});
 
 /**
  * Liveness. Unauthenticated, so load balancers can call it. `auditSigningConfigured` is presence only, so an operator

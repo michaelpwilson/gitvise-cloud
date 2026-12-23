@@ -82,6 +82,7 @@ authRoutes.post('/login', async (c) => {
   await attempt.succeeded();
   const role = roleFor(user.role);
   await startSession(c, secret, { userId: user.id, orgId: user.org_id, role });
+  await pruneSsoRows(c.env.D1);
   return c.json({ orgId: user.org_id, userId: user.id, role });
 });
 
@@ -115,6 +116,21 @@ authRoutes.post('/logout', async (c) => {
   c.header('cache-control', 'no-store');
   return c.body(null, 204);
 });
+
+/**
+ * Removes single sign-ons that never came back, and marks of sessions whose row is gone. A mark is never removed while
+ * its session row is there: without it that session would be an unrestricted one. A failure waits for the next sign-in.
+ */
+async function pruneSsoRows(db: D1Database): Promise<void> {
+  try {
+    await db.batch([
+      db.prepare('DELETE FROM sso_logins WHERE expires_at <= ?1').bind(Date.now()),
+      db.prepare('DELETE FROM sso_sessions WHERE NOT EXISTS (SELECT 1 FROM sessions WHERE sessions.id = sso_sessions.session_id)'),
+    ]);
+  } catch (error) {
+    console.error(`sso pruning failed: ${error instanceof Error ? error.message : String(error)}`);
+  }
+}
 
 let decoy: Promise<string> | undefined;
 function decoyHash(): Promise<string> {

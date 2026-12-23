@@ -656,3 +656,75 @@ describe('our own workers.dev hosts', () => {
     expect(refuses(from, 'https://idp.theirs.workers.dev', requestUrl)).toBe(false);
   });
 });
+
+describe('the sessions of a connection that changes', () => {
+  /** An SSO session row, a password session row and a sign-in on its way, for an organization. */
+  async function inUse(orgId: string, userId: string) {
+    const hex = crypto.randomUUID().slice(0, 12);
+    const session = (id: string) =>
+      testEnv.D1.prepare("INSERT INTO sessions (id, user_id, org_id, role, expires_at) VALUES (?1, ?2, ?3, 'member', 9999999999)").bind(id, userId, orgId);
+    await testEnv.D1.batch([
+      session(`sso-${hex}`),
+      session(`pw-${hex}`),
+      testEnv.D1.prepare("INSERT INTO sso_sessions (session_id, organization_id, connection_id) VALUES (?1, ?2, 'c')").bind(`sso-${hex}`, orgId),
+      testEnv.D1.prepare(
+        "INSERT INTO sso_logins (state_hash, organization_id, connection_id, verifier, nonce, return_to, expires_at) VALUES (?1, ?2, 'c', 'v', 'n', '/', 9999999999999)",
+      ).bind(`state-${hex}`, orgId),
+    ]);
+    return async () => {
+      const revoked = async (id: string) =>
+        (await testEnv.D1.prepare('SELECT revoked_at FROM sessions WHERE id = ?1').bind(id).first<{ revoked_at: number | null }>())!.revoked_at !== null;
+      const count = async (table: string) =>
+        (await testEnv.D1.prepare(`SELECT COUNT(*) AS n FROM ${table} WHERE organization_id = ?1`).bind(orgId).first<{ n: number }>())!.n;
+      return {
+        sso: await revoked(`sso-${hex}`),
+        password: await revoked(`pw-${hex}`),
+        logins: await count('sso_logins'),
+        marks: await count('sso_sessions'),
+      };
+    };
+  }
+
+  const ENDED = { sso: true, password: false, logins: 0, marks: 1 };
+  const KEPT = { sso: false, password: false, logins: 1, marks: 1 };
+
+  it('ends them when it is turned off', async () => {
+    await provider();
+    const { orgId, owner } = await sharedOrg();
+    await save(orgId, owner);
+    const state = await inUse(orgId, owner.userId);
+    expect((await save(orgId, owner, { clientSecret: undefined })).status).toBe(200);
+    expect(await state()).toEqual(KEPT);
+    expect((await save(orgId, owner, { clientSecret: undefined, enabled: false })).status).toBe(200);
+    expect(await state()).toEqual(ENDED);
+  });
+
+  it('ends them when it gets a new issuer', async () => {
+    await provider();
+    const { orgId, owner } = await sharedOrg();
+    await save(orgId, owner);
+    const state = await inUse(orgId, owner.userId);
+    await provider('https://other.example.com');
+    expect((await save(orgId, owner, { issuer: 'https://other.example.com' })).status).toBe(200);
+    expect(await state()).toEqual(ENDED);
+  });
+
+  it('ends them when it is deleted', async () => {
+    await provider();
+    const { orgId, owner } = await sharedOrg();
+    await save(orgId, owner);
+    const state = await inUse(orgId, owner.userId);
+    expect((await owner.send('DELETE', connectionPath(orgId))).status).toBe(204);
+    expect(await state()).toEqual(ENDED);
+  });
+
+  it('keeps them over a save that was refused', async () => {
+    const idp = await provider();
+    const { orgId, owner } = await sharedOrg();
+    await save(orgId, owner);
+    const state = await inUse(orgId, owner.userId);
+    idp.metadata = { response_modes_supported: ['query'] };
+    expect((await save(orgId, owner, { enabled: false })).status).toBe(400);
+    expect(await state()).toEqual(KEPT);
+  });
+});

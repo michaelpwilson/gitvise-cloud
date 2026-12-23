@@ -16,6 +16,8 @@ export interface TestBindings {
   readonly BILLING_GUARD: DurableObjectNamespace<BillingGuardDurableObject>;
   readonly KV_ENTRIES: DurableObjectNamespace<GatewayKvEntry>;
   readonly COLLAB_DOCUMENTS: DurableObjectNamespace<CollabDocumentDO>;
+  /** apps/api's openapi.json, read by vitest.config.mts. */
+  readonly TEST_OPENAPI: { readonly paths: Record<string, Record<string, unknown>> };
 }
 
 export const testEnv = env as unknown as TestBindings;

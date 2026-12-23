@@ -122,6 +122,9 @@ recoveryRoutes.post('/redeem', async (c) => {
       'UPDATE users SET password_hash = ?1, updated_at = ?2, email_verified_at = COALESCE(email_verified_at, ?2) WHERE id = ?3',
     ).bind(passwordHash, now, user.id),
     c.env.D1.prepare('UPDATE sessions SET revoked_at = unixepoch() WHERE user_id = ?1 AND revoked_at IS NULL').bind(user.id),
+    // An account a provider made is now the person's who reads its mail: that provider's link goes with the old way in.
+    // A link the person made themselves stays, and so does a removal.
+    c.env.D1.prepare("DELETE FROM sso_identities WHERE user_id = ?1 AND linked_by = 'jit' AND removed_at IS NULL").bind(user.id),
   ]);
 
   const role = roleFor(user.role ?? '');
