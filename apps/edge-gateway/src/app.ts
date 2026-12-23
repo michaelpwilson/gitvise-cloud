@@ -116,6 +116,18 @@ app.use('*', async (c, next) => {
   }
 });
 
+/** An encoded letter, digit, "-", "_", "." or backslash. None of them has to be encoded in a path. */
+const NEEDLESS_ENCODING = /%(2[de]|3\d|4[1-9a-f]|5[0-9acf]|6[1-9a-f]|7[0-9a])/i;
+
+// A path is read the same way by this gateway and by whatever it forwards to only if nothing in it is encoded without
+// need, so such a path is refused before any route runs. The query is not looked at.
+app.use('*', async (c, next) => {
+  if (NEEDLESS_ENCODING.test(new URL(c.req.url).pathname)) {
+    return c.json({ error: { code: 'BAD_PATH', message: 'path is encoded where it need not be' } }, 400);
+  }
+  return next();
+});
+
 app.onError((error, c) => {
   if (error instanceof GalelightError) {
     return c.json({ error: { code: error.code, message: error.message } }, STATUS_BY_CODE[error.code]);
