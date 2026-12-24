@@ -67,7 +67,7 @@ async function status(env: GatewayEnv, account: Account) {
     seats: number;
     samlSso: boolean;
     usageCredits: { balanceMicro: number; availableMicro: number; frozen: boolean; hasPaidDeposit: boolean };
-    team: { active: boolean; status: string; seats: number; graceEndsAt: number | null };
+    team: { active: boolean; status: string; seats: number; currentPeriodEnd: number | null; cancelAtPeriodEnd: boolean; graceEndsAt: number | null };
   };
 }
 
@@ -406,6 +406,45 @@ describe('Teams', () => {
     await deliver(env, subscription(owner.orgId, 'sub_4', 'active', 2, 100));
     await deliver(env, subscription(owner.orgId, 'sub_4', 'active', 2, 200, 'customer.subscription.deleted'));
     expect(await status(env, owner)).toMatchObject({ samlSso: false, seats: 1, team: { active: false, status: 'canceled' } });
+  });
+
+  // Stripe says "scheduled to end" two ways: flexible billing sets `cancel_at` and leaves the flag false; classic sets both.
+  describe('a Team that is scheduled to end', () => {
+    const PERIOD_END = 1_800_000_000;
+    const scheduled = (orgId: string, id: string, created: number, cancelAt: number | null, flag: boolean) => {
+      const event = subscription(orgId, id, 'active', 2, created);
+      return { ...event, data: { object: { ...event.data.object, cancel_at: cancelAt, cancel_at_period_end: flag } } };
+    };
+    const team = async () => {
+      const env = httpEnv(STRIPE_ON);
+      const owner = await registerAccount(env);
+      await asOrganization(owner);
+      const id = uniqueId('sub');
+      await deliver(env, subscription(owner.orgId, id, 'active', 2, 100));
+      return { env, owner, id };
+    };
+
+    it.each([
+      ['flexible billing: cancel_at set, flag false', PERIOD_END, false],
+      ['classic billing: cancel_at and the flag', PERIOD_END, true],
+      ['a chosen date before the period end', PERIOD_END - 86_400, false],
+      ['the flag alone', null, true],
+    ])('%s: shown as ending on that date, and still a Team until then', async (_, cancelAt, flag) => {
+      const { env, owner, id } = await team();
+      await deliver(env, scheduled(owner.orgId, id, 200, cancelAt, flag));
+      expect(await status(env, owner)).toMatchObject({
+        samlSso: true,
+        seats: 2,
+        team: { active: true, status: 'active', cancelAtPeriodEnd: true, currentPeriodEnd: (cancelAt ?? PERIOD_END) * 1000 },
+      });
+    });
+
+    it('renews again, to the period end, once the cancellation is taken back', async () => {
+      const { env, owner, id } = await team();
+      await deliver(env, scheduled(owner.orgId, id, 200, PERIOD_END - 86_400, false));
+      await deliver(env, scheduled(owner.orgId, id, 300, null, false));
+      expect((await status(env, owner)).team).toMatchObject({ active: true, cancelAtPeriodEnd: false, currentPeriodEnd: PERIOD_END * 1000 });
+    });
   });
 
   it('changes seats in Stripe with proration, and the row follows the webhook', async () => {

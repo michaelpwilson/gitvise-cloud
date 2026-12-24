@@ -335,14 +335,17 @@ async function onSubscription(event: StripeEvent, deps: CreditEventDeps): Promis
   if (status === '') throw new RetryableWebhookError('the subscription event has no status');
   const quantity = item === undefined ? undefined : integerField(item, 'quantity');
   const periodEnd = integerField(subscription, 'current_period_end') ?? (item === undefined ? undefined : integerField(item, 'current_period_end'));
+  // Flexible billing says a cancellation with `cancel_at` and leaves the flag false; classic billing sets both.
+  const cancelAt = integerField(subscription, 'cancel_at');
+  const shownEnd = cancelAt ?? periodEnd;
   await upsertTeam(deps, {
     orgId,
     customerId: stringField(subscription, 'customer') ?? null,
     subscriptionId,
     status,
     seats: quantity !== undefined && quantity >= 1 ? quantity : (existing?.seats ?? 1),
-    currentPeriodEnd: periodEnd === undefined ? null : periodEnd * 1000,
-    cancelAtPeriodEnd: subscription['cancel_at_period_end'] === true,
+    currentPeriodEnd: shownEnd === undefined ? null : shownEnd * 1000,
+    cancelAtPeriodEnd: subscription['cancel_at_period_end'] === true || cancelAt !== undefined,
     eventCreated: event.created ?? 0,
   });
   return 'applied';
