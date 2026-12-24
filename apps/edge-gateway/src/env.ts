@@ -186,6 +186,11 @@ export interface GatewayEnv extends GitViseBindings {
   /** Sender of the signup email. Must be on a domain verified for Email Service. Plain var in wrangler.jsonc. */
   readonly SIGNUP_FROM_ADDRESS?: string | undefined;
   /**
+   * `on` lets the timer delete stored files that nothing refers to, and only once the backfill of older files is
+   * complete (src/deletion/cron.ts). Anything else, and unset, deletes nothing. Off in every configuration file.
+   */
+  readonly STORED_OBJECT_DELETE?: string | undefined;
+  /**
    * The public origin the web app is served from, with no trailing slash. The confirmation link and the redirect after
    * confirming both use it. Plain var in wrangler.jsonc.
    */

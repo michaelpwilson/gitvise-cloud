@@ -26,7 +26,7 @@ import { childFlowFor, MAX_PATCH_CHARS, parsePlanText, PLAN_SCHEMA, rejectInvali
 export const BASELINE_TASK_QUEUES = ['plan-dag', 'sandbox-exec', 'debate-critique', 'commit-patch'] as const;
 
 /** The services a handler uses. `EdgeServices` satisfies this; tests pass fakes for the parts they exercise. */
-export type HandlerServices = Pick<EdgeServices, 'engine' | 'sandbox' | 'snapshots' | 'blobs' | 'metered'> & {
+export type HandlerServices = Pick<EdgeServices, 'engine' | 'sandbox' | 'snapshots' | 'blobs' | 'metered' | 'recordCommitPack'> & {
   readonly swarmQueue: SwarmQueuePort & Partial<Pick<EdgeServices['swarmQueue'], 'appendProgress'>>;
 };
 
@@ -132,6 +132,7 @@ export function createBaselineHandlers(services: HandlerServices): Record<string
           sandbox: services.sandbox,
           blobs: services.blobs,
           snapshots: services.snapshots,
+          record: services.recordCommitPack,
           sandboxImage: SANDBOX_IMAGE,
           sandboxVcpus: SANDBOX_CAPACITY.vcpus,
           sandboxMemoryMiB: SANDBOX_MEMORY_MIB,

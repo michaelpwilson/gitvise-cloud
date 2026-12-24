@@ -1,3 +1,4 @@
+import { runDeletionUpkeep } from './deletion/cron';
 import {
   createSwarmDeadLetterConsumer,
   createSwarmTaskConsumer,
@@ -155,6 +156,8 @@ export default {
         },
       ),
     );
+    // Stopped deletions, stored files nothing refers to, and sign-ups never finished. Each part logs its own failure.
+    ctx.waitUntil(runDeletionUpkeep(env));
     ctx.waitUntil(
       pruneExpiredSessions(env.D1).catch((error: unknown) => {
         console.error(`session pruning failed: ${error instanceof Error ? error.message : String(error)}`);

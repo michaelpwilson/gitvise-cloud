@@ -52,6 +52,11 @@ export class ChatRoomDO extends DurableObject<unknown> {
       console.log(`chat.room ${JSON.stringify({ stage: 'fanout', open: sockets.length, delivered, bytes: payload.length })}`);
       return Response.json({ delivered });
     }
+    if (request.method === 'POST' && url.pathname === '/close') {
+      // The chat, or someone in it, is being deleted. Whoever may still read it opens again.
+      for (const socket of this.ctx.getWebSockets()) closeQuietly(socket, 4000, 'reconnect to continue');
+      return Response.json({ closed: true });
+    }
     return new Response('Not found', { status: 404 });
   }
 

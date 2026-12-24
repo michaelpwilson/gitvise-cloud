@@ -77,6 +77,16 @@ export class SwarmFlowState extends DurableObject<unknown> {
       .map((row) => row.event);
   }
 
+  /**
+   * Forgets everything this flow held: step inputs, results and progress. For an account or repository being deleted.
+   * The tables stay, so the object goes on working, and purging again, or purging a flow that never was, is fine.
+   */
+  purge(): void {
+    this.sql.exec('DELETE FROM progress');
+    this.sql.exec('DELETE FROM step');
+    this.sql.exec('DELETE FROM flow');
+  }
+
   /** Records the flow on first submit. A later submit with a different `specHash` is a conflict. */
   enqueue(flow: SwarmFlowSpec): FlowEnqueueOutcome {
     const existing = this.sql.exec<FlowRow>('SELECT flow_id, spec_hash FROM flow').toArray()[0];

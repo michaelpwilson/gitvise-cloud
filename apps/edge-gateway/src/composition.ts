@@ -1,3 +1,4 @@
+import { recordStoredFile } from './deletion/stored-objects';
 import { GalelightEngine, type BlobRef, type BlobKind, type InferenceTier } from '@galelight/core';
 import {
   CloudflareContainerSandboxAdapter,
@@ -39,6 +40,8 @@ export interface EdgeServices {
   readonly swarmQueue: CloudflareWorkflowQueueAdapter;
   readonly snapshots: D1CommitSnapshots;
   readonly blobs: CloudflareR2BlobStorageAdapter;
+  /** Records a commit pack made here, before it is uploaded. `repoId` is the snapshot key, `orgId:repoId`. */
+  readonly recordCommitPack: (pack: { readonly repoId: string; readonly commitHash: string; readonly sha256: string }) => Promise<void>;
   /**
    * The only way to run inference. Every call is metered. With `USAGE_CREDITS_ENFORCED` on, every call also reserves
    * Galelight Usage Credits before the model is called and settles the exact charge after.
@@ -46,6 +49,14 @@ export interface EdgeServices {
   readonly metered: MeteredInferenceDecorator;
   /** The room adapter itself, with agent events. The engine's realtime service wraps it and omits those. */
   readonly realtime: CloudflareDurableRealtimeAdapter;
+}
+
+/** Writes the record of a commit pack made by this Worker, under the name apps/api gives the same pack. */
+export function commitPackRecorder(db: D1Database): EdgeServices['recordCommitPack'] {
+  return ({ repoId, commitHash, sha256 }) => {
+    const [orgId, repo] = repoId.includes(':') ? repoId.split(':') : [undefined, repoId];
+    return recordStoredFile(db, { source: 'commit-pack', name: `${repoId}:${commitHash}`, kind: 'packfile', sha256, repoId: repo, workspaceId: orgId });
+  };
 }
 
 /**
@@ -128,7 +139,7 @@ export function createEdgeServices(env: GatewayEnv): EdgeServices {
     inference: new DirectInferenceDisabled(rawInference),
   });
 
-  return { engine, sandbox, checks, tests, swarmQueue, snapshots, blobs, metered, realtime };
+  return { engine, sandbox, checks, tests, swarmQueue, snapshots, blobs, metered, realtime, recordCommitPack: commitPackRecorder(env.D1) };
 }
 
 function externalFallback(env: GatewayEnv): ExternalFallback | undefined {

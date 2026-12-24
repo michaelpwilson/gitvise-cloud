@@ -196,6 +196,8 @@ export function stagingConfigOf(production, resources) {
     throw new Error('staging.resources.json: usageCreditsEnforced must be true or false');
   }
   vars.USAGE_CREDITS_ENFORCED = enforced ? 'true' : 'false';
+  // Turned on by hand in a release step of its own, once the backfill of stored files is complete.
+  vars.STORED_OBJECT_DELETE = 'off';
   config.vars = vars;
   return config;
 }

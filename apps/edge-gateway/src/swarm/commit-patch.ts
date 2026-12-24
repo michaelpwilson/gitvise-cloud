@@ -23,6 +23,8 @@ const COMMIT_AUTHOR = ['-c', 'user.name=GitVise Agent', '-c', 'user.email=agent@
 export interface PatchCommitDeps {
   readonly sandbox: { acquire(request: SandboxLeaseRequest): Promise<ContainerSandboxLease> };
   readonly blobs: BlobStoragePort;
+  /** Writes down what refers to the pack, before it is uploaded. */
+  readonly record: (pack: { readonly repoId: string; readonly commitHash: string; readonly sha256: string }) => Promise<void>;
   readonly snapshots: {
     record(repoId: string, commitHash: string, sha256: string, parentHash: string | null): Promise<'created' | 'unchanged'>;
   };
@@ -95,10 +97,12 @@ export async function commitPatch(deps: PatchCommitDeps, input: PatchCommitInput
     const pack = await lease.exportPack(commitHash, MAX_PACK_BYTES);
     const packSha256 = await sha256Hex(pack);
 
-    await deps.blobs.putBlob({ kind: 'packfile', sha256: packSha256 }, singleChunk(pack), {
-      byteLength: pack.byteLength,
-      encoding: 'zstd',
-    });
+    const ref = { kind: 'packfile', sha256: packSha256 } as const;
+    const upload = () => deps.blobs.putBlob(ref, singleChunk(pack), { byteLength: pack.byteLength, encoding: 'zstd' });
+    await deps.record({ repoId: input.repoId, commitHash, sha256: packSha256 });
+    await upload();
+    // A delete that looked before the row was written may have taken it in between.
+    if ((await deps.blobs.headBlob(ref)) === undefined) await upload();
     const snapshot = await deps.snapshots.record(input.repoId, commitHash, packSha256, parentHash);
 
     return { commitHash, parentHash, packSha256, packBytes: pack.byteLength, snapshot };

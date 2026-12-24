@@ -6,7 +6,7 @@ import {
   type SwarmTaskMessage,
 } from '@galelight/adapter-cloudflare';
 import { createBaselineHandlers, type HandlerServices } from '../src/swarm/handlers';
-import { D1CommitSnapshots, SANDBOX_CAPACITY, SANDBOX_IMAGE } from '../src/composition';
+import { commitPackRecorder, D1CommitSnapshots, SANDBOX_CAPACITY, SANDBOX_IMAGE } from '../src/composition';
 import { sha256Hex } from '../src/crypto';
 import { FakeBlobs, FakeContainerNamespace, type FakeScript } from './support/fake-container';
 import { testEnv, uniqueId } from './support/bindings';
@@ -33,7 +33,7 @@ function harness(script: FakeScript) {
     blobs,
   });
   // The commit-patch path uses only sandbox, blobs, and snapshots. The rest are unused here, so they are left out.
-  const services = { sandbox, blobs, snapshots } as unknown as HandlerServices;
+  const services = { sandbox, blobs, snapshots, recordCommitPack: commitPackRecorder(testEnv.D1) } as unknown as HandlerServices;
   return { fake, blobs, snapshots, handler: createBaselineHandlers(services)['commit-patch']! };
 }
 

@@ -1,3 +1,4 @@
+import { recordStoredFile } from './deletion/stored-objects';
 import { Hono, type Context } from 'hono';
 import {
   GalelightError,
@@ -6,6 +7,7 @@ import {
   type BlobKind,
   type GalelightErrorCode,
   type RealtimeEvent,
+  BLOB_KINDS,
   type RealtimeRoomRef,
   type SandboxExecRequest,
   type SandboxLeaseRequest,
@@ -367,14 +369,24 @@ app.put('/v1/blobs/:kind/:sha256', async (c) => {
     return c.json({ error: { code: 'INVALID_REQUEST', message: 'content-length is required' } }, 411);
   }
   if (c.req.raw.body === null) throw new GalelightError('INVALID_REQUEST', 'body is required');
+  const ref = { kind: c.req.param('kind') as BlobKind, sha256: c.req.param('sha256') };
+  // Recorded before it is uploaded. A name or a digest the store would refuse is left for it to refuse.
+  if (BLOB_KINDS.includes(ref.kind) && /^[0-9a-f]{64}$/.test(ref.sha256)) {
+    const { orgId } = c.get('principal');
+    await recordStoredFile(c.env.D1, { source: 'artifact', name: `gateway-blob:${orgId}:${ref.sha256}`, ...ref, workspaceId: orgId });
+  }
   const created = await engine.blobs.store(
-    { kind: c.req.param('kind') as BlobKind, sha256: c.req.param('sha256') },
+    ref,
     c.req.raw.body,
     {
       byteLength: Number(lengthHeader),
       encoding: (c.req.header('x-gitvise-encoding') ?? 'identity') as BlobEncoding,
     },
   );
+  // Skipped as already there, and deleted before this request's row was written: the caller sends it again.
+  if ((await engine.blobs.load(ref).then((blob) => blob?.body.cancel().then(() => true))) !== true) {
+    throw new GalelightError('UPSTREAM_FAILURE', 'the blob was not stored: send it again');
+  }
   return c.json({ created }, created ? 201 : 200);
 });
 

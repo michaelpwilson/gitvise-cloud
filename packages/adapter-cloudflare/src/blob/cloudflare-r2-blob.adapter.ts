@@ -107,6 +107,12 @@ export class CloudflareR2BlobStorageAdapter implements BlobStoragePort {
     return { info: infoFrom(ref, object.customMetadata), body: object.body };
   }
 
+  /** Removes a blob. One that is not there is not an error. Only for a blob that nothing refers to any more. */
+  async deleteBlob(ref: BlobRef): Promise<void> {
+    assertRef(ref);
+    await this.bucket.delete(keyFor(ref));
+  }
+
   async headBlob(ref: BlobRef): Promise<BlobInfo | undefined> {
     assertRef(ref);
     const object = await this.bucket.head(keyFor(ref));

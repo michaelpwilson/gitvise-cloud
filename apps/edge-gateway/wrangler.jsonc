@@ -410,6 +410,8 @@
 	// They reach the apps/api container only when all three are set (see githubContainerEnv).
 	// An empty ARCHITECT_FALLBACK_URL disables the external fallback.
 	"vars": {
+		// Deleting stored files nothing refers to. Stays off until a release step turns it on (src/deletion/cron.ts).
+		"STORED_OBJECT_DELETE": "off",
 		// Workers AI models per tier. Verify each id in the model catalogue before deploy.
 		// Gateway that logs binding calls. `default` is the account's default gateway. Node REST calls
 		// use a secret API token (`wrangler secret put CLOUDFLARE_API_TOKEN`), never Unified Billing.

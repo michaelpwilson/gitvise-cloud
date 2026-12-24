@@ -32,7 +32,7 @@ const TEAM_CHECKOUT_LIFE_S = 32 * 60;
 const TEAM_CHECKOUT_CLAIM_MS = 60_000;
 
 /** What is noted about an organization's Team checkout. `creating` until Stripe has answered with the session. */
-type TeamCheckoutNote =
+export type TeamCheckoutNote =
   | { readonly attempt: string; readonly state: 'creating' }
   | {
       readonly attempt: string;
