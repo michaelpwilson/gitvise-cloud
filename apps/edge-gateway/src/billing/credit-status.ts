@@ -77,7 +77,7 @@ export async function teamStatus(db: D1Database, orgId: string, now: number): Pr
   };
 }
 
-export async function usageCreditsStatus(db: D1Database, orgId: string, teamActive: boolean, now: number): Promise<UsageCreditsStatus> {
+export async function usageCreditsStatus(db: D1Database, orgId: string, enforced: boolean, teamActive: boolean, now: number): Promise<UsageCreditsStatus> {
   // A balance row is made when credit is first added or first held, not by looking.
   const store = createUsageCreditsStore(db);
   const wallet = await store.findWallet('org', orgId);
@@ -90,7 +90,8 @@ export async function usageCreditsStatus(db: D1Database, orgId: string, teamActi
       frozen: false,
       hasPaidDeposit: false,
       lowBalance: false,
-      outOfCredits: false,
+      // Nothing was ever added, so there is nothing to spend. It matters only while work is refused for that.
+      outOfCredits: enforced,
       ci: emptyCiUsage(now),
       storage: { usedBytes: 0, includedBytes: teamActive ? PAID_STORAGE_BYTES : FREE_STORAGE_BYTES },
       notices: [],
@@ -107,7 +108,8 @@ export async function usageCreditsStatus(db: D1Database, orgId: string, teamActi
     frozen: wallet.frozen,
     hasPaidDeposit: wallet.hasPaidDeposit,
     lowBalance: wallet.hasPaidDeposit && wallet.availableMicro <= LOW_BALANCE_NOTICE_MICRO,
-    outOfCredits: wallet.hasPaidDeposit && wallet.availableMicro <= 0,
+    // Funded accounts are told as before. One that never paid is out only while work is refused for it.
+    outOfCredits: (wallet.hasPaidDeposit || enforced) && wallet.availableMicro <= 0,
     ci,
     storage: { usedBytes: wallet.storageBytesUsed, includedBytes: wallet.hasPaidDeposit || teamActive ? PAID_STORAGE_BYTES : FREE_STORAGE_BYTES },
     notices: notices.map(({ kind, scopeKey, periodKey, createdAt }) => ({ kind, scopeKey, periodKey, createdAt })),
@@ -129,7 +131,7 @@ function wholeCents(micro: number): number {
  */
 export async function billingStatus(db: D1Database, orgId: string, enforced: boolean, now: number) {
   const [org, team] = await Promise.all([findOrganization(db, orgId), teamStatus(db, orgId, now)]);
-  const usageCredits = await usageCreditsStatus(db, orgId, team.active, now);
+  const usageCredits = await usageCreditsStatus(db, orgId, enforced, team.active, now);
   return {
     orgId,
     currency: 'USD' as const,

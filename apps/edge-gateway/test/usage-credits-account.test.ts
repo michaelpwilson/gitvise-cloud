@@ -164,4 +164,15 @@ describe('billing status under Usage Credits', () => {
     expect(body.usageCredits.storage.includedBytes).toBe(1_000_000_000);
     expect(body.usageCredits.outOfCredits).toBe(false);
   });
+
+  it('says out of credits for an empty balance only while credits are enforced', async () => {
+    const owner = await registerAccount(httpEnv());
+    const out = async (enforced: string) => {
+      const env = httpEnv({ USAGE_CREDITS_ENFORCED: enforced });
+      const body = (await (await call(env, owner, 'GET', '/api/billing/status')).json()) as { usageCredits: { outOfCredits: boolean } };
+      return body.usageCredits.outOfCredits;
+    };
+    expect(await out('true')).toBe(true);
+    expect(await out('false')).toBe(false);
+  });
 });
