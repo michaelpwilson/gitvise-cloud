@@ -115,3 +115,31 @@ describe('the monthly storage charge', () => {
     expect((await money(walletId)).rows).toEqual([]);
   });
 });
+
+/** The first sample ever is taken on the day Usage Credits go live. What was stored before then is not billed. */
+describe('the first storage bill', () => {
+  const clear = () => db().prepare('DELETE FROM storage_samples').run();
+  const sampleAlso = (walletId: string, day: string, bytes: number) =>
+    db().prepare('INSERT INTO storage_samples (wallet_id, day, bytes) VALUES (?1, ?2, ?3)').bind(walletId, day, bytes).run();
+
+  it('charges nothing for a month sampling began part way through, and the month after in full', async () => {
+    await clear();
+    const walletId = await stored('2036-12-24', 3 * GB);
+    await sampleAlso(walletId, '2037-01-10', 3 * GB);
+    const { env } = api(sampled);
+
+    await billStorage(env('true'), at('2037-01-01T00:00:00Z'), true);
+    expect(await money(walletId)).toEqual({ balance: 10_000_000, rows: [] });
+
+    await billStorage(env('true'), at('2037-02-01T00:00:00Z'), true);
+    expect(await money(walletId)).toEqual({ balance: 9_900_000, rows: [{ type: 'storage_overage', total: -100_000 }] });
+  });
+
+  it('charges the first month when sampling covered it from the 1st', async () => {
+    await clear();
+    const walletId = await stored('2038-05-01', 3 * GB);
+    const { env } = api(sampled);
+    await billStorage(env('true'), at('2038-06-01T00:00:00Z'), true);
+    expect((await money(walletId)).rows).toEqual([{ type: 'storage_overage', total: -100_000 }]);
+  });
+});

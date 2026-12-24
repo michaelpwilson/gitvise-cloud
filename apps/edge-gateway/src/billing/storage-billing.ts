@@ -67,7 +67,19 @@ function monthBefore(now: number): string {
   return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth() - 1, 1)).toISOString().slice(0, 7);
 }
 
+/**
+ * Whether sampling began part way through `month`. The first sample is taken on the day Usage Credits go live, and a
+ * month's charge is the average of its samples for the whole month, so billing that month would charge for days before
+ * the launch. It is left unbilled.
+ */
+async function samplingBeganDuring(db: D1Database, month: string): Promise<boolean> {
+  const first = await db.prepare('SELECT min(day) AS day FROM storage_samples').first<{ day: string | null }>();
+  const day = first?.day ?? null;
+  return day !== null && day.startsWith(month) && day !== `${month}-01`;
+}
+
 async function chargeMonth(env: GatewayEnv, month: string, now: number): Promise<void> {
+  if (await samplingBeganDuring(env.D1, month)) return;
   const store = createUsageCreditsStore(env.D1);
   // Only balances that could owe something and have not paid this month, so a later tick goes on where one stopped.
   const due = await env.D1.prepare(
