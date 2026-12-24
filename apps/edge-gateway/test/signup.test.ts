@@ -1,7 +1,7 @@
 import { describe, expect, it, vi } from 'vitest';
 import { app } from '../src/app';
 import { httpEnv, testEnv, uniqueId } from './support/bindings';
-import { registerAccount, TEST_PASSWORD } from './support/auth';
+import { registerAccount } from './support/auth';
 import { changeSeats } from '../src/billing/seats';
 import { waitingSignupEntry } from '../src/routes/signup';
 import type { GatewayEnv } from '../src/env';
@@ -45,7 +45,6 @@ function validDetails(overrides: Record<string, unknown> = {}) {
     lastName: 'Lovelace',
     username: name,
     email: `${uniqueId('wizard')}@example.test`,
-    password: TEST_PASSWORD,
     termsAccepted: true,
     plan: 'pro',
     seats: 1,
@@ -150,9 +149,8 @@ describe('signup wizard: start', () => {
     expect((await start(env, validDetails({ plan: 'business', seats: 10_001 }))).response.status).toBe(400);
   });
 
-  it('refuses a weak password and a request that is not JSON', async () => {
+  it('refuses a request that is not JSON', async () => {
     const env = wizardEnv(new RecordingMailer());
-    expect((await start(env, validDetails({ password: 'short' }))).response.status).toBe(400);
     const plain = await app.fetch(
       new Request('https://gitvise.test/api/auth/signup/start', { method: 'POST', body: 'x=1' }),
       env,
@@ -249,7 +247,7 @@ describe('signup wizard: an email that already has an account', () => {
       expect(part).not.toContain('/signup/confirm');
       expect(part).not.toContain('token=');
       expect(part).toContain('https://gitvise.test/login');
-      expect(part).toContain('https://gitvise.test/forgot-password');
+      expect(part).not.toContain('password');
     }
     expect(await pendingRows(existing.email)).toBe(0);
     const users = await testEnv.D1.prepare('SELECT COUNT(*) AS n FROM users WHERE lower(email) = lower(?1)').bind(existing.email).first<{ n: number }>();
@@ -270,19 +268,39 @@ describe('signup wizard: an email that already has an account', () => {
     expect(await pendingRows(String(details.email))).toBe(0);
   });
 
-  it('hashes the password as many times as it does for a new email', async () => {
-    const env = wizardEnv(new RecordingMailer());
-    const existing = await registerAccount(env);
+  it('needs no password, never stores one that is sent, and makes an account with no hash', async () => {
+    const mailer = new RecordingMailer();
+    const env = wizardEnv(mailer);
+    const details = validDetails({ password: 'correct horse battery staple' });
     const derive = vi.spyOn(crypto.subtle, 'deriveBits');
     try {
-      await start(env, validDetails());
-      const forNew = derive.mock.calls.length;
-      await start(env, validDetails({ email: existing.email }));
-      expect(forNew).toBeGreaterThan(0);
-      expect(derive.mock.calls.length - forNew).toBe(forNew);
+      expect((await start(env, details)).response.status).toBe(202);
+      expect(derive).not.toHaveBeenCalled();
     } finally {
       derive.mockRestore();
     }
+    const pending = await testEnv.D1.prepare('SELECT password_hash FROM pending_signups WHERE lower(email) = lower(?1)')
+      .bind(details.email)
+      .first<{ password_hash: string }>();
+    expect(pending?.password_hash).toBe('none');
+    await confirm(env, mailer.lastToken());
+    const user = await testEnv.D1.prepare('SELECT password_hash, email_verified_at IS NOT NULL AS confirmed FROM users WHERE lower(email) = lower(?1)')
+      .bind(details.email)
+      .first();
+    expect(user).toEqual({ password_hash: null, confirmed: 1 });
+  });
+
+  it('confirms a sign-up that was waiting from before the release, without keeping its hash', async () => {
+    const mailer = new RecordingMailer();
+    const env = wizardEnv(mailer);
+    const details = validDetails();
+    await start(env, details);
+    await testEnv.D1.prepare("UPDATE pending_signups SET password_hash = 'pbkdf2$100000$c2FsdA==$aGFzaA==' WHERE lower(email) = lower(?1)")
+      .bind(details.email)
+      .run();
+    expect((await confirm(env, mailer.lastToken())).headers.get('location')).not.toContain('confirm=');
+    const user = await testEnv.D1.prepare('SELECT password_hash FROM users WHERE lower(email) = lower(?1)').bind(details.email).first();
+    expect(user).toEqual({ password_hash: null });
   });
 
   it('status answers with the same fields as for a new email', async () => {

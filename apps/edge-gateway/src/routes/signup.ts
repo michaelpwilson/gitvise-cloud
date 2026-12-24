@@ -2,8 +2,8 @@ import { Hono, type Context } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import { GalelightError } from '@galelight/core';
 import type { AppEnv } from '../app-env';
-import { base64url, hashPassword, randomBytes, randomHex, sha256Hex } from '../crypto';
-import { emailValue, isUniqueViolation, passwordValue, readJson } from '../http';
+import { base64url, randomBytes, randomHex, sha256Hex } from '../crypto';
+import { emailValue, isUniqueViolation, readJson } from '../http';
 import { sendConfirmationEmail, sendExistingAccountEmail } from '../email/transactional';
 import { sessionSecret, startSession, unconfigured } from '../auth/session-issue';
 import { nameValue, planValue, seatsFor, termsAccepted, usernameValue } from '../signup/validate';
@@ -17,10 +17,9 @@ import { limitPerClient, tooManyRequests } from '../rate-limit';
  * its SHA-256 is stored, so a leaked database does not expose a usable link.
  *
  * None of these routes says whether an email address has an account. `/start` answers a registration for an address
- * that has one exactly as it answers a new one: the same checks in the same order, the same password hashing, the
- * same status, body and cookie. What differs is out of the caller's sight. No `pending_signups` row is made, so there
- * is nothing to confirm, and the email sent says the address already has an account and how to sign in or reset the
- * password. The cookie then names a short note in KV_ENTRIES (see waitingSignupEntry), so `/status` and `/resend`
+ * that has one exactly as it answers a new one: the same checks in the same order, the same
+ * status, body and cookie. What differs is out of the caller's sight. No `pending_signups` row is made, so there
+ * is nothing to confirm, and the email sent says the address already has an account and how to sign in. The cookie then names a short note in KV_ENTRIES (see waitingSignupEntry), so `/status` and `/resend`
  * answer as they would for a real registration. Only `/confirm`, which needs the emailed token, tells its holder
  * that the email or username has since been taken.
  *
@@ -36,7 +35,7 @@ const RESEND_COOLDOWN_MS = 60 * 1000;
 const LIMIT_WINDOW_MS = 15 * 60 * 1000;
 /** Registrations one client address may start in 15 minutes, and, counted apart, times it may ask for the email again. */
 export const MAX_SIGNUP_REQUESTS_PER_IP = 10;
-/** Confirmation emails `/start` sends to one email address in 15 minutes, whoever asks. The count account recovery allows. */
+/** Confirmation emails `/start` sends to one email address in 15 minutes, whoever asks. */
 export const MAX_SIGNUPS_PER_EMAIL = 3;
 const TOO_MANY = 'Too many sign-up attempts. Try again in a few minutes.';
 const USERNAME_HELD = 'that username is already being registered';
@@ -58,6 +57,12 @@ async function limitSignupForEmail(c: Context<AppEnv>, email: string): Promise<R
   return tooManyRequests(c, TOO_MANY, Math.min(LIMIT_WINDOW_MS, await counter.remainingMs()));
 }
 
+/**
+ * There are no passwords. `pending_signups.password_hash` cannot be null, so it holds this, which no password matches,
+ * also in an older build of this gateway. An account is made with no hash at all.
+ */
+const NO_PASSWORD = 'none';
+
 const DEFAULT_FROM = 'Galelight <no-reply@mail.gitvise.com>';
 
 interface PendingRow {
@@ -76,7 +81,6 @@ interface PendingRow {
 
 interface StartBody {
   readonly email?: unknown;
-  readonly password?: unknown;
   readonly firstName?: unknown;
   readonly lastName?: unknown;
   readonly username?: unknown;
@@ -93,7 +97,6 @@ signupRoutes.post('/start', async (c) => {
   if (limited !== undefined) return limited;
   const body = await readJson<StartBody>(c.req.raw);
   const email = emailValue(body.email);
-  const password = passwordValue(body.password);
   const firstName = nameValue(body.firstName, 'first name');
   const lastName = nameValue(body.lastName, 'last name');
   const username = usernameValue(body.username);
@@ -112,8 +115,6 @@ signupRoutes.post('/start', async (c) => {
   const id = `sgn-${randomHex(12)}`;
   const token = base64url(randomBytes(32));
   const now = Date.now();
-  // Hashed before the email is looked up, so an address with an account costs the same work as one without.
-  const passwordHash = await hashPassword(password);
   const tokenHash = await sha256Hex(token);
   const hasAccount = await emailHasAccount(c, email);
 
@@ -139,7 +140,7 @@ signupRoutes.post('/start', async (c) => {
            (id, email, username, first_name, last_name, password_hash, plan, seats, token_hash, expires_at, last_sent_at)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)`,
       )
-        .bind(id, email, username, firstName, lastName, passwordHash, plan, seats, tokenHash, now + TOKEN_TTL_MS, now)
+        .bind(id, email, username, firstName, lastName, NO_PASSWORD, plan, seats, tokenHash, now + TOKEN_TTL_MS, now)
         .run();
     } catch (error) {
       if (isUniqueViolation(error)) throw new GalelightError('CONFLICT', USERNAME_HELD);
@@ -262,13 +263,12 @@ signupRoutes.get('/confirm', async (c) => {
         `INSERT INTO users (id, org_id, email, username, role, password_hash, first_name, last_name,
                             email_verified_at, terms_accepted_at, plan_choice, seat_choice, passkey_required,
                             created_at, updated_at)
-         VALUES (?1, ?2, ?3, ?4, 'owner', ?5, ?6, ?7, ?8, ?8, ?9, ?10, 1, ?8, ?8)`,
+         VALUES (?1, ?2, ?3, ?4, 'owner', NULL, ?5, ?6, ?7, ?7, ?8, ?9, 1, ?7, ?7)`,
       ).bind(
         userId,
         orgId,
         pending.email,
         pending.username,
-        pending.password_hash,
         pending.first_name,
         pending.last_name,
         now,
@@ -293,7 +293,7 @@ signupRoutes.get('/confirm', async (c) => {
 
 /**
  * The name of the KV_ENTRIES note kept for a registration whose email already has an account. It holds what `/status`
- * and `/resend` show, and no password, token or username: nothing in it can become an account. It expires when a
+ * and `/resend` show, and no token or username: nothing in it can become an account. It expires when a
  * confirmation link would. Exported for tests, which move its clock through it.
  */
 export function waitingSignupEntry(id: string): string {
@@ -349,9 +349,8 @@ async function findTaken(c: Context<AppEnv>, email: string, username: string): P
   return undefined;
 }
 
-function existingAccountLinks(c: Context<AppEnv>, email: string): { to: string; signInLink: string; resetLink: string } {
-  const appUrl = publicAppUrl(c);
-  return { to: email, signInLink: `${appUrl}/login`, resetLink: `${appUrl}/forgot-password` };
+function existingAccountLinks(c: Context<AppEnv>, email: string): { to: string; signInLink: string } {
+  return { to: email, signInLink: `${publicAppUrl(c)}/login` };
 }
 
 function requireJsonBody(c: Context<AppEnv>): void {

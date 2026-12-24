@@ -5,7 +5,7 @@ import { SESSION_COOKIE } from '../src/auth/principal';
 import { pruneExpiredSessions } from '../src/auth/sessions';
 import type { GatewayEnv } from '../src/env';
 import { httpEnv, testEnv, TEST_SECRETS, uniqueId } from './support/bindings';
-import { addMember, bearer, mintKey, registerAccount, sessionCookie, type Account } from './support/auth';
+import { addMember, bearer, mintKey, registerAccount, sessionCookie, type Account, sessionFor, signInByCode } from './support/auth';
 
 const env: GatewayEnv = httpEnv();
 
@@ -185,13 +185,9 @@ describe('POST /api/auth/logout', () => {
     expect(cleared).toContain('SameSite=Lax');
   });
 
-  it('uses the same name, path, and attributes as the login cookie, so the browser replaces it', async () => {
+  it('uses the same name, path, and attributes as the sign-in cookie, so the browser replaces it', async () => {
     const account = await registerAccount(env);
-    const login = await app.request(
-      '/api/auth/login',
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: account.email, password: 'correct horse battery staple' }) },
-      env,
-    );
+    const login = await signInByCode(env, account.email);
     const loginCookie = login.headers.get('set-cookie') ?? '';
     expect(sessionCookie(login)).toMatch(/^gv_session=/);
 
@@ -241,12 +237,7 @@ describe('server-side sessions', () => {
 
   it('a logged-out session does not affect the same user’s other sessions', async () => {
     const account = await registerAccount(env);
-    const login = await app.request(
-      '/api/auth/login',
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: account.email, password: 'correct horse battery staple' }) },
-      env,
-    );
-    const second = sessionCookie(login);
+    const second = await sessionFor(env, account.userId);
 
     await app.request('/api/auth/logout', { method: 'POST', headers: { cookie: account.cookie } }, env);
     expect((await getJson('/api/auth/me', { cookie: account.cookie })).status).toBe(401);

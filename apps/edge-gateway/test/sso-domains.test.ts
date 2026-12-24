@@ -3,7 +3,7 @@ import { app } from '../src/app';
 import type { GatewayEnv } from '../src/env';
 import { checkDomainRecord, claimableDomain, stillProved } from '../src/sso/domain-proof';
 import { httpEnv, testEnv } from './support/bindings';
-import { mintKey, bearer, registerAccount, type Account } from './support/auth';
+import { mintKey, bearer, registerAccount, type Account, sessionFor } from './support/auth';
 
 /** Proving that a Team owns an email domain. DNS is stubbed: no request leaves the test Worker. */
 
@@ -326,12 +326,7 @@ describe('proving a domain', () => {
     // A session signed for the shared organization, whose membership is then removed.
     const member = await join(orgId, 'member');
     await testEnv.D1.prepare('UPDATE users SET org_id = ?1 WHERE id = ?2').bind(orgId, member.userId).run();
-    const login = await app.request(
-      '/api/auth/login',
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: member.email, password: 'correct horse battery staple' }) },
-      env,
-    );
-    const signedIn = person({ ...member, cookie: (login.headers.get('set-cookie') ?? '').split(';')[0]! });
+    const signedIn = person({ ...member, cookie: await sessionFor(env, member.userId) });
     expect((await signedIn.get(`/api/sso/orgs/${orgId}`)).status).toBe(200);
     await testEnv.D1.prepare('DELETE FROM organization_members WHERE organization_id = ?1 AND user_id = ?2').bind(orgId, member.userId).run();
     expect((await signedIn.get(`/api/sso/orgs/${orgId}`)).status).toBe(404);

@@ -65,7 +65,6 @@ export async function sendConfirmationEmail(
 export interface ExistingAccountEmail {
   readonly to: string;
   readonly signInLink: string;
-  readonly resetLink: string;
 }
 
 /**
@@ -80,18 +79,14 @@ export function existingAccountMessage(input: ExistingAccountEmail, support = su
   const text = [
     opening,
     '',
-    'Sign in:',
+    'Sign in with your passkey or a code by email:',
     input.signInLink,
-    '',
-    'Forgotten your password? Reset it:',
-    input.resetLink,
     '',
     closing,
   ].join('\n');
   const html = [
     `<p>${escapeHtml(opening)}</p>`,
-    `<p><a href="${escapeHtml(input.signInLink)}">Sign in</a></p>`,
-    `<p>Forgotten your password? <a href="${escapeHtml(input.resetLink)}">Reset it</a></p>`,
+    `<p>Sign in with your passkey or a code by email: <a href="${escapeHtml(input.signInLink)}">Sign in</a></p>`,
     `<p>${escapeHtml(closing)}</p>`,
   ].join('');
   return withSupportLine({ subject, text, html }, support);
@@ -126,34 +121,50 @@ async function sendSignupEmail(
   });
 }
 
-export interface RecoveryEmail {
+export interface SignInCodeEmail {
   readonly to: string;
-  readonly link: string;
+  readonly code: string;
   readonly expiresInMinutes: number;
 }
 
-/** The text of the account recovery email. Plain text and HTML carry the same link. */
-export function recoveryMessage(input: RecoveryEmail, support = supportEmail()): Message {
-  const subject = 'Get back into your Galelight account';
-  const closing = `This link works once and expires in ${input.expiresInMinutes} minutes. Using it signs you out everywhere else. If you did not ask for it, you can ignore this email and nothing changes.`;
-  const text = ['Use this link to get back into your Galelight account:', input.link, '', closing].join('\n');
+/** The text of the sign-in code email. The code is in the body only: a subject shows on a locked screen. */
+export function signInCodeMessage(input: SignInCodeEmail, support = supportEmail()): Message {
+  const subject = 'Signing in to Galelight';
+  const closing = `The code works once, in the browser you asked from, for ${input.expiresInMinutes} minutes. If you did not ask for it, you can ignore this email and nothing changes. Nobody at Galelight will ask you for it.`;
+  const text = ['Your Galelight sign-in code:', input.code, '', closing].join('\n');
   const html = [
-    '<p>Use this link to get back into your Galelight account:</p>',
-    `<p><a href="${escapeHtml(input.link)}">Recover my account</a></p>`,
+    '<p>Your Galelight sign-in code:</p>',
+    `<p style="font-size:24px;letter-spacing:4px"><strong>${escapeHtml(input.code)}</strong></p>`,
     `<p>${escapeHtml(closing)}</p>`,
   ].join('');
   return withSupportLine({ subject, text, html }, support);
 }
 
-/**
- * Sends the recovery email. Throws `UPSTREAM_FAILURE` when the send fails. The message never quotes the sender's own
- * error, which may name the address.
- */
-export async function sendRecoveryEmail(mailer: TransactionalMailer, from: string, input: RecoveryEmail): Promise<void> {
-  const message = recoveryMessage(input);
-  await mailer.send({ to: input.to, from, ...message }).catch(() => {
-    throw new GalelightError('UPSTREAM_FAILURE', 'recovery email could not be sent');
-  });
+export interface NoAccountEmail {
+  readonly to: string;
+  readonly signUpLink: string;
+}
+
+/** Sent instead of a code when no account uses the address, so the screen can answer the same either way. */
+export function noAccountMessage(input: NoAccountEmail, support = supportEmail()): Message {
+  const subject = 'Signing in to Galelight';
+  const opening = 'Someone, probably you, asked to sign in to Galelight with this email address. No account uses it.';
+  const closing = 'If this was not you, you can ignore this email.';
+  const text = [opening, '', 'Create an account:', input.signUpLink, '', closing].join('\n');
+  const html = [
+    `<p>${escapeHtml(opening)}</p>`,
+    `<p><a href="${escapeHtml(input.signUpLink)}">Create an account</a></p>`,
+    `<p>${escapeHtml(closing)}</p>`,
+  ].join('');
+  return withSupportLine({ subject, text, html }, support);
+}
+
+export async function sendSignInCodeEmail(mailer: TransactionalMailer, from: string, input: SignInCodeEmail): Promise<void> {
+  await mailer.send({ to: input.to, from, ...signInCodeMessage(input) });
+}
+
+export async function sendNoAccountEmail(mailer: TransactionalMailer, from: string, input: NoAccountEmail): Promise<void> {
+  await mailer.send({ to: input.to, from, ...noAccountMessage(input) });
 }
 
 function escapeHtml(value: string): string {

@@ -1,6 +1,6 @@
 import { supportEmail } from '@galelight/company';
 import { describe, expect, it } from 'vitest';
-import { confirmationMessage, existingAccountMessage, recoveryMessage } from '../src/email/transactional';
+import { confirmationMessage, existingAccountMessage, noAccountMessage, signInCodeMessage } from '../src/email/transactional';
 
 /** Every e-mail the gateway sends ends with where to write for help, from the one settings file the app reads. */
 
@@ -8,8 +8,9 @@ const EMAILS = {
   confirmation: (support?: string | null) =>
     confirmationMessage({ to: 'a@example.test', firstName: 'Ada', link: 'https://gitvise.test/c', expiresInHours: 24 }, support),
   'existing account': (support?: string | null) =>
-    existingAccountMessage({ to: 'a@example.test', signInLink: 'https://gitvise.test/login', resetLink: 'https://gitvise.test/forgot' }, support),
-  recovery: (support?: string | null) => recoveryMessage({ to: 'a@example.test', link: 'https://gitvise.test/r', expiresInMinutes: 30 }, support),
+    existingAccountMessage({ to: 'a@example.test', signInLink: 'https://gitvise.test/login', }, support),
+  'sign-in code': (support?: string | null) => signInCodeMessage({ to: 'a@example.test', code: '12345678', expiresInMinutes: 10 }, support),
+  'no account': (support?: string | null) => noAccountMessage({ to: 'a@example.test', signUpLink: 'https://gitvise.test/register' }, support),
 };
 
 describe.each(Object.entries(EMAILS))('the %s e-mail', (_, message) => {

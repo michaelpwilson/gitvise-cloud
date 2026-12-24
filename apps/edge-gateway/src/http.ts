@@ -17,19 +17,6 @@ export function emailValue(value: unknown): string {
   return value.trim().toLowerCase();
 }
 
-export const PASSWORD_MIN_CHARS = 12;
-export const PASSWORD_MAX_BYTES = 256;
-
-export function passwordValue(value: unknown): string {
-  if (typeof value !== 'string' || value.length < PASSWORD_MIN_CHARS || new TextEncoder().encode(value).length > PASSWORD_MAX_BYTES) {
-    throw new GalelightError(
-      'INVALID_REQUEST',
-      `password must be between ${PASSWORD_MIN_CHARS} characters and ${PASSWORD_MAX_BYTES} bytes`,
-    );
-  }
-  return value;
-}
-
 /** True for a D1 or SQLite uniqueness violation, which is how a concurrent duplicate registration shows up. */
 export function isUniqueViolation(error: unknown): boolean {
   return error instanceof Error && /UNIQUE constraint failed/i.test(error.message);

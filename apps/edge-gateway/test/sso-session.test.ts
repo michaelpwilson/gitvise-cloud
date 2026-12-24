@@ -5,12 +5,11 @@ import type { AppEnv } from '../src/app-env';
 import { sessionIdFromCookie } from '../src/auth/principal';
 import { startSession } from '../src/auth/session-issue';
 import type { GatewayEnv } from '../src/env';
-import { hashRecoveryToken } from '../src/routes/recovery';
 import { SSO_ALLOWED, SSO_REFUSED, type SsoRoute } from '../src/sso/restricted-routes';
 import { HELD_SQL } from '../src/sso/reach';
 import { removedFromChat, ssoEndedBefore } from '../src/realtime/access';
 import { httpEnv, TEST_SECRETS, testEnv } from './support/bindings';
-import { registerAccount, sessionCookie, TEST_PASSWORD, type Account } from './support/auth';
+import { registerAccount, sessionCookie, sessionFor, signInByCode, type Account } from './support/auth';
 
 /** A session made by single sign-on can sign in and work, and cannot make anything that outlives it. */
 
@@ -86,20 +85,9 @@ async function connected(): Promise<string> {
   return orgId;
 }
 
-async function signIn(email: string): Promise<string> {
-  const response = await app.request(
-    '/api/auth/login',
-    { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password: TEST_PASSWORD }) },
-    env,
-  );
-  expect(response.status).toBe(200);
-  return sessionCookie(response);
-}
-
-/** Signs in with a password, then marks that session as made by the organization's connection. */
+/** A second session, marked as made by the organization's connection. */
 async function ssoSession(of: GatewayEnv, userId: string, orgId: string): Promise<{ cookie: string; sessionId: string }> {
-  const { email } = (await one<{ email: string }>('SELECT email FROM users WHERE id = ?1', userId))!;
-  const cookie = await signIn(email);
+  const cookie = await sessionFor(of, userId);
   const sessionId = (await sessionIdFromCookie(of, cookie.slice('gv_session='.length)))!;
   await run(
     `INSERT INTO sso_sessions (session_id, organization_id, connection_id)
@@ -116,7 +104,7 @@ interface World {
   readonly sso: { cookie: string; sessionId: string };
 }
 
-/** A member of a connected organization, signed in by password (`account`) and by single sign-on (`sso`). */
+/** A member of a connected organization, signed in as usual (`account`) and by single sign-on (`sso`). */
 async function world(role = 'member'): Promise<World> {
   const account = await registerAccount(env);
   const orgId = await connected();
@@ -127,7 +115,7 @@ async function world(role = 'member'): Promise<World> {
 /** A path as listed, made concrete. */
 const concrete = (path: string) => path.replace('/**', '/x').replaceAll('{}', 'x');
 /** Decided here before apps/api's openapi.json lists them. */
-const COMING = ['DELETE /api/v1/organizations/{}/members/{}', 'POST /api/v1/platform/transferred-repositories/{}/repair', 'POST /api/v1/repositories/{}/pulls/{}/checks/start'];
+const COMING = ['DELETE /api/v1/auth/passkeys/{}', 'DELETE /api/v1/organizations/{}/members/{}', 'POST /api/v1/platform/transferred-repositories/{}/repair', 'POST /api/v1/repositories/{}/pulls/{}/checks/start'];
 const named = (route: { method: string; path: string }) => `${route.method} ${route.path}`;
 /** A repository write that carries a setting is judged by its body too. */
 const bodyFor = (path: string) => (path.endsWith('/visibility') ? { visibility: 'private' } : {});
@@ -135,7 +123,7 @@ const code = async (response: Response) => ((await response.json().catch(() => (
 
 describe('what a single sign-on session may not change', () => {
   it.each(SSO_REFUSED.filter((route) => route.method !== '*'))(
-    'refuses $method $path in an SSO session, and not in a password session',
+    'refuses $method $path in an SSO session, and not in an ordinary session',
     async ({ method, path }) => {
       const { account, sso } = await world();
       const refused = await send(sso, method, concrete(path));
@@ -313,7 +301,7 @@ describe('how long a single sign-on session lasts', () => {
     expect(await me(made.sso)).toBe(200);
   });
 
-  it('leaves a password session alone in all of those', async () => {
+  it('leaves an ordinary session alone in all of those', async () => {
     for (const change of Object.values(ENDS)) {
       const made = await world();
       await change(made);
@@ -386,29 +374,6 @@ describe('a single sign-on session made with startSession', () => {
   });
 });
 
-describe('account recovery', () => {
-  it('deletes jit identities, and no other, when it is redeemed', async () => {
-    const account = await registerAccount(env);
-    const [jit, self, removed] = [await organization(), await organization(), await organization()];
-    await identity(jit, account.userId, 'jit');
-    await identity(self, account.userId, 'self');
-    await identity(removed, account.userId, 'jit', Date.now());
-    const token = 'a'.repeat(43);
-    await run(
-      'INSERT INTO account_recovery_tokens (id, user_id, token_hash, expires_at, created_at) VALUES (?1, ?2, ?3, ?4, 1)',
-      `rcv-${hex()}`,
-      account.userId,
-      await hashRecoveryToken(token),
-      Date.now() + 60_000,
-    );
-    const response = await send({ cookie: '' }, 'POST', '/api/auth/recovery/redeem', { token, password: TEST_PASSWORD });
-    expect(response.status).toBe(200);
-    expect([await identities(jit, account.userId), await identities(self, account.userId), await identities(removed, account.userId)]).toEqual([
-      0, 1, 1,
-    ]);
-  });
-});
-
 describe('disconnecting your own single sign-on', () => {
   const link = (orgId: string) => `/api/sso/orgs/${orgId}/link`;
 
@@ -422,13 +387,19 @@ describe('disconnecting your own single sign-on', () => {
     expect((await send(account, 'DELETE', link(orgId))).status).toBe(404);
   });
 
-  it('refuses disconnect for an account with no password or passkey', async () => {
+  it('refuses disconnect for an account with no confirmed address and no passkey', async () => {
     const { orgId, account } = await world();
     await identity(orgId, account.userId, 'jit');
-    await run('UPDATE users SET password_hash = NULL WHERE id = ?1', account.userId);
+    await run('UPDATE users SET email_verified_at = NULL WHERE id = ?1', account.userId);
     expect((await send(account, 'DELETE', link(orgId))).status).toBe(409);
     expect(await identities(orgId, account.userId)).toBe(1);
     await run(`UPDATE users SET webauthn_credentials = '[{"id":"p"}]' WHERE id = ?1`, account.userId);
+    expect((await send(account, 'DELETE', link(orgId))).status).toBe(204);
+  });
+
+  it('lets an account with a confirmed address disconnect, since a code can always be sent to it', async () => {
+    const { orgId, account } = await world();
+    await identity(orgId, account.userId, 'jit');
     expect((await send(account, 'DELETE', link(orgId))).status).toBe(204);
   });
 
@@ -477,7 +448,8 @@ describe('what clearing a removal leaves behind', () => {
   async function removedThenCleared(linkedBy: 'jit' | 'self', signsIn: 'nothing' | 'password' | 'passkey' = 'nothing'): Promise<string> {
     const { orgId, account: owner } = await world('owner');
     const gone = await registerAccount(env);
-    if (signsIn !== 'password') await run('UPDATE users SET password_hash = NULL WHERE id = ?1', gone.userId);
+    // A password set before passwords went: its hash is still stored, and still says the account is theirs.
+    if (signsIn === 'password') await run("UPDATE users SET password_hash = 'old' WHERE id = ?1", gone.userId);
     if (signsIn === 'passkey') await run(`UPDATE users SET webauthn_credentials = '[{"id":"p"}]' WHERE id = ?1`, gone.userId);
     await identity(orgId, gone.userId, linkedBy, Date.now());
     expect((await send(owner, 'DELETE', `/api/sso/orgs/${orgId}/removed/${gone.userId}`)).status).toBe(204);
@@ -514,12 +486,12 @@ describe('a connection that is turned off, removed or moved', () => {
     expect([await logins(orgId), await marked(sso.sessionId)]).toEqual([0, 1]);
   });
 
-  it('prunes, at a password sign-in, finished sign-ins and marks whose session is gone', async () => {
+  it('prunes, at a sign-in with a code, finished sign-ins and marks whose session is gone', async () => {
     const { orgId, account, sso } = await owned();
     await login(orgId, Date.now() - 1);
     const gone = await ssoSession(env, account.userId, orgId);
     await run('DELETE FROM sessions WHERE id = ?1', gone.sessionId);
-    await signIn(account.email);
+    expect((await signInByCode(env, account.email)).status).toBe(200);
     expect([await logins(orgId), await marked(gone.sessionId), await marked(sso.sessionId)]).toEqual([1, 0, 1]);
   });
 });
@@ -719,7 +691,7 @@ describe('what a person has of their own, and the company provider', () => {
     const { status, message } = await refusal(made);
     expect(status).toBe(409);
     expect(message).toContain(word);
-    expect(message).toContain('password or passkey');
+    expect(message).toContain('passkey or a code by email');
     expect(message).toContain('remove or move');
   });
 

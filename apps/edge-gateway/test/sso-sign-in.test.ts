@@ -3,7 +3,7 @@ import { app } from '../src/app';
 import type { GatewayEnv } from '../src/env';
 import { decideSso, provenEmail, type SsoRefusal } from '../src/sso/decide';
 import { sealSecret } from '../src/sso/secret';
-import { TEST_PASSWORD, registerAccount, sessionCookie } from './support/auth';
+import { registerAccount, sessionCookie, sessionFor, signInByCode } from './support/auth';
 import { httpEnv, testEnv } from './support/bindings';
 import { fakeIdp, type FakeIdp } from './support/fake-idp';
 
@@ -456,14 +456,14 @@ describe('signing in', () => {
     await writesNothing(async () => refusedWith(await answer(t.orgId, begun, { sub: 's', email: `other@${t.domain}` })));
   });
 
-  it('tells a person with repositories of their own, when they connect, to keep using their password', async () => {
+  it('tells a person with repositories of their own, when they connect, to keep signing in as before', async () => {
     const t = await team();
     const account = await inTeam(t);
     await db().prepare("INSERT INTO repositories (id, owner_id, organization_id, name) VALUES (?1, ?2, ?3, 'mine')")
       .bind(crypto.randomUUID(), account.userId, account.orgId).run();
     const response = await link(t, account.cookie);
     expect(response.status).toBe(409);
-    expect(await response.text()).toContain('keep signing in with your password or passkey');
+    expect(await response.text()).toContain('keep signing in with your passkey or a code by email');
   });
 
   it('replaces an older identity of the same person when they connect again', async () => {
@@ -474,7 +474,7 @@ describe('signing in', () => {
     expect(await identityOf(t.orgId, account.userId)).toMatchObject({ subject: 'new' });
   });
 
-  it.each(['another shared membership', 'an outside repository grant'])('refuses %s, pointing to Forgot password', async (how) => {
+  it.each(['another shared membership', 'an outside repository grant'])('refuses %s, pointing to a code by email', async (how) => {
     const t = await team();
     const account = await connected(t, 'mine');
     const other = await team();
@@ -510,15 +510,11 @@ describe('signing in', () => {
       db().prepare('UPDATE sso_identities SET removed_at = 1 WHERE organization_id = ?1 AND user_id = ?2').bind(t.orgId, userId),
       db().prepare('DELETE FROM organization_members WHERE organization_id = ?1 AND user_id = ?2').bind(t.orgId, userId),
     ]);
-    const owner = await app.request(
-      '/api/auth/login',
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: t.ownerEmail, password: TEST_PASSWORD }) },
-      env,
-    );
+    const owner = await db().prepare('SELECT id FROM users WHERE email = ?1').bind(t.ownerEmail).first<{ id: string }>();
     // The owner's own session is their home organization: the settings route names the team.
     const cleared = await app.request(
       `/api/sso/orgs/${t.orgId}/removed/${userId}`,
-      { method: 'DELETE', headers: { 'content-type': 'application/json', cookie: sessionCookie(owner) } },
+      { method: 'DELETE', headers: { 'content-type': 'application/json', cookie: await sessionFor(env, owner?.id ?? '') } },
       env,
     );
     expect(cleared.status).toBe(204);
@@ -619,12 +615,12 @@ describe('signing in', () => {
     }
   });
 
-  it('lets an owner sign in with a password while the provider is unreachable', async () => {
+  it('lets an owner sign in with an emailed code while the provider is unreachable', async () => {
     const t = await team();
     vi.stubGlobal('fetch', (async () => {
       throw new Error('down');
     }) as typeof fetch);
-    const response = await post('/api/auth/login', { email: t.ownerEmail, password: TEST_PASSWORD });
+    const response = await signInByCode(env, t.ownerEmail);
     expect(response.status).toBe(200);
   });
 });
@@ -649,7 +645,7 @@ describe('an office behind one address', () => {
 
 describe('what an owner is warned of', () => {
   const WARNING =
-    'People whose account was created by single sign-on have no password. They use Forgot password on the sign-in page, then connect again.';
+    'People whose account was created by single sign-on sign in with a code by email, then connect again.';
   const settings = async (t: Team, method = 'GET', body?: unknown) => {
     const response = await app.request(
       `/api/sso/orgs/${t.orgId}${method === 'GET' ? '' : '/connection'}`,

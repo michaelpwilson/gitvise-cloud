@@ -69,10 +69,15 @@
 			"pattern": "gitvise.com/api/auth/onboarding/*",
 			"zone_name": "gitvise.com"
 		},
-		// Account recovery for hosted accounts: asking for the emailed link, and using it. Without this route the web
-		// Worker's own handler takes the path and asks apps/api, which refuses recovery on the hosted runtime.
+		// Passwords are gone: the gateway answers 410 here. Without this route the web Worker's own handler takes the
+		// path and asks apps/api.
 		{
 			"pattern": "gitvise.com/api/auth/recovery/*",
+			"zone_name": "gitvise.com"
+		},
+		// Sign-in with a code by email.
+		{
+			"pattern": "gitvise.com/api/auth/email/*",
 			"zone_name": "gitvise.com"
 		},
 		// Custom hostname for gitvise-web's GITSTRAND_API_URL. Worker-to-Worker fetches to the workers.dev URL do

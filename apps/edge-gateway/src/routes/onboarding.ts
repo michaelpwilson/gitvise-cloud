@@ -54,6 +54,27 @@ onboardingRoutes.post('/plan', requireSession, requireOwner, async (c) => {
   return c.json(toResponse(next));
 });
 
+/**
+ * "Not now" at the passkey step: an emailed code always signs the person in, so nobody is held there. Only the
+ * signed-in person's own account, and only one whose address is confirmed. Safe to repeat.
+ */
+onboardingRoutes.post('/passkey/skip', requireSession, async (c) => {
+  const { orgId, userId, sso } = c.get('principal');
+  await c.env.D1.prepare(
+    'UPDATE users SET passkey_required = 0, updated_at = ?2 WHERE id = ?1 AND passkey_required = 1 AND email_verified_at IS NOT NULL',
+  )
+    .bind(userId, Date.now())
+    .run();
+  const unconfirmed = await c.env.D1.prepare('SELECT 1 FROM users WHERE id = ?1 AND email_verified_at IS NULL').bind(userId).first();
+  if (unconfirmed !== null) {
+    return c.json({ error: { code: 'FORBIDDEN', message: 'confirm your email address first' } }, 403);
+  }
+  const row = await loadStatus(c.env.D1, userId, sso === undefined ? orgId : null);
+  if (row === null) throw new GalelightError('NOT_FOUND', 'no account for this session');
+  c.header('cache-control', 'no-store');
+  return c.json(toResponse(row));
+});
+
 async function loadStatus(db: D1Database, userId: string, orgId: string | null): Promise<StatusRow | null> {
   return db
     .prepare(

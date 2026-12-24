@@ -165,7 +165,7 @@ app.use('*', async (c, next) => {
   const elsewhere =
     chats.some((workspace) => workspace !== sso.orgId.toLowerCase()) && (await linkedByPerson(c.env.D1, userId, sso.orgId));
   if (!refused && !elsewhere && (publishes === undefined || !(await publishes(c.req.raw)))) return next();
-  return c.json({ error: { code: 'SSO_SESSION', message: 'Sign in with your password or passkey to change this.' } }, 403);
+  return c.json({ error: { code: 'SSO_SESSION', message: 'Sign in with your passkey or a code by email to change this.' } }, 403);
 });
 
 /**
@@ -569,6 +569,9 @@ app.all('/repo-preview/*', (c) => c.json({ error: { code: 'NOT_FOUND', message: 
 // that is not theirs. Sign-up here is /api/auth/signup, which confirms first.
 const API_SIGN_UP = /^\/+api\/+v1\/+auth\/+registration(?:\/|$)/i;
 
+/** Adding and removing a passkey, which apps/api answers. */
+const PASSKEY_MANAGEMENT = /^\/+api\/+v1\/+auth\/+passkeys(?:\/|$)/i;
+
 app.all('*', async (c) => {
   const incoming = new URL(c.req.url);
   if (neverForwarded(incoming.pathname) || matchesPath(API_SIGN_UP, incoming.pathname)) {
@@ -604,6 +607,11 @@ app.all('*', async (c) => {
     (await limitForwardedRequest(c, principal)) ??
     (startsGithubSignIn(incoming.pathname) ? await limitSignIn(c, 'github-start') : undefined);
   if (limited !== undefined) return limited;
+  // A passkey is a way into the account, so only a signed-in browser adds or removes one: no API key or access token.
+  const writes = !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method);
+  if (writes && matchesPath(PASSKEY_MANAGEMENT, incoming.pathname) && principal?.via !== 'session') {
+    return c.json({ error: { code: 'UNAUTHORIZED', message: 'this action needs a signed-in dashboard session' } }, 401);
+  }
   if (principal !== undefined) {
     const refusal = refuseCrossSiteWrite(c, principal);
     if (refusal !== undefined) return refusal;

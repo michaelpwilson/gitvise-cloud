@@ -3,7 +3,7 @@ import { syncStep1Frame } from '../src/collab/frames';
 import * as Y from 'yjs';
 import { app } from '../src/app';
 import { httpEnv, testEnv } from './support/bindings';
-import { TEST_PASSWORD, bearer, mintKey, registerAccount, sessionCookie, type Account } from './support/auth';
+import { bearer, mintKey, registerAccount, sessionCookie, signInByCode as login, type Account } from './support/auth';
 
 /** A removed member keeps nothing that names the organization they were removed from. */
 
@@ -24,18 +24,8 @@ async function teamMember(options: { keepsPersonal?: boolean } = {}): Promise<Ac
       ? [db().prepare('DELETE FROM organization_members WHERE organization_id = ?1').bind(account.orgId)]
       : []),
   ]);
-  const cookie = sessionCookie(await login(account.email));
+  const cookie = sessionCookie(await login(env, account.email));
   return { ...account, cookie, orgId: teamId, teamId, personalId: account.orgId };
-}
-
-function login(email: string): Promise<Response> {
-  return Promise.resolve(
-    app.request(
-      '/api/auth/login',
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password: TEST_PASSWORD }) },
-      env,
-    ),
-  );
 }
 
 const remove = (orgId: string, userId: string) =>
@@ -59,7 +49,7 @@ describe('a removed member', () => {
     await remove(person.teamId, person.userId);
     expect((await me({ cookie: person.cookie })).status).toBe(401);
 
-    const again = await login(person.email);
+    const again = await login(env, person.email);
     expect(again.status).toBe(200);
     const { orgId } = (await again.json()) as { orgId: string };
     expect([person.teamId, person.personalId]).not.toContain(orgId);
@@ -71,7 +61,7 @@ describe('a removed member', () => {
   it('signs in into their personal workspace', async () => {
     const person = await teamMember();
     await remove(person.teamId, person.userId);
-    const response = await login(person.email);
+    const response = await login(env, person.email);
     expect(await response.json()).toMatchObject({ orgId: person.personalId, role: 'owner' });
   });
 

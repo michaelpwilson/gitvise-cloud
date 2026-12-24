@@ -16,7 +16,7 @@ const CONTAINER_TIMEOUT_MS = 20_000;
 const MAX_BODY_BYTES = 16 * 1024;
 
 /**
- * Passkey and GitHub sign-in for hosted accounts. The session is this gateway's, as for email and password: the same
+ * Passkey and GitHub sign-in for hosted accounts. The session is this gateway's, as for an emailed code: the same
  * `sessions` row and the same `gv_session` cookie, set by `startSession`.
  *
  * The gateway cannot check a passkey or talk to GitHub itself. apps/api can, but on the hosted runtime it issues no
@@ -180,7 +180,7 @@ async function askContainer(
 }
 
 /**
- * The account a session may be started for: a person, in an organisation. The same row password sign-in reads.
+ * The account a session may be started for: a person, in an organisation. The same row an emailed code signs in.
  * Undefined for an id that is not text, names no one, names an agent account, or names an account with no organisation.
  */
 async function signInAccount(c: Context<AppEnv>, userId: unknown): Promise<SignInAccount | undefined> {

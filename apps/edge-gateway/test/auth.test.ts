@@ -4,7 +4,7 @@ import { sha256Hex, signToken } from '../src/crypto';
 import { SESSION_COOKIE } from '../src/auth/principal';
 import type { GatewayEnv } from '../src/env';
 import { httpEnv, testEnv, TEST_SECRETS, uniqueId } from './support/bindings';
-import { addMember, bearer, mintKey, registerAccount, TEST_PASSWORD, type Account } from './support/auth';
+import { addMember, bearer, mintKey, registerAccount, type Account } from './support/auth';
 import { recordGrant } from '../src/billing/ledger';
 
 const env: GatewayEnv = httpEnv();
@@ -99,7 +99,7 @@ describe('sign-up, sign-in, and sessions', () => {
     const email = `${crypto.randomUUID()}@example.test`;
     const response = await app.request(
       '/api/auth/register',
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password: TEST_PASSWORD }) },
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email, password: 'anything' }) },
       env,
     );
     expect(response.status).toBe(410);
@@ -113,43 +113,11 @@ describe('sign-up, sign-in, and sessions', () => {
     const account = await registerAccount(env);
     const taken = await app.request(
       '/api/auth/register',
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: account.email, password: TEST_PASSWORD }) },
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: account.email, password: 'anything' }) },
       env,
     );
     expect(taken.status).toBe(410);
     expect(await taken.json()).toEqual(gone);
-  });
-
-  it('an account whose email was never confirmed cannot sign in with its password, and is answered as a wrong password is', async () => {
-    const account = await registerAccount(env);
-    await testEnv.D1.prepare('UPDATE users SET email_verified_at = NULL WHERE id = ?1').bind(account.userId).run();
-    const post = (body: unknown) =>
-      app.request('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, env);
-
-    const unconfirmed = await post({ email: account.email, password: TEST_PASSWORD });
-    const unknown = await post({ email: `nobody-${crypto.randomUUID()}@example.test`, password: TEST_PASSWORD });
-    expect(unconfirmed.status).toBe(401);
-    expect(unconfirmed.headers.get('set-cookie')).toBeNull();
-    expect(await unconfirmed.json()).toEqual(await unknown.json());
-
-    await testEnv.D1.prepare('UPDATE users SET email_verified_at = ?1 WHERE id = ?2').bind(Date.now(), account.userId).run();
-    expect((await post({ email: account.email, password: TEST_PASSWORD })).status).toBe(200);
-  });
-
-  it('login accepts the right password and refuses a wrong one or an unknown email with the same response', async () => {
-    const account = await registerAccount(env);
-    const post = (body: unknown) =>
-      app.request('/api/auth/login', { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify(body) }, env);
-
-    const good = await post({ email: account.email, password: TEST_PASSWORD });
-    expect(good.status).toBe(200);
-    expect(good.headers.get('set-cookie')).toContain('HttpOnly');
-
-    const wrong = await post({ email: account.email, password: 'definitely the wrong password' });
-    const unknown = await post({ email: `nobody-${crypto.randomUUID()}@example.test`, password: TEST_PASSWORD });
-    expect(wrong.status).toBe(401);
-    expect(unknown.status).toBe(401);
-    expect(await wrong.json()).toEqual(await unknown.json());
   });
 
   it('a session cookie is accepted, and a forged, expired, or wrongly-signed one is not', async () => {
@@ -179,8 +147,8 @@ describe('sign-up, sign-in, and sessions', () => {
     const account = await registerAccount(env);
     const unconfigured = httpEnv({ SESSION_SECRET: undefined });
     const signIn = await app.request(
-      '/api/auth/login',
-      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: account.email, password: TEST_PASSWORD }) },
+      '/api/auth/email/start',
+      { method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ email: account.email }) },
       unconfigured,
     );
     expect(signIn.status).toBe(503);

@@ -88,7 +88,7 @@ const shared: MiddlewareHandler<AppEnv> = async (c, next) => {
 };
 
 const NO_PASSWORD_WARNING =
-  'People whose account was created by single sign-on have no password. They use Forgot password on the sign-in page, then connect again.';
+  'People whose account was created by single sign-on sign in with a code by email, then connect again.';
 
 /** Whether single sign-on has made an account here that still signs in only that way. */
 async function madeAccounts(db: D1Database, orgId: string): Promise<boolean> {
@@ -459,11 +459,11 @@ ssoSettingsRoutes.post('/orgs/:orgId/link', member, shared, requireTeam, async (
   if (held !== undefined) {
     throw new GalelightError(
       'CONFLICT',
-      `You have ${held}, which your company\u2019s identity provider must not reach, so keep signing in with your password or passkey, or remove or move these things first.`,
+      `You have ${held}, which your company\u2019s identity provider must not reach, so keep signing in with your passkey or a code by email, or remove or move these things first.`,
     );
   }
   if (await inOtherSharedOrg(db, userId, orgId)) {
-    throw new GalelightError('CONFLICT', 'You also have access outside this organization, so keep signing in with your password or passkey.');
+    throw new GalelightError('CONFLICT', 'You also have access outside this organization, so keep signing in with your passkey or a code by email.');
   }
   const sessionId = await sessionIdFromCookie(c.env, getCookie(c, SESSION_COOKIE));
   if (sessionId === undefined) throw new GalelightError('CONFLICT', 'sign in again, then connect single sign-on');
@@ -476,8 +476,8 @@ ssoSettingsRoutes.post('/orgs/:orgId/link', member, shared, requireTeam, async (
 });
 
 /**
- * Disconnects the caller's own single sign-on, and ends the sessions it made for them. Only with a password or a
- * passkey on the account, so nobody is left with no way in. A removal by an owner is not a link and stays.
+ * Disconnects the caller's own single sign-on, and ends the sessions it made for them. Only with a confirmed email
+ * address, which a code can always be sent to, or a passkey, so nobody is left with no way in. A removal by an owner is not a link and stays.
  *
  * No membership is asked for: it touches only the caller's own rows, and a person who has left the organization must
  * still be able to take its provider off their account.
@@ -487,11 +487,11 @@ ssoSettingsRoutes.delete('/orgs/:orgId/link', async (c) => {
   const { userId } = c.get('principal');
   const db = c.env.D1;
   const other = await db
-    .prepare('SELECT 1 FROM users WHERE id = ?1 AND (password_hash IS NOT NULL OR json_array_length(webauthn_credentials) > 0)')
+    .prepare('SELECT 1 FROM users WHERE id = ?1 AND (email_verified_at IS NOT NULL OR json_array_length(webauthn_credentials) > 0)')
     .bind(userId)
     .first();
   if (other === null) {
-    throw new GalelightError('CONFLICT', 'set a password or add a passkey first, or you could not sign in again');
+    throw new GalelightError('CONFLICT', 'add a passkey first, or you could not sign in again');
   }
   const [, removed] = await db.batch([
     owedAudit(
@@ -530,7 +530,7 @@ ssoSettingsRoutes.delete('/orgs/:orgId/removed/:userId', member, shared, require
       userId,
       person,
     ),
-    // Only an account single sign-on made gets its identity back: it has no password, so this is how it is let back in.
+    // Only an account single sign-on made gets its identity back: this is how it is let back in.
     // A connection the person made themselves goes, or apps/api would keep them from joining anyone else; they connect
     // again from their own session. So does anyone who has since set a password or a passkey: the account is theirs now,
     // and nothing is to tie it back to the provider. An identity from a provider that is no longer saved goes too.
