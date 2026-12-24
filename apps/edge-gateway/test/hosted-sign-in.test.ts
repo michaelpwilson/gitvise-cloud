@@ -221,6 +221,35 @@ describe('GitHub sign-in on the hosted gateway', () => {
     const response = await post('/api/auth/github/exchange', EXCHANGE, env);
     expect(response.status).toBe(401);
     expect(response.headers.get('set-cookie')).toBeNull();
+    expect(await response.json()).toEqual({ ...REFUSED, reason: 'unconfirmed' });
+  });
+
+  const REFUSED = {
+    error: { code: 'INVALID_CREDENTIALS', message: 'GitHub sign-in did not finish. Try again, or sign in another way.' },
+    detail: 'GitHub sign-in did not finish. Try again, or sign in another way.',
+  };
+  const exchangeAgainst = (reply: ReturnType<typeof json>) => post('/api/auth/github/exchange', EXCHANGE, httpEnv({ GitViseApiContainer: container([], reply) }));
+
+  it.each(['expired', 'no_account', 'no_email', 'unreachable'])('passes on the reason %s and nothing else apps/api said', async (reason) => {
+    const response = await exchangeAgainst(
+      json(401, { reason, message: 'No account uses ada@example.test', email: 'ada@example.test', userId: 'usr-x', detail: 'ada@example.test' }),
+    );
+    expect(response.status).toBe(401);
+    expect(response.headers.get('set-cookie')).toBeNull();
+    expect(await response.json()).toEqual({ ...REFUSED, reason });
+  });
+
+  it.each(['cancelled', 'unconfirmed', 'ada@example.test', 'EXPIRED', 7, ['expired'], undefined])(
+    'leaves out the reason %s from apps/api',
+    async (reason) => {
+      expect(await (await exchangeAgainst(json(401, { reason }))).json()).toEqual(REFUSED);
+    },
+  );
+
+  it('gives no reason for an account id that opens no account', async () => {
+    const response = await exchangeAgainst(json(200, { userId: 'usr-nobody', callbackUrl: '/' }));
+    expect(response.status).toBe(401);
+    expect(await response.json()).toEqual(REFUSED);
   });
 
   it('refuses with 401 and no cookie when apps/api refuses the exchange, and 503 when GitHub is not configured', async () => {

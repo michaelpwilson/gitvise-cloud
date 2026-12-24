@@ -77,12 +77,15 @@ hostedSignInRoutes.post('/github/exchange', async (c) => {
   const reply = await askContainer(c, GITHUB_EXCHANGE_PATH, { code, state });
   if (reply instanceof Response) return reply;
   if (reply.status === 503) return refuse(c, 503, 'UNCONFIGURED', 'GitHub sign-in is not configured on this server.');
-  if (reply.status !== 200) return refuse(c, 401, 'INVALID_CREDENTIALS', GITHUB_REFUSED);
+  if (reply.status !== 200) {
+    return refuse(c, 401, 'INVALID_CREDENTIALS', GITHUB_REFUSED, API_REASONS.find((reason) => reason === reply.body['reason']));
+  }
 
   const user = await signInAccount(c, reply.body['userId']);
+  if (user === undefined) return refuse(c, 401, 'INVALID_CREDENTIALS', GITHUB_REFUSED);
   // GitHub vouches for the email, not for who made the Galelight account. An account whose own email was never
   // confirmed could have been made by anyone who typed that address, so GitHub's word does not open it.
-  if (user === undefined || user.email_verified_at === null) return refuse(c, 401, 'INVALID_CREDENTIALS', GITHUB_REFUSED);
+  if (user.email_verified_at === null) return refuse(c, 401, 'INVALID_CREDENTIALS', GITHUB_REFUSED, 'unconfirmed');
 
   await startSession(c, secret, { userId: user.id, ...(await homeOrg(c.env.D1, user)) });
   c.header('cache-control', 'no-store');
@@ -91,6 +94,10 @@ hostedSignInRoutes.post('/github/exchange', async (c) => {
 
 const PASSKEY_REFUSED = 'That passkey was not accepted. Try again, or sign in another way.';
 const GITHUB_REFUSED = 'GitHub sign-in did not finish. Try again, or sign in another way.';
+
+/** Why apps/api may say it refused a GitHub sign-in. Anything else it says stays here. */
+const API_REASONS = ['expired', 'no_account', 'no_email', 'unreachable'] as const;
+type GithubReason = (typeof API_REASONS)[number] | 'unconfirmed';
 
 type Refusal = 400 | 401 | 415 | 502 | 503;
 
@@ -203,8 +210,11 @@ function withTimeout<T>(work: Promise<T>, ms: number): Promise<T> {
   return Promise.race([work, expired]).finally(() => clearTimeout(timer));
 }
 
-/** A refusal in the gateway's shape, with the `detail` field the web app's auth pages read their message from. */
-function refuse(c: Context<AppEnv>, status: Refusal, code: string, message: string): Response {
+/**
+ * A refusal in the gateway's shape, with the `detail` field the web app's auth pages read their message from. `reason`
+ * is what the sign-in page picks its sentence by: one of a fixed list, never an address or other text.
+ */
+function refuse(c: Context<AppEnv>, status: Refusal, code: string, message: string, reason?: GithubReason): Response {
   c.header('cache-control', 'no-store');
-  return c.json({ error: { code, message }, detail: message }, status);
+  return c.json({ error: { code, message }, detail: message, ...(reason === undefined ? {} : { reason }) }, status);
 }
