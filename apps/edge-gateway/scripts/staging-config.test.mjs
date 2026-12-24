@@ -194,3 +194,9 @@ test('the API container runs next to the database, in production and staging', (
     assert.deepEqual(api.constraints, { regions: ['WEUR'] });
   }
 });
+
+test('the physical delete of stored files is off in the config file and on staging, whatever production holds', () => {
+  assert.equal(production.vars.STORED_OBJECT_DELETE, 'off');
+  const on = { ...production, vars: { ...production.vars, STORED_OBJECT_DELETE: 'on' } };
+  assert.equal(stagingConfigOf(on, resources).vars.STORED_OBJECT_DELETE, 'off');
+});
