@@ -50,7 +50,7 @@ describe('the storage calls before Usage Credits are live', () => {
   it('asks apps/api for nothing and charges nothing, whatever the enforcement switch says', async () => {
     const walletId = await stored('2031-01-15', 100 * GB);
     const { calls, env } = api(sampled);
-    for (const enforced of ['true', 'false']) await billStorage(env(enforced), at('2031-02-01T00:15:00Z'));
+    for (const enforced of ['true', 'false']) await billStorage(env(enforced), at('2031-02-01T00:15:00Z'), false);
     expect(calls).toEqual([]);
     expect(await money(walletId)).toEqual({ balance: 10_000_000, rows: [] });
   });
