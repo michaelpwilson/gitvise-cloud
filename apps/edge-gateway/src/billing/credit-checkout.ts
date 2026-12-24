@@ -61,6 +61,12 @@ function sessionOf(object: StripeObject): CheckoutStarted {
   return { sessionId, url };
 }
 
+/**
+ * Prices are US dollars with no surcharge. Stripe's Adaptive Pricing would offer the customer's own currency at its
+ * own rate, so each Checkout Session turns it off.
+ */
+const US_DOLLARS_ONLY: Params[number] = ['adaptive_pricing[enabled]', 'false'];
+
 /** `returnOrg` is set when the payment is not for the payer's own organization, so they return to its billing page. */
 function returnUrls(stripe: ReadyStripe, outcome: string, returnOrg: string | undefined): Params {
   const base = stripe.returnUrl.replace(/\/+$/, '');
@@ -108,6 +114,7 @@ export async function startTopUp(input: TopUpInput): Promise<CheckoutStarted & {
   const customer = await stripeCustomerOf(input.db, input.orgId);
   const params: Params = [
     ['mode', 'payment'],
+    US_DOLLARS_ONLY,
     ...returnUrls(input.stripe, 'topup', input.returnOrg),
     ['client_reference_id', orderId],
     ['line_items[0][quantity]', '1'],
@@ -230,6 +237,7 @@ export async function startTeamCheckout(input: TeamCheckoutInput): Promise<Check
         ];
   const params: Params = [
     ['mode', 'subscription'],
+    US_DOLLARS_ONLY,
     ...returnUrls(input.stripe, 'team', input.returnOrg),
     ['client_reference_id', input.orgId],
     ['expires_at', String(expiresAt)],

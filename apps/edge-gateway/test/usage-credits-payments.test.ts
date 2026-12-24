@@ -147,6 +147,8 @@ describe('Usage Credits top-ups', () => {
     expect(call.params.get('line_items[0][price_data][currency]')).toBe('usd');
     expect(call.params.get('line_items[0][price_data][unit_amount]')).toBe('2000');
     expect(call.params.get('line_items[0][price_data][product_data][name]')).toBe('Galelight Usage Credits');
+    // Dollars only: Stripe must not offer the customer’s own currency at its own rate.
+    expect(call.params.get('adaptive_pricing[enabled]')).toBe('false');
     expect(call.params.get('line_items[0][quantity]')).toBe('1');
     expect([...call.params.keys()].filter((key) => key.startsWith('line_items[1]'))).toEqual([]);
     expect(call.params.get('client_reference_id')).toBe(started.orderId);
@@ -329,6 +331,7 @@ describe('Teams', () => {
     expect(call.params.get('line_items[0][price_data][unit_amount]')).toBe('1500');
     expect(call.params.get('line_items[0][price_data][currency]')).toBe('usd');
     expect(call.params.get('line_items[0][price_data][recurring][interval]')).toBe('month');
+    expect(call.params.get('adaptive_pricing[enabled]')).toBe('false');
     expect(call.params.get('subscription_data[metadata][orgId]')).toBe(owner.orgId);
     expect(call.params.get('subscription_data[metadata][kind]')).toBe('team');
     // A seat count is checked before Stripe is asked.
