@@ -117,6 +117,8 @@ recoveryRoutes.post('/redeem', async (c) => {
   // The old sessions end, and the password changes, before the new session exists. A failure here leaves nobody
   // signed in on a stale credential, and the spent link cannot be replayed.
   await c.env.D1.batch([
+    // First, while the address still reads as unconfirmed.
+    ...dropWhatCameBeforeConfirmation(c.env.D1, user.id, now),
     // The link was read in the account's inbox, so it also confirms the address, if nothing had yet.
     c.env.D1.prepare(
       'UPDATE users SET password_hash = ?1, updated_at = ?2, email_verified_at = COALESCE(email_verified_at, ?2) WHERE id = ?3',
@@ -132,6 +134,28 @@ recoveryRoutes.post('/redeem', async (c) => {
   c.header('cache-control', 'no-store');
   return c.json({ orgId: home.orgId, userId: user.id, role: home.role });
 });
+
+/**
+ * Anyone can make an account for an address that is not theirs. The first link read in that address's inbox confirms
+ * it, and nothing made before may open the account or act for it afterwards: passkeys, keys, tokens, SSH keys,
+ * webhooks and single sign-on links go. Each statement does nothing for an address already confirmed. Sessions are
+ * ended for every reset, and a mark of a removal by a provider stays.
+ */
+function dropWhatCameBeforeConfirmation(db: D1Database, userId: string, now: number): D1PreparedStatement[] {
+  const unconfirmed = 'EXISTS (SELECT 1 FROM users WHERE id = ?1 AND email_verified_at IS NULL)';
+  return [
+    db.prepare(`UPDATE api_keys SET revoked_at = unixepoch() WHERE user_id = ?1 AND revoked_at IS NULL AND ${unconfirmed}`).bind(userId),
+    db
+      .prepare(`UPDATE personal_access_tokens SET revoked_at = ?2 WHERE user_id = ?1 AND revoked_at IS NULL AND ${unconfirmed}`)
+      .bind(userId, now),
+    db.prepare(`DELETE FROM ssh_keys WHERE user_id = ?1 AND ${unconfirmed}`).bind(userId),
+    db.prepare(`DELETE FROM user_webhooks WHERE user_id = ?1 AND ${unconfirmed}`).bind(userId),
+    db.prepare(`DELETE FROM sso_identities WHERE user_id = ?1 AND removed_at IS NULL AND ${unconfirmed}`).bind(userId),
+    db
+      .prepare("UPDATE users SET webauthn_credentials = '[]', public_key = NULL WHERE id = ?1 AND email_verified_at IS NULL")
+      .bind(userId),
+  ];
+}
 
 /** Looks the address up, and for an account, voids its earlier links, stores the new one and emails it. */
 async function deliver(

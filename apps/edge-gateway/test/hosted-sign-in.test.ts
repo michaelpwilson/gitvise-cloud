@@ -284,3 +284,18 @@ describe('GitHub sign-in on the hosted gateway', () => {
     expect(lines.join('\n')).not.toContain(EXCHANGE.state);
   });
 });
+
+// apps/api's own passkey sign-up makes an account before anything confirms the address. The hosted product signs
+// people up through /api/auth/signup, so this gateway does not forward it.
+describe('the unconfirmed sign-up of apps/api', () => {
+  it.each(['/api/v1/auth/registration/options', '/api/v1/auth/registration/verify', '//api/v1//auth/registration/verify', '/API/v1/auth/Registration/options', '/api/v1/auth/registr%61tion/verify'])(
+    'is not forwarded: %s',
+    async (path) => {
+      const seen: Seen[] = [];
+      const env = httpEnv({ GitViseApiContainer: container(seen, json(200, {})) });
+      const response = await post(path, { username: 'ada', email: 'ada@example.test' }, env);
+      expect(response.status).toBeGreaterThanOrEqual(400);
+      expect(seen).toHaveLength(0);
+    },
+  );
+});

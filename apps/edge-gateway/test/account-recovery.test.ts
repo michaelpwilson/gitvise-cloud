@@ -434,3 +434,67 @@ describe('account recovery: using a link', () => {
     expect(forwarded).toEqual([]);
   });
 });
+
+// Anyone can make an account for an address that is not theirs. The first reset that confirms the address is the
+// owner of the mail arriving, so nothing made before it may still open the account.
+describe('account recovery: the first time an address is confirmed', () => {
+  /** An account with one of everything that signs in or acts for it, and a second session. */
+  async function withCredentials(confirmed: boolean) {
+    const mailer = new RecordingMailer();
+    const env = recoveryEnv(mailer);
+    const account = await registerAccount(env);
+    const { key } = await mintKey(env, account);
+    const db = testEnv.D1;
+    await db.batch([
+      db.prepare("UPDATE users SET webauthn_credentials = '[{\"id\":\"cred\"}]', public_key = 'pk', email_verified_at = ?2 WHERE id = ?1").bind(account.userId, confirmed ? 1 : null),
+      db.prepare("INSERT INTO personal_access_tokens (id, user_id, name, token_prefix, token_hash) VALUES (?1, ?2, 'n', 'p', ?1)").bind(uniqueId('pat'), account.userId),
+      db.prepare("INSERT INTO ssh_keys (id, user_id, title, algorithm, public_key, fingerprint) VALUES (?1, ?2, 't', 'ssh-ed25519', 'k', ?1)").bind(uniqueId('ssh'), account.userId),
+      db.prepare("INSERT INTO user_webhooks (id, user_id, url, events) VALUES (?1, ?2, 'https://example.test/h', '[]')").bind(uniqueId('hook'), account.userId),
+      db.prepare("INSERT INTO sso_identities (organization_id, issuer, subject, user_id, linked_by, created_at) VALUES (?1, 'https://idp.example.test', ?2, ?2, 'self', 1)").bind(account.orgId, account.userId),
+    ]);
+    const counts = () =>
+      db
+        .prepare(
+          `SELECT (SELECT count(*) FROM api_keys WHERE user_id = ?1 AND revoked_at IS NULL) AS apiKeys,
+                  (SELECT count(*) FROM personal_access_tokens WHERE user_id = ?1 AND revoked_at IS NULL) AS tokens,
+                  (SELECT count(*) FROM ssh_keys WHERE user_id = ?1) AS sshKeys,
+                  (SELECT count(*) FROM user_webhooks WHERE user_id = ?1) AS webhooks,
+                  (SELECT count(*) FROM sso_identities WHERE user_id = ?1) AS ssoLinks,
+                  (SELECT json_array_length(webauthn_credentials) FROM users WHERE id = ?1) AS passkeys,
+                  (SELECT count(public_key) FROM users WHERE id = ?1) AS publicKeys`,
+        )
+        .bind(account.userId)
+        .first();
+    const reset = async () => {
+      expect((await requestLink(env, account.email)).status).toBe(202);
+      const response = await redeem(env, { token: mailer.lastToken(), password: NEW_PASSWORD });
+      expect(response.status).toBe(200);
+      return response;
+    };
+    const withKey = async () => (await app.fetch(new Request(`${APP_URL}/api/auth/me`, { headers: { authorization: `Bearer ${key}` } }), env)).status;
+    return { env, account, counts, reset, withKey };
+  }
+
+  const ALL = { apiKeys: 1, tokens: 1, sshKeys: 1, webhooks: 1, ssoLinks: 1, passkeys: 1, publicKeys: 1 };
+
+  it('removes every passkey, key, token, link and session made before it', async () => {
+    const { env, account, counts, reset, withKey } = await withCredentials(false);
+    expect(await counts()).toEqual(ALL);
+
+    const response = await reset();
+
+    expect(await counts()).toEqual({ apiKeys: 0, tokens: 0, sshKeys: 0, webhooks: 0, ssoLinks: 0, passkeys: 0, publicKeys: 0 });
+    expect(await withKey()).toBe(401);
+    expect(await whoAmI(env, account.cookie)).toBe(401);
+    // The person who reset is signed in.
+    expect(await whoAmI(env, sessionCookie(response))).toBe(200);
+  });
+
+  it('keeps them for an address that was already confirmed, and only ends the old sessions', async () => {
+    const { env, account, counts, reset, withKey } = await withCredentials(true);
+    await reset();
+    expect(await counts()).toEqual(ALL);
+    expect(await withKey()).toBe(200);
+    expect(await whoAmI(env, account.cookie)).toBe(401);
+  });
+});

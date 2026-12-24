@@ -531,9 +531,14 @@ const INTERNAL_HEADER_PREFIX = 'x-gitvise-internal-';
  * decoded. A path that does not decode is refused, because the gateway cannot tell what apps/api would make of it.
  */
 function neverForwarded(pathname: string): boolean {
-  if (NEVER_FORWARDED.test(pathname)) return true;
+  return matchesPath(NEVER_FORWARDED, pathname);
+}
+
+/** The path as sent or decoded. One that cannot be decoded counts as a match. */
+function matchesPath(pattern: RegExp, pathname: string): boolean {
+  if (pattern.test(pathname)) return true;
   try {
-    return NEVER_FORWARDED.test(decodeURIComponent(pathname));
+    return pattern.test(decodeURIComponent(pathname));
   } catch {
     return true;
   }
@@ -560,9 +565,13 @@ function startsGithubSignIn(pathname: string): boolean {
 app.all('/pr-preview/*', (c) => c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404));
 app.all('/repo-preview/*', (c) => c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404));
 
+// apps/api's own passkey sign-up makes an account before anything confirms the address, so anyone could take one
+// that is not theirs. Sign-up here is /api/auth/signup, which confirms first.
+const API_SIGN_UP = /^\/+api\/+v1\/+auth\/+registration(?:\/|$)/i;
+
 app.all('*', async (c) => {
   const incoming = new URL(c.req.url);
-  if (neverForwarded(incoming.pathname)) {
+  if (neverForwarded(incoming.pathname) || matchesPath(API_SIGN_UP, incoming.pathname)) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404);
   }
   if (c.env.GitViseApiContainer === undefined) return unconfigured(c, 'the apps/api container is not bound');
