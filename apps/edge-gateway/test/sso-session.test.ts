@@ -1,3 +1,4 @@
+import { runInDurableObject } from 'cloudflare:test';
 import { Hono } from 'hono';
 import { describe, expect, it } from 'vitest';
 import { app } from '../src/app';
@@ -7,6 +8,7 @@ import { startSession } from '../src/auth/session-issue';
 import type { GatewayEnv } from '../src/env';
 import { SSO_ALLOWED, SSO_REFUSED, type SsoRoute } from '../src/sso/restricted-routes';
 import { HELD_SQL } from '../src/sso/reach';
+import { syncStep1Frame } from '../src/collab/frames';
 import { removedFromChat, ssoEndedBefore } from '../src/realtime/access';
 import { httpEnv, TEST_SECRETS, testEnv } from './support/bindings';
 import { registerAccount, sessionCookie, sessionFor, signInByCode, type Account } from './support/auth';
@@ -809,6 +811,39 @@ describe('the open sockets of single sign-on sessions that are ended', () => {
     expect(kept.frames).toEqual(['line']);
     if (how === 'delete') expect(notices.closed).toBe(4000);
     expect(theirs.closed).toBeUndefined();
+  });
+
+  it('include a file opened with a ticket, at the next check after the session ends', async () => {
+    const owner = await world('owner');
+    const person = await registerAccount(env);
+    const bystander = await registerAccount(env);
+    await addTo(owner.orgId, person.userId);
+    await addTo(owner.orgId, bystander.userId);
+    await ssoSession(env, person.userId, owner.orgId);
+    const repoId = await repository(owner.account.userId, owner.orgId);
+    const room = testEnv.COLLAB_DOCUMENTS.getByName(`${repoId}/src/${crypto.randomUUID()}.ts`);
+    const open = async (userId: string) => {
+      const response = await room.fetch('https://collab-document.internal/socket', {
+        headers: { Upgrade: 'websocket', 'x-collab-repo': repoId, 'x-collab-user': userId, 'x-collab-handle': userId, 'x-collab-write': '1' },
+      });
+      return { socket: response.webSocket!, seen: watch(response) };
+    };
+    const [ended, kept] = [await open(person.userId), await open(bystander.userId)];
+    const hello = () => ended.socket.send(syncStep1Frame(new Uint8Array([0])));
+    hello();
+    await settle();
+    expect(ended.seen.closed).toBeUndefined();
+
+    await run('UPDATE sessions SET revoked_at = unixepoch() WHERE id IN (SELECT session_id FROM sso_sessions WHERE organization_id = ?1)', owner.orgId);
+    // As if the 30 seconds between two checks had passed.
+    await runInDurableObject(room, (instance) => {
+      (instance as unknown as { checkedAt: number }).checkedAt = 0;
+    });
+    hello();
+    await settle();
+
+    expect(ended.seen.closed).toBe(4000);
+    expect(kept.seen.closed).toBeUndefined();
   });
 
   it('are named for the chat and the repository of that organization only', async () => {

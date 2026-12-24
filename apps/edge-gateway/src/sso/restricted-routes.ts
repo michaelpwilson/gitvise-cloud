@@ -35,6 +35,8 @@ export const SSO_ALLOWED: readonly SsoRoute[] = [
     `POST ${REPO}/pushes`,
     `POST ${REPO}/refactors`,
     'POST /api/repositories/{}/search-index/rebuild',
+    // A ticket of 60 seconds. CollabDocumentDO closes the socket it opens within 30 seconds of the session ending.
+    'POST /api/repositories/{}/collaboration-ticket',
   ),
   ...because(
     'a repository and its own details; the body may not make one public',
@@ -152,6 +154,11 @@ export const SSO_ALLOWED: readonly SsoRoute[] = [
     `POST ${REPO}/projects/{}/releases/{}/build`,
     // Starts the run a push to the branch starts.
     `POST ${REPO}/pulls/{}/checks/start`,
+    // Needs write access, and holds for the current head only.
+    `POST ${REPO}/pulls/{}/preview/approve`,
+    // The one thing here that can outlast the session: the link it answers reads the preview for up to thirty minutes
+    // (VIEWER_LINK_TTL_SECONDS), even if the session ends in the meantime.
+    `POST ${REPO}/pulls/{}/preview/viewer-link`,
     `POST ${REPO}/swarm/flows`,
     `POST ${REPO}/swarm/tasks`,
     'POST /api/projects/{}/autopilot/start',
@@ -173,6 +180,8 @@ export const SSO_ALLOWED: readonly SsoRoute[] = [
     'POST /api/chat/title',
     'POST /api/chat/verify-build',
     'PATCH /api/chats/{}',
+    'PATCH /api/chats/{}/pin',
+    'POST /api/chats/{}/dispatches',
     'DELETE /api/chats/{}',
     'POST /api/chats/{}/attachments',
     'DELETE /api/chats/{}/attachments/{}',
@@ -334,6 +343,8 @@ export const SSO_REFUSED: readonly SsoRoute[] = [
     `PUT ${REPO}/secrets/{}`,
     `DELETE ${REPO}/secrets/{}`,
     'PUT /api/v1/organizations/{}/inference-policy',
+    'PUT /api/v1/organizations/{}/provider-keys/{}',
+    'DELETE /api/v1/organizations/{}/provider-keys/{}',
   ),
   ...because(
     'spends or manages money',
