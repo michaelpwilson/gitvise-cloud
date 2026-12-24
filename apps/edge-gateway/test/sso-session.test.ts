@@ -151,7 +151,7 @@ describe('what a single sign-on session may not change', () => {
     ['DELETE', '/api/v1/repositories/r1/branches'],
     ['PUT', '/api/v1/repositories/r1/issues'],
     ['POST', '/o/r.git/git-receive-pack'],
-    ['PATCH', '/v1/realtime/rooms/a/b'],
+    ['PATCH', '/v1/memory/records'],
     ['POST', '/api/v1/repositories/r1%2Faccess/issues'],
   ])('refuses %s %s, which is on neither list or not as written', async (method, path) => {
     const { sso } = await world();

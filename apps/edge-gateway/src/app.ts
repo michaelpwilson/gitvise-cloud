@@ -2,13 +2,10 @@ import { recordStoredFile } from './deletion/stored-objects';
 import { Hono, type Context } from 'hono';
 import {
   GalelightError,
-  type AgentCursorPresence,
   type BlobEncoding,
   type BlobKind,
   type GalelightErrorCode,
-  type RealtimeEvent,
   BLOB_KINDS,
-  type RealtimeRoomRef,
   type SandboxExecRequest,
   type SandboxLeaseRequest,
   TRACE_ID_HEADER,
@@ -16,7 +13,7 @@ import {
   type VectorRecord,
   type VectorRecordKind,
 } from '@galelight/core';
-import { toBase64, SandboxBusyError } from '@galelight/adapter-cloudflare';
+import { SandboxBusyError } from '@galelight/adapter-cloudflare';
 import type { AppEnv } from './app-env';
 import { gatewayTimerFor, withGatewayTiming } from './telemetry';
 import { createEdgeServices, CommitSnapshotConflict } from './composition';
@@ -151,6 +148,11 @@ app.onError((error, c) => {
 
 app.notFound((c) => c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404));
 
+// The public realtime rooms are closed. They kept whatever was posted to them for good, under names only the caller
+// knew, so nothing could ever remove it with an account; the app edits together through CollabDocumentDO instead. Held
+// before every other handler, so no request reaches a room, whoever sends it.
+app.all('/v1/realtime/rooms/*', (c) => c.json({ error: { code: 'GONE', message: 'realtime rooms are no longer offered' } }, 410));
+
 // A session made by single sign-on can sign in and do the organization's work, and cannot make anything that outlives
 // it: a write goes through only when it is on the allowed list. Held here, before every route, so what this Worker
 // answers and what it forwards to apps/api are held alike: ./sso/restricted-routes.ts.
@@ -279,50 +281,6 @@ app.post('/v1/swarm/flows/:flowId/tasks/:taskId/:action', async (c) => {
     }
     await engine.swarm.finishTask(flowId, taskId, body.outcome);
   }
-  return c.body(null, 204);
-});
-
-// Realtime: Yjs updates and presence per worktree room. A worktree id is scoped to the caller's org.
-
-app.get('/v1/realtime/rooms/:worktreeId/:roomId', (c) => {
-  if (c.req.header('upgrade') !== 'websocket') {
-    return c.json({ error: { code: 'INVALID_REQUEST', message: 'expected a WebSocket upgrade' } }, 426);
-  }
-  const { orgId } = c.get('principal');
-  const { engine } = createEdgeServices(c.env);
-  const events = engine.realtime.subscribe(roomRef(orgId, c.req.param('worktreeId'), c.req.param('roomId')));
-  const pair = new WebSocketPair();
-  const client = pair[0];
-  const server = pair[1];
-  server.accept();
-
-  const reader = events.getReader();
-  server.addEventListener('close', () => {
-    void reader.cancel('client closed');
-  });
-  void pump(reader, server);
-  return new Response(null, { status: 101, webSocket: client });
-});
-
-app.post('/v1/realtime/rooms/:worktreeId/:roomId/updates', async (c) => {
-  const { orgId } = c.get('principal');
-  const { engine } = createEdgeServices(c.env);
-  const origin = c.req.header('x-gitvise-origin');
-  if (origin === undefined || origin === '') {
-    throw new GalelightError('INVALID_REQUEST', 'x-gitvise-origin is required');
-  }
-  const update = new Uint8Array(await c.req.arrayBuffer());
-  await engine.realtime.publishUpdate(roomRef(orgId, c.req.param('worktreeId'), c.req.param('roomId')), update, origin);
-  return c.body(null, 204);
-});
-
-app.post('/v1/realtime/rooms/:worktreeId/:roomId/presence', async (c) => {
-  const { orgId } = c.get('principal');
-  const { engine } = createEdgeServices(c.env);
-  await engine.realtime.publishPresence(
-    roomRef(orgId, c.req.param('worktreeId'), c.req.param('roomId')),
-    await readJson<AgentCursorPresence>(c.req.raw),
-  );
   return c.body(null, 204);
 });
 
@@ -692,10 +650,6 @@ interface WireQuery {
   readonly minScore?: number;
 }
 
-function roomRef(orgId: string, worktreeId: string, roomId: string): RealtimeRoomRef {
-  return { worktreeId: scopeId(orgId, worktreeId, 'worktreeId'), roomId };
-}
-
 function isStringArray(value: unknown): value is string[] {
   return Array.isArray(value) && value.every((item) => typeof item === 'string');
 }
@@ -733,23 +687,4 @@ function parseStripeEvent(payload: string): StripeEvent | undefined {
     livemode: event.livemode !== false,
     data: { object },
   };
-}
-
-/** Forwards realtime events to a WebSocket as JSON text. Ends the socket when the room stream ends. */
-async function pump(reader: ReadableStreamDefaultReader<RealtimeEvent>, socket: WebSocket): Promise<void> {
-  try {
-    for (;;) {
-      const { done, value } = await reader.read();
-      if (done) break;
-      socket.send(JSON.stringify(toWire(value)));
-    }
-    socket.close(1000, 'room closed');
-  } catch {
-    socket.close(1011, 'room stream failed');
-  }
-}
-
-function toWire(event: RealtimeEvent): unknown {
-  if (event.type === 'presence' || event.type === 'agent') return event;
-  return { type: event.type, room: event.room, origin: event.origin, update: toBase64(event.update) };
 }
