@@ -6,7 +6,7 @@ import { isAlive } from '../auth/being-deleted';
 
 /**
  * The quarter-hour work of account deletion (docs/superpowers/plans/2026-12-24-account-deletion.md, sections 3, 4 and
- * 9). apps/api runs the deletion jobs; this wakes the ones that stopped, deletes stored files once that is safe, and
+ * 9). apps/api runs the deletion jobs, which only a person's own request makes; this wakes the ones that stopped, deletes stored files once that is safe, and
  * clears away sign-ups that were never finished. Logs hold counts and ids, never a name or an address.
  */
 
@@ -15,7 +15,7 @@ const STALLED_AFTER_MS = 15 * 60 * 1000;
 /** After this many failures the job waits for a person. */
 const MAX_ATTEMPTS = 20;
 const UNFINISHED_AFTER_MS = 30 * 24 * 60 * 60 * 1000;
-/** Jobs, files and accounts dealt with in one run. The next run takes the rest. */
+/** Jobs and files dealt with in one run, the rest next time, and the most accounts one log line names. */
 const BATCH = 50;
 
 export async function requeueDeletionJobs(env: GatewayEnv, now = Date.now()): Promise<number> {
@@ -81,11 +81,8 @@ export async function deleteStoredObjects(env: GatewayEnv, now = Date.now()): Pr
   return { queued, deleted };
 }
 
-/**
- * True of an account that must not be removed by the timer: it owns a repository, holds money, or belongs to an
- * organization other than its own workspace. An operator looks at those.
- */
-const KEPT_FOR_THE_OPERATOR = `(
+/** True of an account that has something of its own: a repository, money, or a place in a shared organization. */
+const HOLDS_SOMETHING = `(
   EXISTS(SELECT 1 FROM repositories r WHERE r.owner_id = u.id OR r.organization_id = u.org_id)
   OR EXISTS(SELECT 1 FROM wallets w WHERE w.owner_id IN (u.id, u.org_id) AND w.balance_micro <> 0)
   OR EXISTS(SELECT 1 FROM credit_orders c WHERE c.user_id = u.id OR c.org_id = u.org_id)
@@ -94,7 +91,16 @@ const KEPT_FOR_THE_OPERATOR = `(
              WHERE m.user_id = u.id AND o.is_personal = 0)
 )`;
 
-export async function clearUnfinishedSignUps(env: GatewayEnv, now = Date.now()): Promise<{ removing: number; kept: string[] }> {
+export interface UnconfirmedAccount {
+  readonly id: string;
+  readonly holds: boolean;
+}
+
+/**
+ * Removes sign-ups never finished and recovery tokens that are over. An account whose address was never confirmed is
+ * only counted and listed for the operator: nothing is deleted that nobody asked to have deleted.
+ */
+export async function clearUnfinishedSignUps(env: GatewayEnv, now = Date.now()): Promise<{ count: number; accounts: UnconfirmedAccount[] }> {
   const db = env.D1;
   const before = now - UNFINISHED_AFTER_MS;
   await db.batch([
@@ -103,19 +109,14 @@ export async function clearUnfinishedSignUps(env: GatewayEnv, now = Date.now()):
   ]);
   // Sign-up now creates an account only once its address is confirmed; these are from before that.
   const unconfirmed = `u.email_verified_at IS NULL AND u.is_bot = 0 AND u.created_at < ?1 AND ${isAlive('u.id')}`;
-  const [removing, kept] = await Promise.all([
+  const [total, listed] = await Promise.all([
+    db.prepare(`SELECT COUNT(*) AS n FROM users u WHERE ${unconfirmed}`).bind(before).first<{ n: number }>(),
     db
-      .prepare(
-        `INSERT INTO deletion_jobs (id, subject_type, subject_id, requested_by, step, created_at, updated_at)
-         SELECT 'unconfirmed-' || u.id, 'user', u.id, u.id, 'lock', ?2, ?2 FROM users u
-          WHERE ${unconfirmed} AND NOT ${KEPT_FOR_THE_OPERATOR} LIMIT ?3
-         ON CONFLICT DO NOTHING`,
-      )
-      .bind(before, now, BATCH)
-      .run(),
-    db.prepare(`SELECT u.id FROM users u WHERE ${unconfirmed} AND ${KEPT_FOR_THE_OPERATOR} LIMIT ?2`).bind(before, BATCH).all<{ id: string }>(),
+      .prepare(`SELECT u.id, ${HOLDS_SOMETHING} AS holds FROM users u WHERE ${unconfirmed} ORDER BY u.id LIMIT ?2`)
+      .bind(before, BATCH)
+      .all<{ id: string; holds: number }>(),
   ]);
-  return { removing: removing.meta.changes, kept: kept.results.map((row) => row.id) };
+  return { count: total?.n ?? 0, accounts: listed.results.map((row) => ({ id: row.id, holds: row.holds === 1 })) };
 }
 
 /** Everything above, each part on its own so that one failing does not stop the others. */
@@ -128,10 +129,9 @@ export async function runDeletionUpkeep(env: GatewayEnv): Promise<void> {
     }
   };
   await part('sign-up clearing', async () => {
-    const { removing, kept } = await clearUnfinishedSignUps(env);
-    if (removing > 0 || kept.length > 0) console.log(JSON.stringify({ event: 'deletion.unconfirmed', removing, kept }));
+    const unconfirmed = await clearUnfinishedSignUps(env);
+    if (unconfirmed.count > 0) console.log(JSON.stringify({ event: 'deletion.unconfirmed', ...unconfirmed }));
   });
-  // After the clearing, so that a job it made is picked up once it has stood for a quarter hour.
   await part('deletion job re-queue', async () => {
     const jobs = await requeueDeletionJobs(env);
     if (jobs > 0) console.log(JSON.stringify({ event: 'deletion.requeued', jobs }));

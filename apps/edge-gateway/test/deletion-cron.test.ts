@@ -138,7 +138,7 @@ describe('records of files this Worker stores', () => {
 });
 
 describe('sign-ups never finished', () => {
-  it('clears old ones and old tokens, and queues an unconfirmed account that holds nothing', async () => {
+  it('clears old ones and old tokens, and only lists unconfirmed accounts', async () => {
     const env = httpEnv();
     const old = Date.now() - 31 * DAY;
     const signup = async (created: number, sent: number) => {
@@ -182,14 +182,18 @@ describe('sign-ups never finished', () => {
     await token(Date.now() - 1, null);
     await token(Date.now() + DAY, 5);
 
+    const rows = () => all('SELECT * FROM users WHERE id = ?1', empty.userId);
+    const before = await rows();
     const outcome = await clearUnfinishedSignUps(env);
-    expect(outcome.removing).toBe(1);
-    expect(outcome.kept.sort()).toEqual([rich.userId, owner.userId].sort());
-    expect((await all<{ subject_id: string }>("SELECT subject_id FROM deletion_jobs WHERE step = 'lock'")).map((row) => row.subject_id)).toEqual([empty.userId]);
+    expect(outcome.count).toBe(3);
+    expect(new Map(outcome.accounts.map((account) => [account.id, account.holds]))).toEqual(
+      new Map([[empty.userId, false], [rich.userId, true], [owner.userId, true]]),
+    );
+    expect(await all('SELECT * FROM deletion_jobs')).toEqual([]);
+    expect(await rows()).toEqual(before);
     expect((await all<{ id: string }>('SELECT id FROM pending_signups WHERE id IN (?1, ?2)', stale, resent)).map((row) => row.id)).toEqual([resent]);
     expect((await all<{ id: string }>('SELECT id FROM account_recovery_tokens WHERE user_id = ?1', confirmed.userId)).map((row) => row.id)).toEqual([live]);
     expect(young.userId).not.toBe(empty.userId);
-    // Again: nothing new.
-    expect((await clearUnfinishedSignUps(env)).removing).toBe(0);
+    expect(await all('SELECT * FROM deletion_jobs')).toEqual([]);
   });
 });

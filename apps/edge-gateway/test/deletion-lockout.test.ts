@@ -236,6 +236,22 @@ describe('a deleted account’s username', () => {
     expect(confirmed.headers.get('location')).toContain('confirm=taken');
   });
 
+  it('never has the form a deleted account is left with', async () => {
+    let link = '';
+    const env = httpEnv({
+      PUBLIC_APP_URL: 'https://gitvise.test',
+      EMAIL: { send: async (message: { text: string }) => ((link = message.text.match(/confirm\?token=(\S+)/)?.[1] ?? link), {}) } as unknown as GatewayEnv['EMAIL'],
+    });
+    const taken = await post(env, '/api/auth/signup/start', details('Deleted-someone'));
+    expect([taken.status, JSON.stringify(await taken.json())]).toEqual([409, expect.stringContaining('that username is already taken')]);
+    // A registration that was waiting under such a name is not finished either.
+    const name = `Wait${uniqueId('u').replace(/\W/g, '').slice(-12)}`;
+    expect((await post(env, '/api/auth/signup/start', details(name))).status).toBe(202);
+    await run('UPDATE pending_signups SET username = ?2 WHERE username = ?1', name, `deleted-${name}`);
+    const confirmed = await app.request(`https://gitvise.test/api/auth/signup/confirm?token=${link}`, {}, env);
+    expect(confirmed.headers.get('location')).toContain('confirm=taken');
+  });
+
   it('is not given a time of sign-in by confirming an email', async () => {
     let link = '';
     const env = httpEnv({

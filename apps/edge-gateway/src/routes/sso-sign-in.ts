@@ -380,7 +380,8 @@ function usernameFor(email: string): string {
     .replace(/\.{2,}/g, '.')
     .replace(/^[^a-z0-9]+/, '')
     .slice(0, 30);
-  return `${base || 'member'}-${randomHex(4)}`;
+  // `deleted-...` is what a deleted account is left with.
+  return `${base === '' || `${base}-`.startsWith('deleted-') ? 'member' : base}-${randomHex(4)}`;
 }
 
 /**

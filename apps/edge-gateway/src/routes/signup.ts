@@ -345,8 +345,12 @@ async function usernameHasAccount(c: Context<AppEnv>, username: string): Promise
   return (await c.env.D1.prepare('SELECT id FROM users WHERE lower(username) = lower(?1)').bind(username).first()) !== null;
 }
 
-/** A deleted account's name is held back for a while, so that nobody takes it over. */
+/**
+ * A deleted account's name is held back for a while, so that nobody takes it over. `deleted-...` is the name a deleted
+ * account is left with, which the web app shows as "Deleted user", so nobody registers one.
+ */
 async function usernameHeldBack(c: Context<AppEnv>, username: string): Promise<boolean> {
+  if (username.toLowerCase().startsWith('deleted-')) return true;
   const row = await c.env.D1.prepare('SELECT 1 FROM blocked_usernames WHERE username_hash = ?1 AND expires_at > ?2')
     .bind(await sha256Hex(username.toLowerCase()), Date.now())
     .first();
