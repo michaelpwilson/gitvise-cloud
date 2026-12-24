@@ -52,6 +52,15 @@ function agentConfigEntry(): string {
   return entry;
 }
 
+/** Who runs the service, in the gitvise checkout: GITVISE_COMPANY_SRC, or the sibling checkout. */
+function companyEntry(): string {
+  const entry = process.env.GITVISE_COMPANY_SRC ?? path.resolve(here, '../../../gitvise/packages/company/src/index.ts');
+  if (!existsSync(entry)) {
+    throw new Error('The company settings were not found. Set GITVISE_COMPANY_SRC to gitvise/packages/company/src/index.ts.');
+  }
+  return entry;
+}
+
 /** The API's Drizzle folder: GITVISE_API_DRIZZLE_D1 (as in scripts/d1-deploy.mjs), the sibling checkout, or beside the linked core package. */
 function apiDrizzleDir(): string {
   const candidates = [
@@ -121,6 +130,7 @@ export default defineConfig({
       // Before the entry it sits under, which would otherwise match it.
       '@galelight/usage-credits/platform-facts': path.join(path.dirname(usageCreditsEntry()), 'platform-facts.ts'),
       '@galelight/usage-credits': usageCreditsEntry(), '@galelight/flow/agent-config': agentConfigEntry(),
+      '@galelight/company': companyEntry(),
     },
   },
   test: {

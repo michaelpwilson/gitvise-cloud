@@ -1,3 +1,4 @@
+import { supportEmail } from '@galelight/company';
 import { GalelightError } from '@galelight/core';
 
 /**
@@ -8,6 +9,23 @@ export interface TransactionalMailer {
   send(message: { to: string; from: string; subject: string; text: string; html: string }): Promise<unknown>;
 }
 
+interface Message {
+  readonly subject: string;
+  readonly text: string;
+  readonly html: string;
+}
+
+/** Ends an email with where to write for help, in the app's wording (apps/api email-layout). Nothing while no address is set. */
+function withSupportLine(message: Message, support: string | null): Message {
+  if (support === null) return message;
+  const address = escapeHtml(support);
+  return {
+    ...message,
+    text: `${message.text}\n\nQuestions? Write to ${support}`,
+    html: `${message.html}<p>Questions? Write to <a href="mailto:${address}">${address}</a></p>`,
+  };
+}
+
 export interface ConfirmationEmail {
   readonly to: string;
   readonly firstName: string;
@@ -16,7 +34,7 @@ export interface ConfirmationEmail {
 }
 
 /** The text of the email that confirms a new account. Plain text and HTML carry the same link. */
-export function confirmationMessage(input: ConfirmationEmail): { subject: string; text: string; html: string } {
+export function confirmationMessage(input: ConfirmationEmail, support = supportEmail()): Message {
   const subject = 'Confirm your Galelight email';
   const text = [
     `Hi ${input.firstName},`,
@@ -32,7 +50,7 @@ export function confirmationMessage(input: ConfirmationEmail): { subject: string
     `<p><a href="${escapeHtml(input.link)}">Confirm my email</a></p>`,
     `<p>This link expires in ${input.expiresInHours} hours. If you did not sign up, you can ignore this email.</p>`,
   ].join('');
-  return { subject, text, html };
+  return withSupportLine({ subject, text, html }, support);
 }
 
 /** Sends the confirmation email. Throws `UPSTREAM_FAILURE` when no sender is bound or the send fails. */
@@ -54,7 +72,7 @@ export interface ExistingAccountEmail {
  * The text of the email sent when someone registers with an address that already has an account. It carries no
  * confirmation link and nothing the person registering typed, so it cannot be used to put words in a stranger's inbox.
  */
-export function existingAccountMessage(input: ExistingAccountEmail): { subject: string; text: string; html: string } {
+export function existingAccountMessage(input: ExistingAccountEmail, support = supportEmail()): Message {
   const subject = 'You already have a Galelight account';
   const opening =
     'Someone, probably you, tried to create a Galelight account with this email address. It already has an account, so no new one was made.';
@@ -76,7 +94,7 @@ export function existingAccountMessage(input: ExistingAccountEmail): { subject: 
     `<p>Forgotten your password? <a href="${escapeHtml(input.resetLink)}">Reset it</a></p>`,
     `<p>${escapeHtml(closing)}</p>`,
   ].join('');
-  return { subject, text, html };
+  return withSupportLine({ subject, text, html }, support);
 }
 
 /**
@@ -95,7 +113,7 @@ async function sendSignupEmail(
   mailer: TransactionalMailer | undefined,
   from: string,
   to: string,
-  message: { subject: string; text: string; html: string },
+  message: Message,
 ): Promise<void> {
   if (mailer === undefined) {
     throw new GalelightError('UPSTREAM_FAILURE', 'email sending is not configured');
@@ -115,7 +133,7 @@ export interface RecoveryEmail {
 }
 
 /** The text of the account recovery email. Plain text and HTML carry the same link. */
-export function recoveryMessage(input: RecoveryEmail): { subject: string; text: string; html: string } {
+export function recoveryMessage(input: RecoveryEmail, support = supportEmail()): Message {
   const subject = 'Get back into your Galelight account';
   const closing = `This link works once and expires in ${input.expiresInMinutes} minutes. Using it signs you out everywhere else. If you did not ask for it, you can ignore this email and nothing changes.`;
   const text = ['Use this link to get back into your Galelight account:', input.link, '', closing].join('\n');
@@ -124,7 +142,7 @@ export function recoveryMessage(input: RecoveryEmail): { subject: string; text: 
     `<p><a href="${escapeHtml(input.link)}">Recover my account</a></p>`,
     `<p>${escapeHtml(closing)}</p>`,
   ].join('');
-  return { subject, text, html };
+  return withSupportLine({ subject, text, html }, support);
 }
 
 /**
