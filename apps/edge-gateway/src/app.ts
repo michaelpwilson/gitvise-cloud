@@ -565,16 +565,21 @@ function startsGithubSignIn(pathname: string): boolean {
 app.all('/pr-preview/*', (c) => c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404));
 app.all('/repo-preview/*', (c) => c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404));
 
-// apps/api's own passkey sign-up makes an account before anything confirms the address, so anyone could take one
-// that is not theirs. Sign-up here is /api/auth/signup, which confirms first.
-const API_SIGN_UP = /^\/+api\/+v1\/+auth\/+registration(?:\/|$)/i;
+// Of apps/api's sign-in and account routes, only what the hosted product uses reaches the container; any other is 404.
+// Sign-up and sign-in are this gateway's (/api/auth/*), and apps/api's own would give a second way in: its sign-up
+// makes an account before anything confirms the address, and its email codes, recovery links and single sign-on are
+// for a self-hosted installation.
+const API_AUTH = /^\/+api\/+v1\/+auth(?:[/;]|$)/i;
+const API_AUTH_USED =
+  /^\/+api\/+v1\/+auth\/+(?:session|git-credential|passkeys(?:\/+[^/;]+)?|sessions\/+end-others|assertion\/+options|github\/+start)\/*$/i;
 
-/** Adding and removing a passkey, which apps/api answers. */
-const PASSKEY_MANAGEMENT = /^\/+api\/+v1\/+auth\/+passkeys(?:\/|$)/i;
+/** Changes to what gets into an account, which apps/api makes: passkeys, and signing out everywhere else. */
+const ACCOUNT_ACCESS = /^\/+api\/+v1\/+auth\/+(?:passkeys|sessions)(?:[/;]|$)/i;
 
 app.all('*', async (c) => {
   const incoming = new URL(c.req.url);
-  if (neverForwarded(incoming.pathname) || matchesPath(API_SIGN_UP, incoming.pathname)) {
+  const unused = matchesPath(API_AUTH, incoming.pathname) && !API_AUTH_USED.test(incoming.pathname);
+  if (neverForwarded(incoming.pathname) || unused) {
     return c.json({ error: { code: 'NOT_FOUND', message: 'no such route' } }, 404);
   }
   if (c.env.GitViseApiContainer === undefined) return unconfigured(c, 'the apps/api container is not bound');
@@ -607,9 +612,9 @@ app.all('*', async (c) => {
     (await limitForwardedRequest(c, principal)) ??
     (startsGithubSignIn(incoming.pathname) ? await limitSignIn(c, 'github-start') : undefined);
   if (limited !== undefined) return limited;
-  // A passkey is a way into the account, so only a signed-in browser adds or removes one: no API key or access token.
+  // Only a signed-in browser changes these: no API key or access token.
   const writes = !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method);
-  if (writes && matchesPath(PASSKEY_MANAGEMENT, incoming.pathname) && principal?.via !== 'session') {
+  if (writes && matchesPath(ACCOUNT_ACCESS, incoming.pathname) && principal?.via !== 'session') {
     return c.json({ error: { code: 'UNAUTHORIZED', message: 'this action needs a signed-in dashboard session' } }, 401);
   }
   if (principal !== undefined) {

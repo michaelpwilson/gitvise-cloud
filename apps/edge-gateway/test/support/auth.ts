@@ -48,7 +48,7 @@ export async function sessionFor(env: GatewayEnv, userId: string): Promise<strin
 }
 
 /** Signs in as a person does, with the code from the email. Resolves with the answer that carries the session. */
-export async function signInByCode(env: GatewayEnv, email: string): Promise<Response> {
+export async function signInByCode(env: GatewayEnv, email: string, device = ''): Promise<Response> {
   let text = '';
   const mailing = {
     ...env,
@@ -61,10 +61,10 @@ export async function signInByCode(env: GatewayEnv, email: string): Promise<Resp
       { method: 'POST', headers: { 'content-type': 'application/json', 'cf-connecting-ip': freshAddress(), ...headers }, body: JSON.stringify(body) },
       mailing,
     );
-  const started = await post('/api/auth/email/start', { email });
+  const started = await post('/api/auth/email/start', { email }, { cookie: device });
   const code = text.match(/^\d{8}$/m)?.[0];
   if (started.status !== 202 || code === undefined) throw new Error(`no sign-in code: ${started.status}`);
-  return post('/api/auth/email/verify', { code }, { cookie: (started.headers.get('set-cookie') ?? '').split(';')[0] ?? '' });
+  return post('/api/auth/email/verify', { code }, { cookie: [(started.headers.get('set-cookie') ?? '').split(';')[0], device].filter(Boolean).join('; ') });
 }
 
 /** A client address for one request, so the limits per address are no part of a test that is about something else. */

@@ -2,6 +2,7 @@ import type { Context } from 'hono';
 import { setCookie } from 'hono/cookie';
 import type { AppEnv } from '../app-env';
 import { randomHex, signToken } from '../crypto';
+import { rememberDevice } from './known-device';
 import { SESSION_COOKIE, SESSION_COOKIE_ATTRIBUTES, SESSION_TTL_SECONDS } from './principal';
 import type { Role } from './types';
 
@@ -49,5 +50,7 @@ export async function startSession(
   }
   const token = await signToken({ sid, sub: claims.userId, org: claims.orgId, role: claims.role, exp }, secret);
   setCookie(c, SESSION_COOKIE, token, { ...SESSION_COOKIE_ATTRIBUTES, maxAge: SESSION_TTL_SECONDS });
+  // After the session cookie, which stays the first one an answer sets.
+  await rememberDevice(c, secret, claims.userId);
   return true;
 }

@@ -555,6 +555,7 @@ describe('signing in', () => {
     const t = await team({ seats: 2 });
     const response = await signInAs(t, { sub: 's', email: `a@${t.domain}` });
     expect((await me(signedIn(response) ?? '')).body.orgId).toBe(t.orgId);
+    expect(cookieOf(response, 'gv_device')).toBeDefined();
   });
 
   it('creates nothing past the seats, and says to ask an owner', async () => {

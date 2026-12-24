@@ -80,6 +80,7 @@ describe('passkey sign-in on the hosted gateway', () => {
     expect(response.headers.get('set-cookie')).toMatch(/SameSite=Lax/i);
     expect(response.headers.get('cache-control')).toBe('no-store');
     expect(await whoAmI(env, response)).toMatchObject({ userId: account.userId, orgId: account.orgId });
+    expect(response.headers.getSetCookie().some((cookie) => cookie.startsWith('gv_device='))).toBe(true);
   });
 
   it('asks the one container instance on its signed internal route, with the assertion and nothing of the caller’s', async () => {
@@ -192,6 +193,7 @@ describe('GitHub sign-in on the hosted gateway', () => {
     const response = await post('/api/auth/github/exchange', { ...EXCHANGE, extra: 'dropped' }, env);
 
     expect(response.status).toBe(200);
+    expect(response.headers.getSetCookie().some((cookie) => cookie.startsWith('gv_device='))).toBe(true);
     expect(await response.clone().json()).toEqual({ callbackUrl: '/repositories?tab=mine' });
     expect(response.headers.get('cache-control')).toBe('no-store');
     expect(await whoAmI(env, response)).toMatchObject({ userId: account.userId, orgId: account.orgId });

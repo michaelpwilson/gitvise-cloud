@@ -27,11 +27,12 @@ const WRITES: [string, string][] = [
   ['DELETE', '/api/v1/auth/passkeys/Y3JlZC0x'],
   ['POST', '/api/v1/auth/passkeys/options'],
   ['POST', '/api/v1/auth/passkeys/verify'],
+  ['POST', '/api/v1/auth/sessions/end-others'],
   ['DELETE', '//api/v1//auth/passkeys/Y3JlZC0x'],
   ['DELETE', '/API/v1/Auth/Passkeys/Y3JlZC0x'],
 ];
 
-describe('passkeys, which apps/api keeps', () => {
+describe('passkeys and other sessions, which apps/api keeps', () => {
   it.each(WRITES)('forwards %s %s with the session cookie, which apps/api reads the session from', async (method, path) => {
     const { env, seen } = world();
     const account = await registerAccount(env);
@@ -101,5 +102,54 @@ describe('POST /api/auth/onboarding/passkey/skip', () => {
     await testEnv.D1.prepare('UPDATE users SET email_verified_at = NULL WHERE id = ?1').bind(account.userId).run();
     expect((await skip(env, { cookie: account.cookie })).status).toBe(403);
     expect(await required(account.userId)).toBe(1);
+  });
+});
+
+describe('which of apps/api’s sign-in routes reach the container', () => {
+  it.each([
+    ['POST', '/api/v1/auth/assertion/options'],
+    ['POST', '/api/v1/auth/github/start'],
+    ['GET', '/api/v1/auth/session'],
+    ['DELETE', '/api/v1/auth/session'],
+    ['POST', '/api/v1/auth/git-credential'],
+    ['GET', '/api/v1/auth/passkeys'],
+  ])('forwards %s %s', async (method, path) => {
+    const { env, seen } = world();
+    await send(env, method, path, {});
+    expect(seen.map((request) => request.path)).toEqual([path]);
+  });
+
+  it.each([
+    '/api/v1/auth/registration/options',
+    '/api/v1/auth/registration/verify',
+    '/api/v1/auth/email-code/request',
+    '/api/v1/auth/email-code/verify',
+    '/api/v1/auth/recovery/request',
+    '/api/v1/auth/recovery/redeem',
+    '/api/v1/auth/assertion/verify',
+    '/api/v1/auth/github/exchange',
+    '/api/v1/auth/sso/exchange',
+    '/api/v1/auth/sso/saml/acs',
+    '/api/v1/auth/sso/saml/login',
+    '/api/v1/auth/sso/oidc/login',
+    '/api/v1/auth/something-new',
+    '/API/V1/Auth/Email-Code/request',
+    '//api/v1//auth/recovery/request',
+    '/api/v1%2Fauth%2Femail-code%2Frequest',
+    '/api/v1/auth;x/email-code/request',
+    '/api/v1/auth/passkeys/..%2Frecovery;x',
+  ])('answers 404 for %s', async (path) => {
+    const { env, seen } = world();
+    const account = await registerAccount(env);
+    for (const headers of [{}, { cookie: account.cookie }] as Record<string, string>[]) {
+      expect((await send(env, 'POST', path, headers)).status).toBe(404);
+    }
+    expect(seen).toHaveLength(0);
+  });
+
+  it('refuses a percent-encoded letter before anything is forwarded', async () => {
+    const { env, seen } = world();
+    expect((await send(env, 'POST', '/api/v1/auth/email%2Dcode/request', {})).status).toBe(400);
+    expect(seen).toHaveLength(0);
   });
 });

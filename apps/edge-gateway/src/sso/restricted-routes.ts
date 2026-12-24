@@ -27,6 +27,7 @@ const REPO = '/api/v1/repositories/{}';
 
 /** The ordinary work of the organization, and what only signs in, out or away. */
 export const SSO_ALLOWED: readonly SsoRoute[] = [
+  ...because('signs the account out elsewhere, so nothing outlives this session', 'POST /api/v1/auth/sessions/end-others'),
   ...because(
     "code in the organization's repositories",
     `POST ${REPO}/branches`,

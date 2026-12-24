@@ -3,6 +3,7 @@ import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import type { AppEnv } from '../app-env';
 import { confirmAddress } from '../auth/confirm-address';
 import { homeOrg } from '../auth/current-org';
+import { knownDevice } from '../auth/known-device';
 import { sessionSecret, startSession } from '../auth/session-issue';
 import { pruneSsoRows } from '../auth/sso-prune';
 import { hmacHex, randomBytes, randomHex, sha256Hex, timingSafeEqualText } from '../crypto';
@@ -33,7 +34,7 @@ export const EMAIL_CODE_TTL_MS = 10 * 60 * 1000;
 export const EMAIL_CODE_RESEND_MS = 60 * 1000;
 export const EMAIL_CODE_TRIES = 5;
 const WINDOW_MS = 15 * 60 * 1000;
-/** Codes one email address may be sent in 15 minutes, whoever asks. */
+/** Codes one email address may be sent in 15 minutes, whoever asks, and apart from that each browser it knows. */
 export const MAX_CODES_PER_EMAIL = 3;
 /** Codes one client address may ask for in 15 minutes, whatever email addresses it names. */
 export const MAX_CODES_PER_IP = 10;
@@ -81,8 +82,11 @@ emailCodeRoutes.post('/start', async (c) => {
     return tooManyRequests(c, 'Wait a minute before asking for another code.', earlier.held.sentAt + EMAIL_CODE_RESEND_MS - now);
   }
 
-  // Counted the same whether or not the address has an account.
-  const perEmail = c.env.KV_ENTRIES.getByName(`gateway:email-code:address:${(await sha256Hex(address)).slice(0, 40)}`);
+  // Counted the same whether or not the address has an account. A browser that signed in to it before is counted on
+  // its own, so strangers asking for this address do not keep its owner out.
+  const device = await knownDevice(c, secret, address);
+  const counted = device === undefined ? `address:${address}` : `device:${device}:${address}`;
+  const perEmail = c.env.KV_ENTRIES.getByName(`gateway:email-code:sent:${(await sha256Hex(counted)).slice(0, 40)}`);
   if ((await perEmail.increment(1, WINDOW_MS)) > MAX_CODES_PER_EMAIL) {
     return tooManyRequests(c, TOO_MANY, Math.min(WINDOW_MS, await perEmail.remainingMs()));
   }
