@@ -189,26 +189,20 @@ describe('the model and instructions saved for a teammate', () => {
   }
 
   it.each([
+    ['a personal account that never paid', 'personal', undefined],
+    ['a shared organization that never paid and has no Team', 'shared', undefined],
     ['a personal account with a deposit', 'personal', 'deposit'],
     ['a shared organization with a deposit', 'shared', 'deposit'],
     ['a shared organization with a Team', 'shared', 'team'],
-  ] as const)('gives %s every model once credits are enforced', async (_, kind, paidWith) => {
-    expect((await answered(await account(kind, paidWith), true)).model).toBe(FLAGSHIP);
+  ] as const)('gives %s every model once credits are enforced, and says nothing of it', async (_, kind, paidWith) => {
+    const chat = await answered(await account(kind, paidWith), true, true);
+    expect(chat.model).toBe(FLAGSHIP);
+    expect(chat.said).toBe(FLAGSHIP);
   });
 
-  it.each(['personal', 'shared'] as const)('holds a %s account with neither to the Free models, and says so in chat', async (kind) => {
-    const orgId = await account(kind);
-    const chat = await answered(orgId, true, true);
-    expect(chat.model).not.toBe(FLAGSHIP);
-    expect(chat.said).toMatch(/^\(.*needs Usage Credits.*\)\n\n/);
-    // A call that writes files or JSON is not spoken, so nothing is added to it.
-    const written = await answered(orgId, true);
-    expect(written.said).toBe(written.model);
-  });
-
-  it('says it once in a reply, not again on the rounds that follow a tool call', async () => {
+  it('says why another model answered once in a reply, not again on the rounds that follow a tool call', async () => {
     const orgId = await account('shared');
-    const { metered } = harness({ enforced: true, charge: false });
+    const { metered } = harness();
     const round = async (said: string) =>
       text(
         await metered.open(
@@ -223,9 +217,9 @@ describe('the model and instructions saved for a teammate', () => {
           { orgId, userId: 'u' },
         ),
       );
-    expect(await round('(said already) Looking.')).not.toContain('needs Usage Credits');
+    expect(await round('(said already) Looking.')).not.toContain('is not available');
     // A first round that only called a tool said nothing, so the next one still says it.
-    expect(await round('')).toContain('needs Usage Credits or a Team');
+    expect(await round('')).toContain('is not available on this account yet');
   });
 
   it.each([
@@ -254,6 +248,9 @@ describe('the model and instructions saved for a teammate', () => {
     expect((await answered(await account('shared', 'deposit'), false)).model).not.toBe(FLAGSHIP);
     // Neither paying nor a plan unlocks it while credits are not charged, so neither is offered.
     const { said } = await answered(await account('shared'), false, true);
+    // A call that writes files or JSON is not spoken, so nothing is added to it.
+    const written = await answered(await account('shared'), false);
+    expect(written.said).toBe(written.model);
     expect(said).toMatch(/^\(.*is not available on this account yet.*\)\n\n/);
     expect(said).not.toContain('Usage Credits');
     const paid = await workspace();

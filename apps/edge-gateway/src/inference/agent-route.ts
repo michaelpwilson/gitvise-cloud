@@ -10,8 +10,6 @@ import {
   type StoredAgentConfig,
 } from '@galelight/flow/agent-config';
 import { OWN_KEY_TOKEN_RATES } from '@galelight/usage-credits';
-import { findTeam, hasTeam } from '../billing/credit-checkout';
-import { createUsageCreditsStore } from '../billing/usage-credits';
 import type { InferencePrincipal, ModelAttempt, ModelRoute } from '../billing/metered-inference';
 import { openAesGcm } from '../aes-gcm';
 import { providerStream } from './provider-inference';
@@ -104,7 +102,7 @@ export function agentRouter(options: AgentRouterOptions) {
     if (swapped && request.spoken === true && !saidAlready(request.messages)) {
       // What the account with everything would run: a saved model not even that runs is not offered at all.
       const anyPlan = materializeAgentConfig(memberId, stored(row!), 'business', { providerKeys: [...sealed.keys()], byokConfigured: true });
-      why = (model) => `(${swapReason(saved, anyPlan.modelId === saved, options.enforced)}, so ${short(model)} answered.)\n\n`;
+      why = (model) => `(${swapReason(saved, anyPlan.modelId === saved)}, so ${short(model)} answered.)\n\n`;
     }
     const answering = (model: string): ModelAttempt => (why === undefined ? attempt(model) : told(attempt(model), why(model)));
 
@@ -126,10 +124,10 @@ function short(model: string): string {
   return model.slice(model.lastIndexOf('/') + 1);
 }
 
-function swapReason(saved: string, offered: boolean, enforced: boolean): string {
+function swapReason(saved: string, offered: boolean): string {
   if (!offered) return `${short(saved)} is not a model Galelight offers`;
   if (saved === OWN_ENDPOINT_MODEL) return 'Your own model endpoint is not set up';
-  return enforced ? `${short(saved)} needs Usage Credits or a Team` : `${short(saved)} is not available on this account yet`;
+  return `${short(saved)} is not available on this account yet`;
 }
 
 /** Whether an earlier round of this reply has already said something, and so carried the sentence. */
@@ -161,16 +159,13 @@ function told(attempt: ModelAttempt, notice: string): ModelAttempt {
 }
 
 /**
- * The plan whose models the account gets; apps/api decides the same way. With credits enforced, an account that has
- * made a paid deposit or has a Team pays for what it runs, so it gets every model, personal or shared. Otherwise a
- * shared organization nobody has paid a plan for is on Free, whatever its `plan` column says.
+ * The plan whose models the account gets; apps/api decides the same way. Where credits are enforced nothing is locked:
+ * every account pays for what it runs, and only missing credit, a cap or a dispute stops it. Otherwise a shared
+ * organization nobody has paid a plan for is on Free, whatever its `plan` column says.
  */
 async function workspacePlan(db: D1Database, orgId: string, enforced: boolean): Promise<string> {
-  if (enforced) {
-    const [wallet, team] = await Promise.all([createUsageCreditsStore(db).findWallet('org', orgId), findTeam(db, orgId)]);
-    // Business is the plan with every model.
-    if (wallet?.hasPaidDeposit === true || hasTeam(team, Date.now())) return 'business';
-  }
+  // Business is the plan with every model.
+  if (enforced) return 'business';
   const org = await db
     .prepare(
       `SELECT CASE WHEN is_personal = 0 AND coalesce(subscription_status, 'none') = 'none' THEN 'free' ELSE plan END AS plan,
