@@ -8,5 +8,6 @@
     "dailyTokenCeiling": 500000
   },
   "githubSignIn": true,
-  "pullRequestPreviews": true
+  "pullRequestPreviews": true,
+  "usageCreditsEnforced": true
 }
