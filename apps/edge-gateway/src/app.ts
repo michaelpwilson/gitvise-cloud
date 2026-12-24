@@ -592,8 +592,9 @@ const ACCOUNT_ACCESS = /^\/+api\/+v1\/+auth\/+(?:passkeys|sessions)(?:[/;]|$)/i;
  * Deleting an account or an organization, and downloading an account's data. Only a signed-in browser reaches these, in
  * any method: a leaked key or token can neither destroy nor copy an account.
  */
-const ACCOUNT_REMOVAL =
-  /^\/+api\/+(?:v1\/+(?:account|organizations\/+[^/]+)\/+deletion|account\/+export)(?:[/;.]|$)/i;
+const ACCOUNT_REMOVAL = /^\/+api\/+v1\/+(?:account\/+(?:deletion|export)|organizations\/+[^/]+\/+deletion)(?:[/;.]|$)/i;
+/** The download itself: one large file of a person's own data. */
+const ACCOUNT_EXPORT = /^\/+api\/+v1\/+account\/+export(?:[/;.]|$)/i;
 
 app.all('*', async (c) => {
   const incoming = new URL(c.req.url);
@@ -654,13 +655,25 @@ app.all('*', async (c) => {
     for (const name of GATEWAY_IDENTITY_HEADERS) headers.delete(name);
   }
 
+  // apps/api answers an export from the signed identity alone, so no credential of the caller's goes with it.
+  const exports = matchesPath(ACCOUNT_EXPORT, incoming.pathname);
+  if (exports) {
+    headers.delete('cookie');
+    headers.delete('authorization');
+  }
+
   const hasBody = c.req.method !== 'GET' && c.req.method !== 'HEAD';
   const forwarded = new Request(incoming, {
     method: c.req.method,
     headers,
     body: hasBody ? c.req.raw.body : null,
   });
-  return timer.time('upstream', () => apiContainer(c.env).fetch(forwarded));
+  const answer = await timer.time('upstream', () => apiContainer(c.env).fetch(forwarded));
+  if (!exports) return answer;
+  // The body goes on as it arrives, and nothing on the way may keep a copy.
+  const unkept = new Response(answer.body, answer);
+  unkept.headers.set('cache-control', 'no-store');
+  return unkept;
 });
 
 interface WireRecord {

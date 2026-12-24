@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import { app } from '../src/app';
 import { clearUnfinishedSignUps, deleteStoredObjects, requeueDeletionJobs } from '../src/deletion/cron';
+import { D1CommitSnapshots } from '../src/composition';
 import { commitPatch, type PatchCommitDeps } from '../src/swarm/commit-patch';
 import type { GatewayEnv } from '../src/env';
 import { bearer, mintKey, registerAccount } from './support/auth';
@@ -80,7 +81,7 @@ describe('deleting stored files', () => {
     const recorded = await file('recorded');
     const snapshot = await file('snapshot');
     await run("INSERT INTO stored_objects (ref_key, kind, sha256) VALUES (?1, 'lfs-object', ?2)", uniqueId('ref'), recorded);
-    await run('INSERT INTO commit_snapshots (repo_id, commit_hash, sha256, created_at) VALUES (?1, ?2, ?3, 1)', uniqueId('repo'), 'a'.repeat(40), snapshot);
+    await new D1CommitSnapshots(testEnv.D1).record(uniqueId('repo'), 'a'.repeat(40), snapshot, null);
 
     const env = httpEnv({ STORED_OBJECT_DELETE: 'on' });
     expect(await deleteStoredObjects(env)).toMatchObject({ deleted: 1 });
@@ -165,7 +166,7 @@ describe('sign-ups never finished', () => {
     await run("INSERT INTO wallets (id, owner_type, owner_id, balance_micro, updated_at) VALUES (?1, 'org', ?2, 5, 1)", uniqueId('wal'), rich.orgId);
     const owner = await unconfirmed();
     await run(
-      "INSERT INTO repositories (id, organization_id, owner_id, name, visibility) VALUES (?1, ?2, ?3, ?1, 'private')",
+      "INSERT INTO repositories (id, organization_id, owner_id, name) VALUES (?1, ?2, ?3, ?1)",
       uniqueId('repo'),
       owner.orgId,
       owner.userId,

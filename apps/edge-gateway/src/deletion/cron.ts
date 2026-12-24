@@ -59,7 +59,7 @@ export async function deleteStoredObjects(env: GatewayEnv, now = Date.now()): Pr
     // Asked per file, just before it goes: a writer records its row before it uploads.
     const named = await env.D1.prepare(
       `SELECT 1 WHERE EXISTS(SELECT 1 FROM stored_objects WHERE sha256 = ?1 AND kind = ?2)
-                   OR EXISTS(SELECT 1 FROM commit_snapshots WHERE sha256 = ?1)`,
+                   OR EXISTS(SELECT 1 FROM commit_snapshots WHERE blob_sha256 = ?1)`,
     )
       .bind(file.sha256, file.kind)
       .first();

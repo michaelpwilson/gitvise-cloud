@@ -187,8 +187,8 @@ describe('deleting and exporting', () => {
     ['POST', '/api/v1/account/deletion'],
     ['POST', '/api/v1/organizations/org-1/deletion'],
     ['GET', '/api/v1/account/deletion'],
-    ['GET', '/api/account/export'],
-    ['GET', '/API//account/export/'],
+    ['GET', '/api/v1/account/export'],
+    ['GET', '/API//v1/account/export/'],
   ];
 
   it.each(ROUTES)('%s %s takes a signed-in browser and nothing else', async (method, path) => {
@@ -248,5 +248,40 @@ describe('a deleted account’s username', () => {
     expect(sessionCookie(confirmed)).toContain('gv_session=');
     const user = await testEnv.D1.prepare('SELECT id FROM users WHERE username = ?1').bind(name).first<{ id: string }>();
     expect(await times(user!.id)).toEqual([null]);
+  });
+});
+
+describe('the export download', () => {
+  it('is passed on as it arrives, kept by nobody, with no credential of the caller’s', async () => {
+    let seen: Headers | undefined;
+    let finish: () => void = () => undefined;
+    const env = httpEnv({
+      GitViseApiContainer: {
+        getByName: () => ({
+          fetch: async (request: Request) => {
+            seen = request.headers;
+            const body = new ReadableStream<Uint8Array>({
+              start(controller) {
+                controller.enqueue(new TextEncoder().encode('{"first":'));
+                finish = () => (controller.enqueue(new TextEncoder().encode('1}')), controller.close());
+              },
+            });
+            return new Response(body, { headers: { 'content-type': 'application/json', 'cache-control': 'private, max-age=600' } });
+          },
+        }),
+      } as unknown as GatewayEnv['GitViseApiContainer'],
+    });
+    const account = await registerAccount(env);
+    const response = await app.request('https://api.gitvise.com/api/v1/account/export', { headers: { cookie: account.cookie } }, env);
+    expect(response.status).toBe(200);
+    expect(response.headers.get('cache-control')).toBe('no-store');
+    expect(seen?.get('cookie')).toBeNull();
+    expect(seen?.get('authorization')).toBeNull();
+    expect(seen?.get('x-gitvise-user-id')).toBe(account.userId);
+    const reader = response.body!.getReader();
+    // The first part is here before apps/api has finished.
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe('{"first":');
+    finish();
+    expect(new TextDecoder().decode((await reader.read()).value)).toBe('1}');
   });
 });

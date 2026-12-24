@@ -247,9 +247,11 @@ export const SSO_ALLOWED: readonly SsoRoute[] = [
 export const SSO_REFUSED: readonly SsoRoute[] = [
   ...because(
     "removes or copies what is the person's own, beyond the organization whose provider signed them in",
+    'GET /api/v1/account/deletion',
     'POST /api/v1/account/deletion',
+    'GET /api/v1/organizations/{}/deletion',
     'POST /api/v1/organizations/{}/deletion',
-    'GET /api/account/export',
+    'GET /api/v1/account/export',
   ),
   ...because(
     'API keys, tokens, SSH keys, passkeys and git credentials outlive the session',
