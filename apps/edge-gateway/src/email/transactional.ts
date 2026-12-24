@@ -167,7 +167,7 @@ export async function sendNoAccountEmail(mailer: TransactionalMailer, from: stri
   await mailer.send({ to: input.to, from, ...noAccountMessage(input) });
 }
 
-function escapeHtml(value: string): string {
+export function escapeHtml(value: string): string {
   return value
     .replaceAll('&', '&amp;')
     .replaceAll('<', '&lt;')

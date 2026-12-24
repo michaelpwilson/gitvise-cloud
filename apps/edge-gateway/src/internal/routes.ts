@@ -5,6 +5,7 @@ import { readJson } from '../http';
 import { constraintFailure, parseStatement, runBatch, runQuery, type D1WireStatement } from './d1';
 import { INTERNAL_HEADERS, INTERNAL_MAX_SKEW_MS, STREAMED_BODY, UNSIGNED_PAYLOAD, verifyInternalSignature } from './signature';
 import { kvRoutes } from './kv';
+import { emailPortRoutes } from './email';
 import { portRoutes } from './ports';
 import { nonceShardName } from './nonce';
 import { queueRoutes } from './queues';
@@ -70,6 +71,7 @@ internalRoutes.post('/chats/push', pushChat);
 internalRoutes.route('/', kvRoutes);
 internalRoutes.route('/', portRoutes);
 internalRoutes.route('/', queueRoutes);
+internalRoutes.route('/', emailPortRoutes);
 
 /**
  * A SQLite constraint violation is a client conflict, not a gateway fault. It answers 409 with a top-level
