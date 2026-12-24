@@ -1,6 +1,7 @@
 import { Hono, type Context } from 'hono';
 import { apiContainer } from '../api-container';
 import type { AppEnv } from '../app-env';
+import { isAlive } from '../auth/being-deleted';
 import { homeOrg } from '../auth/current-org';
 import { sessionSecret, startSession } from '../auth/session-issue';
 import { signedInternalHeaders } from '../internal/outbound';
@@ -59,7 +60,7 @@ hostedSignInRoutes.post('/passkey/verify', async (c) => {
   if (user === undefined) return refuse(c, 401, 'INVALID_CREDENTIALS', PASSKEY_REFUSED);
 
   const home = await homeOrg(c.env.D1, user);
-  await startSession(c, secret, { userId: user.id, ...home });
+  if (!(await startSession(c, secret, { userId: user.id, ...home }, true))) return refuse(c, 401, 'INVALID_CREDENTIALS', PASSKEY_REFUSED);
   c.header('cache-control', 'no-store');
   return c.json({ orgId: home.orgId, userId: user.id, role: home.role });
 });
@@ -87,7 +88,8 @@ hostedSignInRoutes.post('/github/exchange', async (c) => {
   // confirmed could have been made by anyone who typed that address, so GitHub's word does not open it.
   if (user.email_verified_at === null) return refuse(c, 401, 'INVALID_CREDENTIALS', GITHUB_REFUSED, 'unconfirmed');
 
-  await startSession(c, secret, { userId: user.id, ...(await homeOrg(c.env.D1, user)) });
+  const started = await startSession(c, secret, { userId: user.id, ...(await homeOrg(c.env.D1, user)) }, true);
+  if (!started) return refuse(c, 401, 'INVALID_CREDENTIALS', GITHUB_REFUSED);
   c.header('cache-control', 'no-store');
   return c.json({ callbackUrl: sameSitePath(reply.body['callbackUrl']) });
 });
@@ -185,7 +187,7 @@ async function askContainer(
  */
 async function signInAccount(c: Context<AppEnv>, userId: unknown): Promise<SignInAccount | undefined> {
   if (typeof userId !== 'string' || userId === '') return undefined;
-  const row = await c.env.D1.prepare('SELECT id, org_id, role, email_verified_at FROM users WHERE id = ?1 AND is_bot = 0')
+  const row = await c.env.D1.prepare(`SELECT id, org_id, role, email_verified_at FROM users WHERE id = ?1 AND is_bot = 0 AND ${isAlive('?1')}`)
     .bind(userId)
     .first<{ id: string; org_id: string | null; role: string; email_verified_at: number | null }>();
   if (row === null || row.org_id === null) return undefined;

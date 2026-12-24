@@ -5,6 +5,7 @@ import type { GatewayEnv } from '../env';
 import { sha256Hex, timingSafeEqualText, verifyToken } from '../crypto';
 import { inOtherSharedOrg } from '../sso/reach';
 import { teamEntitled } from '@galelight/usage-credits';
+import { isAlive } from './being-deleted';
 import { isCurrent, moveHome, personalOrg } from './current-org';
 import type { Principal, Role, SessionClaims } from './types';
 
@@ -55,7 +56,7 @@ async function resolveApiKey(c: Context<AppEnv>, token: string): Promise<Princip
   const keyHash = await sha256Hex(token);
   const row = await c.env.D1.prepare(
     `SELECT k.id, k.org_id, k.user_id, k.role, k.revoked_at, ${isCurrent('k.org_id', 'k.user_id')} AS current
-       FROM api_keys k WHERE k.key_hash = ?1`,
+       FROM api_keys k WHERE k.key_hash = ?1 AND ${isAlive('k.user_id')}`,
   )
     .bind(keyHash)
     .first<{ id: string; org_id: string; user_id: string; role: Role; revoked_at: number | null; current: number }>();
@@ -108,7 +109,7 @@ async function resolveSession(c: Context<AppEnv>, token: string): Promise<Princi
   // made this one is still the organization's and on, and whether the person is still a member of the organization the
   // session names.
   const row = await c.env.D1.prepare(
-    `SELECT s.user_id, s.org_id, s.role, s.expires_at, s.revoked_at, x.organization_id AS sso_org,
+    `SELECT s.user_id, s.org_id, s.role, s.expires_at, s.revoked_at, s.authenticated_at, x.organization_id AS sso_org,
             EXISTS(SELECT 1 FROM sso_connections n
                     WHERE n.organization_id = x.organization_id AND n.id = x.connection_id AND n.enabled = 1) AS sso_connected,
             EXISTS(SELECT 1 FROM organization_members m
@@ -117,7 +118,7 @@ async function resolveSession(c: Context<AppEnv>, token: string): Promise<Princi
             ${isCurrent('s.org_id', 's.user_id')} AS current
        FROM sessions s LEFT JOIN sso_sessions x ON x.session_id = s.id
        LEFT JOIN team_subscriptions t ON t.org_id = x.organization_id
-      WHERE s.id = ?1`,
+      WHERE s.id = ?1 AND ${isAlive('s.user_id')}`,
   )
     .bind(claims.sid)
     .first<{
@@ -126,6 +127,7 @@ async function resolveSession(c: Context<AppEnv>, token: string): Promise<Princi
       role: string;
       expires_at: number;
       revoked_at: number | null;
+      authenticated_at: number | null;
       sso_org: string | null;
       sso_connected: number;
       sso_member: number;
@@ -136,7 +138,13 @@ async function resolveSession(c: Context<AppEnv>, token: string): Promise<Princi
   if (row === null || row.revoked_at !== null || row.expires_at <= now) return undefined;
   if (row.user_id !== claims.sub || row.org_id !== claims.org) return undefined;
   if (row.role !== 'owner' && row.role !== 'member') return undefined;
-  const principal: Principal = { orgId: row.org_id, userId: row.user_id, role: row.role, via: 'session' };
+  const principal: Principal = {
+    orgId: row.org_id,
+    userId: row.user_id,
+    role: row.role,
+    via: 'session',
+    ...(row.authenticated_at === null ? {} : { authenticatedAt: row.authenticated_at }),
+  };
   if (row.sso_org === null) {
     if (row.current === 1) return principal;
     // Removed from the organization the session names: it goes on in their own workspace, or not at all.

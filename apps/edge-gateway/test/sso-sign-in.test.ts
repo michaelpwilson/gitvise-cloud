@@ -691,3 +691,29 @@ describe('what an owner is warned of', () => {
     );
   });
 });
+
+describe('single sign-on and account deletion', () => {
+  const beingDeleted = (userId: string) =>
+    db().prepare("INSERT INTO deletion_jobs (id, subject_type, subject_id, requested_by, step) VALUES (?1, 'user', ?2, ?2, 'lock')").bind(`job-${hex()}`, userId).run();
+
+  it('keeps the time of the sign-in on the session', async () => {
+    const t = await team();
+    const sub = `s-${hex()}`;
+    const response = await signInAs(t, { sub, email: `new-${hex()}@${t.domain}` });
+    const who = (await me(signedIn(response)!)).body;
+    const row = await db().prepare('SELECT authenticated_at FROM sessions WHERE user_id = ?1').bind(who.userId).first<{ authenticated_at: number | null }>();
+    expect(Math.abs((row?.authenticated_at ?? 0) - Date.now() / 1000)).toBeLessThan(30);
+  });
+
+  it('refuses a person who is being deleted, whether known by identity or by address, and writes nothing', async () => {
+    const t = await team();
+    const known = await connected(t);
+    const unlinked = await inTeam(t);
+    await beingDeleted(known.userId);
+    await beingDeleted(unlinked.userId);
+    await writesNothing(async () => {
+      await refusedWith(await signInAs(t, { sub: known.sub, email: known.email }), 'sso');
+      await refusedWith(await signInAs(t, { sub: `s-${hex()}`, email: unlinked.email }), 'sso');
+    });
+  });
+});

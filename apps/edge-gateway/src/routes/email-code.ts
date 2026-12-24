@@ -2,6 +2,7 @@ import { Hono, type Context } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import type { AppEnv } from '../app-env';
 import { confirmAddress } from '../auth/confirm-address';
+import { isAlive } from '../auth/being-deleted';
 import { homeOrg } from '../auth/current-org';
 import { knownDevice } from '../auth/known-device';
 import { sessionSecret, startSession } from '../auth/session-issue';
@@ -150,7 +151,7 @@ emailCodeRoutes.post('/verify', async (c) => {
   if (user.email_verified_at === null) await c.env.D1.batch(confirmAddress(c.env.D1, user.id, Date.now()));
 
   const home = await homeOrg(c.env.D1, { id: user.id, org_id: user.org_id, role: user.role });
-  await startSession(c, secret, { userId: user.id, ...home });
+  if (!(await startSession(c, secret, { userId: user.id, ...home }, true))) return refused(c, 'wrong');
   await pruneSsoRows(c.env.D1);
   deleteCookie(c, EMAIL_CODE_COOKIE, COOKIE_ATTRIBUTES);
   c.header('cache-control', 'no-store');
@@ -167,7 +168,10 @@ interface Account {
 /** A person in an organisation. An agent account, and one without an organisation, never signs in. */
 function accountFor(db: D1Database, address: string): Promise<Account | null> {
   return db
-    .prepare('SELECT id, org_id, role, email_verified_at FROM users WHERE lower(email) = ?1 AND is_bot = 0 AND org_id IS NOT NULL')
+    .prepare(
+      `SELECT id, org_id, role, email_verified_at FROM users
+        WHERE lower(email) = ?1 AND is_bot = 0 AND org_id IS NOT NULL AND ${isAlive('users.id')}`,
+    )
     .bind(address)
     .first<Account>();
 }

@@ -576,6 +576,13 @@ const API_AUTH_USED =
 /** Changes to what gets into an account, which apps/api makes: passkeys, and signing out everywhere else. */
 const ACCOUNT_ACCESS = /^\/+api\/+v1\/+auth\/+(?:passkeys|sessions)(?:[/;]|$)/i;
 
+/**
+ * Deleting an account or an organization, and downloading an account's data. Only a signed-in browser reaches these, in
+ * any method: a leaked key or token can neither destroy nor copy an account.
+ */
+const ACCOUNT_REMOVAL =
+  /^\/+api\/+(?:v1\/+(?:account|organizations\/+[^/]+)\/+deletion|account\/+export)(?:[/;.]|$)/i;
+
 app.all('*', async (c) => {
   const incoming = new URL(c.req.url);
   const unused = matchesPath(API_AUTH, incoming.pathname) && !API_AUTH_USED.test(incoming.pathname);
@@ -614,7 +621,9 @@ app.all('*', async (c) => {
   if (limited !== undefined) return limited;
   // Only a signed-in browser changes these: no API key or access token.
   const writes = !['GET', 'HEAD', 'OPTIONS'].includes(c.req.method);
-  if (writes && matchesPath(ACCOUNT_ACCESS, incoming.pathname) && principal?.via !== 'session') {
+  const sessionOnly =
+    (writes && matchesPath(ACCOUNT_ACCESS, incoming.pathname)) || matchesPath(ACCOUNT_REMOVAL, incoming.pathname);
+  if (sessionOnly && principal?.via !== 'session') {
     return c.json({ error: { code: 'UNAUTHORIZED', message: 'this action needs a signed-in dashboard session' } }, 401);
   }
   if (principal !== undefined) {
@@ -628,7 +637,7 @@ app.all('*', async (c) => {
       userId: principal.userId,
       orgId: principal.orgId,
       timestamp: Date.now(),
-    }, principal.sso?.orgId);
+    }, principal.sso?.orgId, principal.authenticatedAt);
   } else {
     for (const name of GATEWAY_IDENTITY_HEADERS) headers.delete(name);
   }

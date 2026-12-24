@@ -110,7 +110,9 @@ signupRoutes.post('/start', async (c) => {
   if (tooManyForEmail !== undefined) return tooManyForEmail;
 
   // A username is public, so this refusal is allowed. It reads nothing about the email.
-  if (await usernameHasAccount(c, username)) throw new GalelightError('CONFLICT', 'that username is already taken');
+  if ((await usernameHasAccount(c, username)) || (await usernameHeldBack(c, username))) {
+    throw new GalelightError('CONFLICT', 'that username is already taken');
+  }
 
   const id = `sgn-${randomHex(12)}`;
   const token = base64url(randomBytes(32));
@@ -286,7 +288,8 @@ signupRoutes.get('/confirm', async (c) => {
     throw error;
   }
 
-  await startSession(c, secret, { userId, orgId, role: 'owner' });
+  // Opening a link from an email is not a sign-in, so no time of one is kept.
+  await startSession(c, secret, { userId, orgId, role: 'owner' }, false);
   deleteCookie(c, SIGNUP_COOKIE, { path: SIGNUP_COOKIE_PATH });
   return c.redirect(`${appUrl}/`, 303);
 });
@@ -342,10 +345,18 @@ async function usernameHasAccount(c: Context<AppEnv>, username: string): Promise
   return (await c.env.D1.prepare('SELECT id FROM users WHERE lower(username) = lower(?1)').bind(username).first()) !== null;
 }
 
+/** A deleted account's name is held back for a while, so that nobody takes it over. */
+async function usernameHeldBack(c: Context<AppEnv>, username: string): Promise<boolean> {
+  const row = await c.env.D1.prepare('SELECT 1 FROM blocked_usernames WHERE username_hash = ?1 AND expires_at > ?2')
+    .bind(await sha256Hex(username.toLowerCase()), Date.now())
+    .first();
+  return row !== null;
+}
+
 /** Checked again when the link is opened, since either may have been taken while the registration waited. */
 async function findTaken(c: Context<AppEnv>, email: string, username: string): Promise<'email' | 'username' | undefined> {
   if (await emailHasAccount(c, email)) return 'email';
-  if (await usernameHasAccount(c, username)) return 'username';
+  if ((await usernameHasAccount(c, username)) || (await usernameHeldBack(c, username))) return 'username';
   return undefined;
 }
 

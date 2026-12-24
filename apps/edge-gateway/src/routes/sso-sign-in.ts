@@ -1,4 +1,5 @@
 import * as client from 'openid-client';
+import { isAlive } from '../auth/being-deleted';
 import { Hono, type Context } from 'hono';
 import { deleteCookie, getCookie, setCookie } from 'hono/cookie';
 import type { AppEnv } from '../app-env';
@@ -253,7 +254,7 @@ async function finish(c: Context<AppEnv>, secret: string, orgId: string): Promis
     .first<{ role: string }>();
   if (member === null) throw new Refused('not_member');
   const role = member.role === 'owner' ? 'owner' : 'member';
-  const started = await startSession(c, secret, { userId, orgId, role }, { connectionId: connection.id });
+  const started = await startSession(c, secret, { userId, orgId, role }, true, { connectionId: connection.id });
   if (!started) throw refused('connection_changed');
   return login.return_to;
 }
@@ -298,6 +299,11 @@ async function linkingPerson(c: Context<AppEnv>, signIn: SignIn): Promise<(Stand
   return { ...who, inOtherSharedOrg: who.inOtherSharedOrg || outside !== undefined, email: row.email.toLowerCase() };
 }
 
+async function alive(db: D1Database, userId: string): Promise<boolean> {
+  const row = await db.prepare(`SELECT ${isAlive('?1')} AS alive`).bind(userId).first<{ alive: number }>();
+  return row?.alive === 1;
+}
+
 /** Decides who this is and writes what that takes. Answers the user to sign in, or throws. */
 async function enter(c: Context<AppEnv>, signIn: SignIn): Promise<string> {
   const db = c.env.D1;
@@ -316,6 +322,10 @@ async function enter(c: Context<AppEnv>, signIn: SignIn): Promise<string> {
     await db.prepare('DELETE FROM sso_identities WHERE organization_id = ?1 AND user_id = ?2').bind(orgId, known.user_id).run();
   }
   const account = await db.prepare('SELECT id FROM users WHERE lower(email) = ?1').bind(email).first<{ id: string }>();
+  // Before anything is written for them: nobody being deleted signs in, or is linked or joined to anything.
+  for (const userId of [identity?.userId, account?.id]) {
+    if (userId !== undefined && !(await alive(db, userId))) throw new Refused('removed');
+  }
   if (identity === null && account !== null) {
     // A removed person is known by their account too, whatever subject or issuer the provider now gives them.
     const removed = await db

@@ -16,6 +16,13 @@ export const GATEWAY_SIGNATURE_HEADER = 'x-gitvise-signature';
 export const GATEWAY_SSO_ORG_HEADER = 'x-gitvise-sso-org';
 export const GATEWAY_SSO_SIGNATURE_HEADER = 'x-gitvise-sso-signature';
 
+/**
+ * When the session's person last signed in, in seconds, so apps/api can ask for a recent sign-in before a deletion. It
+ * is signed over the identity's signature like the single sign-on mark, and is absent when there is no such time.
+ */
+export const GATEWAY_AUTHENTICATED_AT_HEADER = 'x-gitvise-authenticated-at';
+export const GATEWAY_AUTHENTICATED_SIGNATURE_HEADER = 'x-gitvise-authenticated-signature';
+
 /** Every identity header. Callers may send these, so the gateway removes them before it forwards anything. */
 export const GATEWAY_IDENTITY_HEADERS: readonly string[] = [
   GATEWAY_USER_ID_HEADER,
@@ -25,6 +32,8 @@ export const GATEWAY_IDENTITY_HEADERS: readonly string[] = [
   GATEWAY_SIGNATURE_HEADER,
   GATEWAY_SSO_ORG_HEADER,
   GATEWAY_SSO_SIGNATURE_HEADER,
+  GATEWAY_AUTHENTICATED_AT_HEADER,
+  GATEWAY_AUTHENTICATED_SIGNATURE_HEADER,
 ];
 
 const CANONICAL_VERSION = 'gitvise-gateway-v2';
@@ -78,6 +87,7 @@ export async function setGatewayIdentity(
   secret: string,
   claims: GatewayIdentityClaims,
   ssoOrgId?: string,
+  authenticatedAt?: number,
 ): Promise<void> {
   for (const name of GATEWAY_IDENTITY_HEADERS) headers.delete(name);
   headers.set(GATEWAY_USER_ID_HEADER, claims.userId);
@@ -86,7 +96,15 @@ export async function setGatewayIdentity(
   headers.set(GATEWAY_TIMESTAMP_HEADER, String(claims.timestamp));
   const signature = await signGatewayClaims(secret, claims);
   headers.set(GATEWAY_SIGNATURE_HEADER, signature);
-  if (ssoOrgId === undefined) return;
-  headers.set(GATEWAY_SSO_ORG_HEADER, ssoOrgId);
-  headers.set(GATEWAY_SSO_SIGNATURE_HEADER, await hmacHex(secret, ['gitvise-gateway-sso-v1', signature, ssoOrgId].join('\n')));
+  if (ssoOrgId !== undefined) {
+    headers.set(GATEWAY_SSO_ORG_HEADER, ssoOrgId);
+    headers.set(GATEWAY_SSO_SIGNATURE_HEADER, await hmacHex(secret, ['gitvise-gateway-sso-v1', signature, ssoOrgId].join('\n')));
+  }
+  if (authenticatedAt === undefined) return;
+  const value = String(authenticatedAt);
+  headers.set(GATEWAY_AUTHENTICATED_AT_HEADER, value);
+  headers.set(
+    GATEWAY_AUTHENTICATED_SIGNATURE_HEADER,
+    await hmacHex(secret, ['gitvise-gateway-authenticated-v1', signature, value].join('\n')),
+  );
 }

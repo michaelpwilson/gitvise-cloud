@@ -1,4 +1,5 @@
 import { randomHex } from '../crypto';
+import { hasDeletionJob } from './being-deleted';
 import type { Role } from './types';
 
 /**
@@ -8,12 +9,13 @@ import type { Role } from './types';
 
 /**
  * SQL that is true while `user` is in `org`: a member of it, or it is their own personal organization. `org` and `user`
- * are column names or placeholders of the calling query, never anything from a request. Both halves are lookups by key.
+ * are column names or placeholders of the calling query, never anything from a request. Every half is a lookup by key.
+ * Nobody is in an organization that is being deleted.
  */
 export const isCurrent = (org: string, user: string): string =>
-  `(EXISTS(SELECT 1 FROM organization_members cm WHERE cm.organization_id = ${org} AND cm.user_id = ${user})
+  `(NOT ${hasDeletionJob('organization', org)} AND (EXISTS(SELECT 1 FROM organization_members cm WHERE cm.organization_id = ${org} AND cm.user_id = ${user})
      OR EXISTS(SELECT 1 FROM users hu JOIN organizations ho ON ho.id = hu.org_id
-                WHERE hu.id = ${user} AND hu.org_id = ${org} AND ho.is_personal = 1))`;
+                WHERE hu.id = ${user} AND hu.org_id = ${org} AND ho.is_personal = 1)))`;
 
 export async function personalOrg(db: D1Database, userId: string): Promise<string | undefined> {
   const row = await db

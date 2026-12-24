@@ -246,6 +246,12 @@ export const SSO_ALLOWED: readonly SsoRoute[] = [
 /** Decided against. Refused whether or not it is listed; listed so that the decision is written down. */
 export const SSO_REFUSED: readonly SsoRoute[] = [
   ...because(
+    "removes or copies what is the person's own, beyond the organization whose provider signed them in",
+    'POST /api/v1/account/deletion',
+    'POST /api/v1/organizations/{}/deletion',
+    'GET /api/account/export',
+  ),
+  ...because(
     'API keys, tokens, SSH keys, passkeys and git credentials outlive the session',
     'POST /api/keys',
     'DELETE /api/keys/{}',
@@ -409,6 +415,7 @@ const patternOf = (method: string, path: string): Pattern => ({ method, parts: s
 
 const ALLOWED = SSO_ALLOWED.map(({ method, path }) => patternOf(method, path));
 const REFUSED = SSO_REFUSED.map(({ method, path }) => patternOf(method, path));
+const REFUSED_READS = REFUSED.filter((rule) => rule.method === 'GET');
 
 function matches({ method, parts }: Pattern, asked: string, segments: readonly string[]): boolean {
   if (method !== '*' && method !== asked) return false;
@@ -420,12 +427,16 @@ function matches({ method, parts }: Pattern, asked: string, segments: readonly s
 
 /**
  * True when a single sign-on session must be refused this request. A write goes through only when every spelling of its
- * path is on the allowed list and none is on the refused one.
+ * path is on the allowed list and none is on the refused one. A read goes through, unless the refused list names it.
  */
 export function refusedInSsoSession(method: string, pathname: string): boolean {
   const asked = method.toUpperCase();
-  if (READS.has(asked)) return false;
   const forms = spellings(pathname);
+  if (READS.has(asked)) {
+    // apps/api answers HEAD with its GET handler.
+    const read = asked === 'HEAD' ? 'GET' : asked;
+    return (forms ?? []).some((segments) => REFUSED_READS.some((rule) => matches(rule, read, segments)));
+  }
   if (forms === undefined) return true;
   return !forms.every(
     (segments) => ALLOWED.some((rule) => matches(rule, asked, segments)) && !REFUSED.some((rule) => matches(rule, asked, segments)),

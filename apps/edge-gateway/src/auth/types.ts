@@ -9,6 +9,8 @@ export interface Principal {
   readonly keyId?: string | undefined;
   /** Set for a session made by single sign-on, with the organization whose provider made it. */
   readonly sso?: { readonly orgId: string } | undefined;
+  /** When the session's person last proved who they are, in seconds. Absent for a key and for an older session. */
+  readonly authenticatedAt?: number | undefined;
 }
 
 export type Role = 'owner' | 'member';
